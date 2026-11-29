@@ -47,6 +47,7 @@ class FileControllerTest {
                 600);
         MediaAsset asset = MediaAsset.builder().build();
         asset.setId(91L);
+        when(file.getContentType()).thenReturn("image/webp");
         when(authentication.getName()).thenReturn("refund-staff");
         when(authentication.getPrincipal()).thenReturn(staff);
         when(fileStorageService.store(file, UploadFolder.REFUND_PROOFS)).thenReturn(stored);
@@ -61,6 +62,13 @@ class FileControllerTest {
         assertEquals(91L, response.getBody().get("assetId"));
         verify(paymentRefundService).attachManualTransferProof(
                 "refund-123", 91L, staff);
+    }
+
+    @Test
+    void refundReceiptRejectsPdfBeforeWritingFile() throws Exception {
+        when(file.getContentType()).thenReturn("application/pdf");
+        assertThrows(ValidationException.class, () -> controller.upload(file, UploadFolder.REFUND_PROOFS, "refund-123", authentication));
+        verify(fileStorageService, never()).store(file, UploadFolder.REFUND_PROOFS);
     }
 
     @Test

@@ -30,6 +30,8 @@ public class ManualRefundDetailsResponse {
     private String proofImageUrl;
     private String proofContentType;
     private boolean awaitingBankConfirmation;
+    private boolean awaitingStaffConfirmation;
+    private Instant bankConfirmedAtUtc;
     private Instant fallbackAvailableAtUtc;
     private boolean fallbackAvailable;
     private boolean fallbackOpened;

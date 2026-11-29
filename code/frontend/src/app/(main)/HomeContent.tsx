@@ -630,14 +630,14 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
               ["Chuyển khoản sát giờ hết hạn thì sao?", "Hệ thống dùng thời gian giao dịch do ngân hàng cung cấp để xác định đúng hạn, không chỉ dựa vào lúc webhook đến máy chủ."],
               ["Chuyển thiếu hoặc chuyển thừa được xử lý thế nào?", "Chuyển thiếu không hoàn tất đặt phòng. Chuyển thừa được ghi nhận đầy đủ và tạo nghĩa vụ hoàn phần dư để nhân viên xử lý."],
               ["Tôi theo dõi thanh toán ở đâu?", "Dùng trang Tra cứu đơn hoặc Đơn của tôi để xem trạng thái đặt phòng, thanh toán, hoàn tiền và bước tiếp theo."],
-              ["Hoàn tiền được xác nhận thế nào?", "Hoàn qua QR được ngân hàng tự đối chiếu theo mã và đúng số tiền; ảnh biên lai chỉ dùng tùy chọn khi fallback. Hoàn tiền mặt được nhân viên xác nhận sau khi giao trực tiếp tại quầy."],
+              ["Hoàn tiền được xác nhận thế nào?", "Khoản hoàn qua QR được xác nhận tự động khi SePay báo đúng mã và số tiền. Nếu thiếu thông báo, quản trị viên mở xử lý dự phòng để nhân viên xác nhận bằng biên lai. Hoàn tiền mặt được nhân viên xác nhận sau khi giao trực tiếp tại quầy."],
             ] : [
               ["Can one booking include several rooms?", "Yes. Select multiple room types and quantities; at check-in, staff assign the required number of rooms matching each booked type."],
               ["Can I choose a deposit or full payment?", "Yes. The payment step supports a 50% deposit or a 100% payment by QR."],
               ["What if I transfer near the QR deadline?", "The bank provider timestamp determines whether payment was on time, rather than only the time the server received the webhook."],
               ["What happens to underpayments or overpayments?", "An underpayment does not complete the booking. An overpayment is fully recorded and creates a refund obligation for the surplus."],
               ["Where can I follow payment status?", "Use Find a booking or My bookings to see booking, payment, refund, and next-step status."],
-              ["How is a refund confirmed?", "A QR refund is automatically reconciled by its code and exact amount; a receipt is optional only for fallback. Cash refunds are confirmed after the handover at the front desk."],
+              ["How is a refund confirmed?", "A QR refund completes automatically when SePay reports the matching code and amount. If the notification is missing, an administrator can open manual review and staff must provide a receipt. Cash refunds are confirmed after the handover at the front desk."],
             ]).map(([question, answer]) => (
               <div key={question} className="border-t border-[#0F2A43]/14 py-6 first:border-t-0 md:[&:nth-child(2)]:border-t-0">
                 <dt className="text-base font-bold leading-6 text-[#0F2A43]">{question}</dt>

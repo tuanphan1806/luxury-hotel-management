@@ -120,19 +120,12 @@ class FileStorageServiceTest {
     }
 
     @Test
-    void storesValidatedPdfForRefundProofWithoutImageDimensions() throws IOException {
-        byte[] pdf = "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
-                .getBytes(StandardCharsets.US_ASCII);
-
-        FileStorageService.StoredImage result = service.store(
-                new MockMultipartFile("file", "refund-proof.pdf", "application/pdf", pdf),
-                UploadFolder.REFUND_PROOFS);
-
-        assertEquals("application/pdf", result.contentType());
-        assertTrue(result.objectKey().matches("refund_proofs/[0-9a-f-]{36}\\.pdf"));
-        assertNull(result.width());
-        assertNull(result.height());
-        assertArrayEquals(pdf, storage.content);
+    void refundProofRequiresAnImageEvenForAGenericFileContentType() {
+        byte[] pdf = "%PDF-1.7\n%%EOF\n".getBytes(StandardCharsets.US_ASCII);
+        assertThrows(ValidationException.class, () -> service.store(
+                new MockMultipartFile("file", "receipt", "application/octet-stream", pdf),
+                UploadFolder.REFUND_PROOFS));
+        assertNull(storage.content);
     }
 
     @Test
@@ -143,7 +136,7 @@ class FileStorageServiceTest {
                 new MockMultipartFile("file", "avatar.pdf", "application/pdf", pdf),
                 UploadFolder.AVATAR));
 
-        assertTrue(error.getMessage().contains("minh chứng hoàn tiền"));
+        assertTrue(error.getMessage().contains("ảnh"));
         assertNull(storage.content);
     }
 

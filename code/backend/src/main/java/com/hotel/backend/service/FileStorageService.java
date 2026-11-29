@@ -55,20 +55,6 @@ public class FileStorageService {
             throw new ValidationException("Kích thước ảnh không hợp lệ");
         }
 
-        if (isPdf(content)) {
-            if (subFolder != UploadFolder.REFUND_PROOFS) {
-                throw new ValidationException("PDF chỉ được dùng làm minh chứng hoàn tiền");
-            }
-            validateDeclaredContentType(file.getContentType(), "application/pdf");
-            validatePdf(content);
-            String relativeKey = subFolder.getPath() + "/" + UUID.randomUUID() + ".pdf";
-            UploadStorage.StoredObject stored = uploadStorage.store(
-                    relativeKey, content, "application/pdf");
-            log.info("Stored validated PDF objectKey={} size={}", stored.objectKey(), content.length);
-            return new StoredImage(
-                    stored.url(), stored.objectKey(), "application/pdf", content.length, null, null);
-        }
-
         ImageMetadata metadata = inspectImage(content);
         validateDeclaredContentType(file.getContentType(), metadata.contentType());
         validateDimensions(metadata);
@@ -260,25 +246,6 @@ public class FileStorageService {
         return content.length >= 12
                 && matchesAscii(content, 0, "RIFF")
                 && matchesAscii(content, 8, "WEBP");
-    }
-
-    private static boolean isPdf(byte[] content) {
-        return content.length >= 8
-                && matchesAscii(content, 0, "%PDF-");
-    }
-
-    private static void validatePdf(byte[] content) {
-        int tailStart = Math.max(0, content.length - 2048);
-        boolean eofFound = false;
-        for (int offset = tailStart; offset <= content.length - 5; offset++) {
-            if (matchesAscii(content, offset, "%%EOF")) {
-                eofFound = true;
-                break;
-            }
-        }
-        if (!eofFound) {
-            throw new ValidationException("Tệp PDF bị hỏng hoặc thiếu marker kết thúc");
-        }
     }
 
     private static boolean matchesAscii(byte[] content, int offset, String value) {

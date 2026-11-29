@@ -16,6 +16,8 @@ import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.constant.RefundSourceType;
 import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.UploadFolder;
+import com.hotel.backend.constant.UserType;
+import com.hotel.backend.dto.request.BankRefundConfirmationRequest;
 import com.hotel.backend.dto.request.ManualRefundCompleteRequest;
 import com.hotel.backend.dto.request.ManualRefundFallbackOpenRequest;
 import com.hotel.backend.dto.request.CashRefundCompleteRequest;
@@ -42,6 +44,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -93,10 +96,6 @@ public class PaymentRefundService {
     // khi Staff/nhà cung cấp chưa hoàn tất chuyển tiền.
     private static final EnumSet<RefundStatus> NET_DEDUCTED_STATUSES =
             EnumSet.copyOf(RESERVED_STATUSES);
-    private static final EnumSet<RefundStatus> BANK_CONFIRMATION_PENDING_STATUSES = EnumSet.of(
-            RefundStatus.REQUESTED,
-            RefundStatus.PROCESSING,
-            RefundStatus.READY_FOR_MANUAL_TRANSFER);
     private static final List<RefundSourceType> REQUIRED_OBLIGATION_SOURCES = List.of(
             RefundSourceType.UNACCEPTED_PAYMENT,
             RefundSourceType.ADDITIONAL_TRANSFER,
@@ -809,15 +808,18 @@ public class PaymentRefundService {
                 .accountNumber(refundDataCipher.decrypt(recipient.getAccountNumberCiphertext()))
                 .accountHolderName(refundDataCipher.decrypt(recipient.getAccountHolderCiphertext()))
                 .transferContent(buildRefundTransferContent(refund, recipient))
-                .refundQrCodeUrl(buildRefundQrCodeUrl(refund, recipient))
+                .refundQrCodeUrl(refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
+                        ? buildRefundQrCodeUrl(refund, recipient) : null)
                 .proofAssetId(refund.getProofAsset() != null ? refund.getProofAsset().getId() : null)
                 .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().getUrl() : null)
                 .proofContentType(refund.getProofAsset() != null
                         ? refund.getProofAsset().getContentType() : null)
-                .awaitingBankConfirmation(BANK_CONFIRMATION_PENDING_STATUSES
-                        .contains(refund.getStatus()))
+                .awaitingBankConfirmation(refund.isAwaitingBankConfirmation())
+                .awaitingStaffConfirmation(refund.isAwaitingStaffConfirmation())
+                .bankConfirmedAtUtc(refund.getCompletionProviderEvent() != null
+                        ? refund.getCompletionProviderEvent().getProviderOccurredAtUtc() : null)
                 .fallbackAvailableAtUtc(refund.getManualFallbackAvailableAtUtc())
-                .fallbackAvailable(isManualFallbackAvailable(refund))
+                .fallbackAvailable(refund.isManualFallbackOpen())
                 .fallbackOpened(refund.getManualFallbackOpenedAtUtc() != null)
                 .fallbackOpenedBy(refund.getManualFallbackOpenedBy())
                 .fallbackReason(refund.getManualFallbackReason())
@@ -842,11 +844,8 @@ public class PaymentRefundService {
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
-        if (!BANK_CONFIRMATION_PENDING_STATUSES.contains(refund.getStatus())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Chỉ có thể tải minh chứng cho khoản hoàn đang chờ chuyển khoản");
-        }
-        if (refund.getProofAsset() != null) {
+        requireEvidenceStage(refund, currentUser);
+        if (refund.getProofAsset() != null && isReceiptImage(refund.getProofAsset().getContentType())) {
             if (java.util.Objects.equals(refund.getProofAsset().getId(), proofAssetId)) {
                 return PaymentRefundResponse.from(refund);
             }
@@ -855,13 +854,48 @@ public class PaymentRefundService {
         }
         var proofAsset = mediaAssetService.claimFinancialEvidence(
                 proofAssetId, UploadFolder.REFUND_PROOFS, currentUser);
+        if (!isReceiptImage(proofAsset.getContentType())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Minh chứng phải là ảnh JPEG, PNG hoặc WebP");
+        }
         refund.setProofAsset(proofAsset);
-        refund.setMessage("Đã lưu minh chứng dự phòng; vẫn chờ SePay xác nhận tự động");
+        refund.setMessage("Đã đính kèm biên lai, chờ xác nhận hoàn tất");
         refund = refundRepository.save(refund);
         auditRefund(refund, ReservationAuditAction.REFUND,
                 "Gắn minh chứng media #" + proofAsset.getId()
                         + " vào refund " + refund.getId() + "; chưa hoàn tất khoản hoàn");
         return PaymentRefundResponse.from(refund);
+    }
+
+    @Transactional(readOnly = true)
+    public void checkProofUploadAllowed(String refundId, User operator) {
+        PaymentRefund refund = refundRepository.findById(refundId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        requireEvidenceStage(refund, operator);
+    }
+
+    private void requireEvidenceStage(PaymentRefund refund, User operator) {
+        requireRefundOperator(operator);
+        if (refund.isAwaitingStaffConfirmation() || refund.isManualFallbackOpen()) {
+            return;
+        }
+        throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Chỉ nhận ảnh sau khi đối chiếu được tiền ra hoặc quản trị viên mở xử lý sự cố");
+    }
+
+    private boolean isReceiptImage(String mimeType) {
+        return "image/jpeg".equals(mimeType) || "image/png".equals(mimeType) || "image/webp".equals(mimeType);
+    }
+
+    private void requireRefundOperator(User operator) {
+        if (operator == null || (operator.getType() != UserType.STAFF && operator.getType() != UserType.ADMIN)) {
+            throw new AccessDeniedException("Chỉ nhân viên hoặc quản trị viên được xác nhận hồ sơ hoàn tiền");
+        }
+    }
+
+    private void requireRefundAdmin(User operator) {
+        if (operator == null || operator.getType() != UserType.ADMIN) {
+            throw new AccessDeniedException("Chỉ quản trị viên được mở quy trình hoàn tiền dự phòng");
+        }
     }
 
     @Transactional
@@ -956,7 +990,7 @@ public class PaymentRefundService {
     }
 
     @Transactional
-    public PaymentRefundResponse completeFromSePayOutgoing(
+    public PaymentRefundResponse recordSePayOutgoing(
             String refundId,
             PaymentProviderEvent event,
             long transferredAmount) {
@@ -965,13 +999,13 @@ public class PaymentRefundService {
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
-        if (refund.getStatus() == RefundStatus.SUCCEEDED) {
-            return sameEvent(refund.getCompletionProviderEvent(), event)
-                    ? PaymentRefundResponse.from(refund) : null;
+        if (refund.getCompletionProviderEvent() != null) {
+            if (!sameEvent(refund.getCompletionProviderEvent(), event)) return null;
+            if (refund.getStatus() == RefundStatus.SUCCEEDED) return PaymentRefundResponse.from(refund);
         }
-        if (!BANK_CONFIRMATION_PENDING_STATUSES.contains(refund.getStatus())
-                || refund.getRecipient() == null
-                || refund.getCompletionProviderEvent() != null) {
+        if (event == null
+                || event.getProvider() != PaymentProvider.SEPAY || !"out".equalsIgnoreCase(event.getTransferType())
+                || event.getProviderOccurredAtUtc() == null || !java.util.Objects.equals(event.getAmount(), transferredAmount)) {
             return null;
         }
         long expectedAmount = refund.getRequestedAmount() != null
@@ -980,26 +1014,32 @@ public class PaymentRefundService {
                 || !java.util.Objects.equals(refund.getRefundCode(), event.getPaymentCode())) {
             return null;
         }
-
-        Instant providerTime = event.getProviderOccurredAtUtc();
+        boolean paidAtDesk = refund.getStatus() == RefundStatus.SUCCEEDED
+                && refund.getCompletionMethod() == RefundCompletionMethod.MANUAL_FALLBACK
+                && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
+                && java.util.Objects.equals(refund.getActualRefundAmount(), transferredAmount);
+        if (!paidAtDesk && !refund.isAwaitingBankConfirmation() && !refund.isAwaitingStaffConfirmation()) {
+            return null;
+        }
         refund.setCompletionProviderEvent(event);
         refund.setProviderRefundTxnId(hasText(event.getProviderTxnId())
                 ? event.getProviderTxnId() : event.getProviderEventId());
-        refund.setManualTransferredBy("sepay_webhook");
-        refund.setManualTransferredAtUtc(providerTime);
-        if (providerTime != null) {
-            refund.setManualTransferredAt(LocalDateTime.ofInstant(providerTime, HOTEL_ZONE));
+        if (paidAtDesk) {
+            // The desk already posted this refund. Keep its receipt, actor, and completion time.
+            refund = refundRepository.save(refund);
+            auditRefund(refund, ReservationAuditAction.REFUND,
+                    "Đã đối chiếu giao dịch SePay " + event.getProviderEventId() + " với khoản đã hoàn theo biên lai");
+            return PaymentRefundResponse.from(refund);
         }
+        Instant bankTime = event.getProviderOccurredAtUtc();
+        refund.setManualTransferredAtUtc(bankTime);
+        refund.setManualTransferredAt(LocalDateTime.ofInstant(bankTime, HOTEL_ZONE));
         refund.setResponseCode("SEPAY_OUT_MATCHED");
         refund.setTransactionStatus("00");
-        verifyRecipient(refund.getRecipient(), "sepay_webhook");
-        refund = completeRefund(
-                refund,
-                RefundCompletionMethod.SEPAY_WEBHOOK,
-                "SePay đã xác nhận tự động giao dịch tiền ra",
-                "SePay outgoing event " + event.getProviderEventId()
-                        + " khớp refund_code và " + transferredAmount + " VND");
-        return PaymentRefundResponse.from(refund);
+        return PaymentRefundResponse.from(completeRefund(refund, RefundCompletionMethod.SEPAY_WEBHOOK,
+                "Đã hoàn tiền qua ngân hàng",
+                "SePay xác nhận giao dịch " + event.getProviderEventId() + " đúng mã hoàn và số tiền "
+                        + transferredAmount + " VND"));
     }
 
     @Transactional
@@ -1007,10 +1047,9 @@ public class PaymentRefundService {
             String refundId,
             ManualRefundFallbackOpenRequest request,
             User currentUser) {
-        if (currentUser == null || currentUser.getType() == null
-                || !"ADMIN".equals(currentUser.getType().name())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Chỉ Admin được mở fallback thủ công trước thời hạn");
+        requireRefundAdmin(currentUser);
+        if (request == null || !hasText(request.getReason())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần ghi lý do mở xác nhận dự phòng");
         }
         lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
@@ -1018,7 +1057,7 @@ public class PaymentRefundService {
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
-        if (!BANK_CONFIRMATION_PENDING_STATUSES.contains(refund.getStatus())) {
+        if (!refund.isAwaitingBankConfirmation()) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ refund đang chờ SePay mới được mở fallback thủ công");
         }
@@ -1037,77 +1076,63 @@ public class PaymentRefundService {
     }
 
     @Transactional
+    public PaymentRefundResponse completeBankConfirmedRefund(
+            String refundId, BankRefundConfirmationRequest request, User operator) {
+        requireRefundOperator(operator);
+        return finishBankRefund(refundId, request, operator, null);
+    }
+
+    @Transactional
     public PaymentRefundResponse completeManualTransfer(
-            String refundId,
-            ManualRefundCompleteRequest request,
-            User currentUser) {
+            String refundId, ManualRefundCompleteRequest request, User operator) {
+        requireRefundOperator(operator);
+        if (!hasText(request.getFallbackReason())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần ghi lý do xác nhận thủ công");
+        }
+        return finishBankRefund(refundId, request, operator, request.getFallbackReason().trim());
+    }
+
+    private PaymentRefundResponse finishBankRefund(
+            String refundId, BankRefundConfirmationRequest request, User operator, String fallbackReason) {
         lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
-                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
-                        "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
         ensureManualBankTransfer(refund);
-        if (refund.getStatus() == RefundStatus.SUCCEEDED) {
-            finalizeReservationAfterCancellationRefund(refund);
+        boolean fallback = fallbackReason != null;
+        RefundCompletionMethod method = fallback
+                ? RefundCompletionMethod.MANUAL_FALLBACK : RefundCompletionMethod.SEPAY_WEBHOOK;
+        if (refund.getStatus() == RefundStatus.SUCCEEDED && refund.getCompletionMethod() == method) {
             return PaymentRefundResponse.from(refund);
         }
-        if (!BANK_CONFIRMATION_PENDING_STATUSES.contains(refund.getStatus())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Khoản hoàn không ở trạng thái chờ xác nhận ngân hàng");
-        }
-        if (!isManualFallbackAvailable(refund)) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Chưa hết thời gian chờ SePay; Admin cần mở fallback nếu phải xử lý sớm");
-        }
-        if (!hasText(request.getFallbackReason())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Lý do xác nhận thủ công không được để trống");
+        if (fallback ? !refund.isManualFallbackOpen() : !refund.isAwaitingStaffConfirmation()) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Trạng thái khoản hoàn đã thay đổi hoặc chưa đủ điều kiện xác nhận. Vui lòng tải lại.");
         }
         RefundRecipient recipient = requireRecipient(refund);
         if (!recipient.getId().equals(request.getRecipientId())
                 || !java.util.Objects.equals(recipient.getVersion(), request.getRecipientVersion())) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
-                    "Thông tin tài khoản nhận hoàn đã thay đổi; vui lòng tải lại trước khi xác nhận");
+                    "Thông tin tài khoản nhận hoàn đã thay đổi. Vui lòng đối chiếu lại.");
         }
-        LocalDateTime transferredAt = request.getTransferredAt() != null
-                ? request.getTransferredAt() : LocalDateTime.now(HOTEL_ZONE);
-        if (transferredAt.isAfter(LocalDateTime.now(HOTEL_ZONE))) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Thời điểm chuyển khoản không được nằm trong tương lai");
+        LocalDateTime transferredAt = request.getTransferredAt();
+        if (transferredAt == null || transferredAt.isAfter(LocalDateTime.now(HOTEL_ZONE))) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần nhập thời điểm chuyển hợp lệ theo giờ Việt Nam");
         }
-        String operator = currentUser != null && hasText(currentUser.getUsername())
-                ? currentUser.getUsername() : "hotel_system";
-
-        var proofAsset = refund.getProofAsset();
-        if (proofAsset == null && request.getProofAssetId() != null) {
-            proofAsset = mediaAssetService.claimFinancialEvidence(
-                    request.getProofAssetId(), UploadFolder.REFUND_PROOFS, currentUser);
-            refund.setProofAsset(proofAsset);
-        } else if (proofAsset != null && request.getProofAssetId() != null
-                && !java.util.Objects.equals(proofAsset.getId(), request.getProofAssetId())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Minh chứng xác nhận không khớp với refund hiện tại");
+        var proof = refund.getProofAsset();
+        if (proof == null || !isReceiptImage(proof.getContentType()) || request.getProofAssetId() == null
+                || !java.util.Objects.equals(proof.getId(), request.getProofAssetId())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần đính kèm đúng ảnh biên lai của khoản hoàn");
         }
-
-        if (refund.getManualFallbackOpenedAtUtc() == null) {
-            refund.setManualFallbackOpenedAtUtc(Instant.now());
-            refund.setManualFallbackOpenedBy(operator);
-        }
-        refund.setManualFallbackReason(request.getFallbackReason().trim());
-        refund.setManualTransferredBy(operator);
+        refund.setManualTransferredBy(operator.getUsername());
         refund.setManualTransferredAt(transferredAt);
         refund.setManualTransferredAtUtc(transferredAt.atZone(HOTEL_ZONE).toInstant());
-        refund.setResponseCode("MANUAL_FALLBACK");
+        refund.setResponseCode(fallback ? "MANUAL_FALLBACK" : "SEPAY_OUT_MATCHED");
         refund.setTransactionStatus("00");
-        verifyRecipient(recipient, operator);
-        String proofNote = proofAsset != null
-                ? "; minh chứng media #" + proofAsset.getId() : "; không đính kèm minh chứng";
-        refund = completeRefund(
-                refund,
-                RefundCompletionMethod.MANUAL_FALLBACK,
-                "Staff/Admin đã xác nhận hoàn QR bằng fallback thủ công",
-                "Fallback thủ công " + refund.getAmount() + " VND; lý do: "
-                        + request.getFallbackReason().trim() + proofNote);
-        return PaymentRefundResponse.from(refund);
+        verifyRecipient(recipient, operator.getUsername());
+        String audit = "Xác nhận bởi " + operator.getUsername() + ", ảnh biên lai #" + proof.getId();
+        return PaymentRefundResponse.from(completeRefund(refund, method,
+                fallback ? "Đã xác nhận hoàn tiền theo chứng từ" : "Đã hoàn tất khoản hoàn ngân hàng",
+                fallback ? audit + ", lý do dự phòng: " + fallbackReason : audit + ", đã khớp giao dịch SePay"));
     }
 
     @Transactional(readOnly = true)
@@ -1311,18 +1336,6 @@ public class PaymentRefundService {
 
     private void syncLegacyPaymentStateIfPresent(PaymentTransaction payment) {
         if (payment != null) syncLegacyPaymentState(payment);
-    }
-
-    private boolean isManualFallbackAvailable(PaymentRefund refund) {
-        if (refund == null) return false;
-        if (refund.getManualFallbackOpenedAtUtc() != null) return true;
-        if (refund.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER
-                && refund.getManualFallbackAvailableAtUtc() == null) {
-            // Compatibility for a row created before V29.
-            return true;
-        }
-        return refund.getManualFallbackAvailableAtUtc() != null
-                && !Instant.now().isBefore(refund.getManualFallbackAvailableAtUtc());
     }
 
     private boolean sameEvent(PaymentProviderEvent left, PaymentProviderEvent right) {

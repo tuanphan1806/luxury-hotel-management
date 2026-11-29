@@ -332,8 +332,8 @@ function PaymentResultContent() {
           `The ${formatCurrency(refundOutstandingAmount, localeTag)} refund has not been transferred successfully. The hotel must reconcile and retry it; the system does not mark it as refunded.`,
         )
       : localize(
-          `Khách sạn đang xử lý khoản hoàn QR ${formatCurrency(refundOutstandingAmount, localeTag)}. Đơn chỉ được chốt sau khi ngân hàng xác nhận đúng mã hoàn và số tiền.`,
-          `The hotel is processing a ${formatCurrency(refundOutstandingAmount, localeTag)} QR refund. The booking is finalized only after the bank confirms the exact refund code and amount.`,
+          `Khách sạn đang xử lý khoản hoàn QR ${formatCurrency(refundOutstandingAmount, localeTag)}. Bạn có thể theo dõi kết quả đối chiếu và biên lai trong chi tiết đơn.`,
+          `The hotel is processing a ${formatCurrency(refundOutstandingAmount, localeTag)} QR refund. You can track bank confirmation and view the receipt in your booking details.`,
         )
     : refundChannel === "CASH_AT_COUNTER"
       ? localize(

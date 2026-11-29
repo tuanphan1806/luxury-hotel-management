@@ -23,7 +23,6 @@ import com.hotel.backend.dto.response.PaymentRefundResponse;
 import com.hotel.backend.dto.response.PaymentResponse;
 import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.entity.PaymentProviderEvent;
-import com.hotel.backend.entity.PaymentRefund;
 import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.event.CheckoutReconciliationChangedEvent;
@@ -68,10 +67,11 @@ public class SePayService {
     private static final Pattern PAYMENT_CODE = Pattern.compile("(?i)LP[0-9A-Z]{8,38}");
     private static final Pattern REFUND_CODE = Pattern.compile(
             "(?i)(?<![0-9A-Z])RF[0-9A-Z]{16}(?![0-9A-Z])");
-    private static final EnumSet<RefundStatus> SEPAY_REFUND_PENDING_STATUSES = EnumSet.of(
+    private static final EnumSet<RefundStatus> DEBIT_MATCH_STATUSES = EnumSet.of(
             RefundStatus.REQUESTED,
             RefundStatus.PROCESSING,
-            RefundStatus.READY_FOR_MANUAL_TRANSFER);
+            RefundStatus.READY_FOR_MANUAL_TRANSFER,
+            RefundStatus.SUCCEEDED);
     private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private final SePayConfig config;
     private final ObjectMapper objectMapper;
@@ -762,49 +762,41 @@ public class SePayService {
             String content,
             long transferredAmount) {
         LinkedHashSet<String> refundCodes = resolveRefundCodes(content);
-        if (refundCodes.isEmpty()) {
+        if (refundCodes.size() != 1) {
             markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Giao dịch tiền ra không chứa refund_code hợp lệ", null);
-            log.warn("SePay outgoing transfer without refund code queued for review: eventId={}",
-                    event.getProviderEventId());
+                    "Cần đúng một mã hoàn tiền trong nội dung giao dịch", null);
+            log.warn("SePay outgoing transfer queued for code review: eventId={}, codeCount={}",
+                    event.getProviderEventId(), refundCodes.size());
             return "outgoing_refund_review_required";
         }
 
-        List<PaymentRefund> matches = refundRepository.findPendingByRefundCodes(
-                refundCodes,
-                RefundChannel.MANUAL_BANK_TRANSFER,
-                SEPAY_REFUND_PENDING_STATUSES);
-        if (matches.size() != 1) {
+        String refundCode = refundCodes.iterator().next();
+        var match = refundRepository.findBankRefundForDebit(
+                refundCode, RefundChannel.MANUAL_BANK_TRANSFER, DEBIT_MATCH_STATUSES);
+        if (match.isEmpty()) {
             markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    matches.isEmpty()
-                            ? "Không tìm thấy refund PENDING khớp refund_code"
-                            : "Nội dung chứa nhiều refund_code đang chờ; không tự động gán",
-                    null);
-            log.warn("SePay outgoing transfer queued for review: eventId={}, candidateCount={}",
-                    event.getProviderEventId(), matches.size());
+                    "Không tìm thấy khoản hoàn để đối chiếu với mã giao dịch", null);
             return "outgoing_refund_review_required";
         }
 
-        PaymentRefund refund = matches.get(0);
-        long expectedAmount = refund.getRequestedAmount() != null
-                ? refund.getRequestedAmount() : refund.getAmount();
-        event.setPaymentCode(refund.getRefundCode());
-        if (transferredAmount != expectedAmount) {
+        var refund = match.get();
+        event.setPaymentCode(refundCode);
+        if (transferredAmount != refund.getExpectedAmount()) {
             markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
                     "refund_code đúng nhưng số tiền ra không khớp expected_amount", null);
             return "outgoing_refund_amount_mismatch_review_required";
         }
 
-        PaymentRefundResponse completed = paymentRefundService.completeFromSePayOutgoing(
-                refund.getId(), event, transferredAmount);
-        if (completed == null) {
+        PaymentRefundResponse matched = paymentRefundService.recordSePayOutgoing(
+                refund.getRefundId(), event, transferredAmount);
+        if (matched == null) {
             markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Refund không còn ở trạng thái cho phép hoàn tất tự động", null);
+                    "Khoản hoàn không còn chờ đối chiếu giao dịch này", null);
             return "outgoing_refund_state_conflict_review_required";
         }
         markEvent(event, PaymentProviderEventStatus.PROCESSED,
-                "Đã đối chiếu refund_code và expected_amount; refund hoàn tất", null);
-        return "outgoing_refund_completed";
+                "Đã đối chiếu đúng mã và số tiền ra, khoản hoàn đã hoàn tất.", null);
+        return "outgoing_refund_bank_confirmed";
     }
 
     private LinkedHashSet<String> resolveRefundCodes(String content) {
@@ -986,8 +978,16 @@ public class SePayService {
         if (event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED) {
             return "review_already_queued";
         }
-        if (event.getStatus() == PaymentProviderEventStatus.PROCESSED
-                || event.getStatus() == PaymentProviderEventStatus.IGNORED) {
+        if (event.getStatus() == PaymentProviderEventStatus.PROCESSED) {
+            // Older versions recorded the bank debit before the desk completed the refund.
+            // On redelivery, only the original stored event can finish that pending ledger row.
+            if ("out".equalsIgnoreCase(event.getTransferType()) && event.getAmount() != null) {
+                refundRepository.findRefundIdByCompletionEventAndStatus(event.getId(), RefundStatus.PROCESSING)
+                        .ifPresent(id -> paymentRefundService.recordSePayOutgoing(id, event, event.getAmount()));
+            }
+            return "already_processed";
+        }
+        if (event.getStatus() == PaymentProviderEventStatus.IGNORED) {
             return "already_processed";
         }
         if (event.getStatus() == PaymentProviderEventStatus.PROCESSING) {

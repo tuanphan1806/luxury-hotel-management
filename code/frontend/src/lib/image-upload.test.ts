@@ -18,10 +18,11 @@ describe("media upload contract", () => {
     expect(apiClient.post).not.toHaveBeenCalled();
   });
 
-  it("permits a PDF only when the refund-proof caller explicitly allows it", () => {
+  it("rejects a PDF for a refund receipt before uploading", async () => {
     const proof = new File(["%PDF"], "proof.pdf", { type: "application/pdf" });
     expect(() => validateImageFile(proof)).toThrow("UNSUPPORTED_TYPE");
-    expect(() => validateImageFile(proof, true)).not.toThrow();
+    await expect(uploadImage(proof, "REFUND_PROOFS", { refundId: "refund-1" })).rejects.toMatchObject({ code: "UNSUPPORTED_TYPE" });
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   it("preserves the returned Cloudinary URL and waits for server success before reporting completion", async () => {
@@ -47,9 +48,10 @@ describe("media upload contract", () => {
   });
 
   it("accepts the flat response contract and includes the refund association", async () => {
-    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { url: "/backend_proxy/files/proof.pdf", fileName: "proof.pdf" } });
-    const result = await uploadImage(new File(["%PDF"], "proof.pdf", { type: "application/pdf" }), "REFUND_PROOFS", { allowPdf: true, refundId: "refund-1" });
-    expect(result.fileName).toBe("proof.pdf");
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { url: "/backend_proxy/files/proof.png", assetId: 42, fileName: "proof.png" } });
+    const result = await uploadImage(new File(["image"], "proof.png", { type: "image/png" }), "REFUND_PROOFS", { refundId: "refund-1" });
+    expect(result.fileName).toBe("proof.png");
+    expect(result.assetId).toBe(42);
     expect((vi.mocked(apiClient.post).mock.calls[0][1] as FormData).get("refundId")).toBe("refund-1");
   });
 });

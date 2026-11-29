@@ -48,13 +48,22 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
 
     Optional<PaymentRefund> findBySourceKey(String sourceKey);
 
-    @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation "
-            + "LEFT JOIN FETCH r.recipient WHERE r.refundCode IN :refundCodes "
-            + "AND r.channel = :channel AND r.status IN :statuses")
-    List<PaymentRefund> findPendingByRefundCodes(
-            @Param("refundCodes") Collection<String> refundCodes,
+    interface BankRefundMatch {
+        String getRefundId();
+        Long getExpectedAmount();
+    }
+
+    // The actual refund is first loaded under its aggregate lock by PaymentRefundService.
+    @Query("SELECT r.id AS refundId, COALESCE(r.requestedAmount, r.amount) AS expectedAmount "
+            + "FROM PaymentRefund r WHERE r.refundCode = :code AND r.channel = :channel AND r.status IN :statuses")
+    Optional<BankRefundMatch> findBankRefundForDebit(
+            @Param("code") String code,
             @Param("channel") RefundChannel channel,
             @Param("statuses") Collection<RefundStatus> statuses);
+
+    @Query("SELECT r.id FROM PaymentRefund r WHERE r.completionProviderEvent.id = :eventId AND r.status = :status")
+    Optional<String> findRefundIdByCompletionEventAndStatus(
+            @Param("eventId") String eventId, @Param("status") RefundStatus status);
 
     boolean existsByManualTransferReferenceAndIdNot(String manualTransferReference, String id);
 

@@ -6,7 +6,6 @@ import { getApiErrorMessage } from "@/lib/api";
 import {
   formatUploadFileSize,
   IMAGE_UPLOAD_ACCEPT,
-  REFUND_PROOF_UPLOAD_ACCEPT,
   ImageUploadError,
   isUploadCancelled,
   type ImageUploadFolder,
@@ -29,7 +28,6 @@ interface ImageUploadFieldProps {
   className?: string;
   onUploaded: (image: UploadedImage) => void;
   onUploadingChange?: (uploading: boolean) => void;
-  allowPdf?: boolean;
   refundId?: string;
 }
 
@@ -38,14 +36,11 @@ type UploadStatus = "idle" | "uploading" | "success" | "error";
 const errorMessage = (
   error: unknown,
   localize: (vi?: string | null, en?: string | null) => string,
-  allowPdf = false,
 ) => {
   if (error instanceof ImageUploadError) {
     if (error.code === "EMPTY_FILE") return localize("Tệp ảnh đang trống.", "The image file is empty.");
     if (error.code === "FILE_TOO_LARGE") return localize("Ảnh không được vượt quá 5 MB.", "The image must not exceed 5 MB.");
-    if (error.code === "UNSUPPORTED_TYPE") return allowPdf
-      ? localize("Chỉ chấp nhận JPEG, PNG, WebP hoặc PDF.", "Only JPEG, PNG, WebP or PDF files are accepted.")
-      : localize("Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP.", "Only JPEG, PNG or WebP images are accepted.");
+    if (error.code === "UNSUPPORTED_TYPE") return localize("Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP.", "Only JPEG, PNG or WebP images are accepted.");
     return localize("Máy chủ không trả về đường dẫn ảnh hợp lệ.", "The server did not return a valid image URL.");
   }
   return getApiErrorMessage(error, localize("Không thể tải ảnh. Vui lòng thử lại.", "Unable to upload the image. Please try again."));
@@ -64,7 +59,6 @@ export default function ImageUploadField({
   className = "",
   onUploaded,
   onUploadingChange,
-  allowPdf = false,
   refundId,
 }: ImageUploadFieldProps) {
   const { localize } = useLanguage();
@@ -85,7 +79,6 @@ export default function ImageUploadField({
   const [progress, setProgress] = useState(0);
   const [previewUrl, setPreviewUrl] = useState(value);
   const [fileSummary, setFileSummary] = useState("");
-  const [isPdfPreview, setIsPdfPreview] = useState(false);
 
   useEffect(() => {
     onUploadingChangeRef.current = onUploadingChange;
@@ -101,7 +94,6 @@ export default function ImageUploadField({
       onUploadingChangeRef.current?.(false);
     }
     setPreviewUrl(value);
-    setIsPdfPreview(false);
     setFileSummary("");
     setStatus("idle");
     setMessage("");
@@ -129,10 +121,10 @@ export default function ImageUploadField({
     if (!file || disabled || status === "uploading") return;
 
     try {
-      validateImageFile(file, allowPdf);
+      validateImageFile(file);
     } catch (error: unknown) {
       setStatus("error");
-      setMessage(errorMessage(error, localize, allowPdf));
+      setMessage(errorMessage(error, localize));
       setFileSummary(`${file.name} · ${formatUploadFileSize(file.size)}`);
       return;
     }
@@ -145,10 +137,7 @@ export default function ImageUploadField({
     uploadBaseValueRef.current = value;
     isUploadingRef.current = true;
 
-    const selectedPdf = file.type.toLowerCase() === "application/pdf";
-    setIsPdfPreview(selectedPdf);
-    if (selectedPdf) replacePreview("");
-    else replacePreview(URL.createObjectURL(file), true);
+    replacePreview(URL.createObjectURL(file), true);
     setFileSummary(`${file.name} · ${formatUploadFileSize(file.size)}`);
     setStatus("uploading");
     setMessage(localize("Đang kiểm tra và tải ảnh...", "Validating and uploading image..."));
@@ -158,7 +147,6 @@ export default function ImageUploadField({
     try {
       const uploaded = await uploadImage(file, folder, {
         signal: controller.signal,
-        allowPdf,
         refundId,
         onProgress: (nextProgress) => {
           if (operationRef.current === operation) setProgress(nextProgress);
@@ -168,23 +156,22 @@ export default function ImageUploadField({
 
       lastUploadedUrlRef.current = uploaded.url;
       isUploadingRef.current = false;
-      const uploadedPdf = uploaded.contentType?.toLowerCase() === "application/pdf";
-      setIsPdfPreview(uploadedPdf);
-      replacePreview(uploadedPdf ? "" : uploaded.url);
+      replacePreview(uploaded.url);
       setStatus("success");
       setProgress(100);
       const size = formatUploadFileSize(uploaded.size || file.size);
       const dimensions = uploaded.width && uploaded.height ? ` · ${uploaded.width}×${uploaded.height}px` : "";
       setFileSummary(`${file.name}${size ? ` · ${size}` : ""}${dimensions}`);
-      setMessage(localize("Tệp đã tải lên. Hãy lưu biểu mẫu để áp dụng.", "File uploaded. Save the form to apply it."));
+      setMessage(folder === "REFUND_PROOFS"
+        ? localize("Đã đính kèm ảnh biên lai vào khoản hoàn.", "Receipt attached to this refund.")
+        : localize("Tệp đã tải lên. Hãy lưu biểu mẫu để áp dụng.", "File uploaded. Save the form to apply it."));
       onUploaded(uploaded);
     } catch (error: unknown) {
       if (operationRef.current !== operation || isUploadCancelled(error)) return;
       replacePreview(value);
-      setIsPdfPreview(false);
       setStatus("error");
       setProgress(0);
-      setMessage(errorMessage(error, localize, allowPdf));
+      setMessage(errorMessage(error, localize));
     } finally {
       if (operationRef.current === operation) {
         abortRef.current = null;
@@ -206,11 +193,7 @@ export default function ImageUploadField({
     <div className={`${className}`}>
       <div className={`grid items-center gap-4 ${aspect === "square" ? "grid-cols-[5rem_minmax(0,1fr)]" : "grid-cols-[7rem_minmax(0,1fr)]"}`}>
         <div className={`relative overflow-hidden border ${aspect === "square" ? "aspect-square rounded-xl" : "aspect-[16/10] rounded-xl"} ${isDark ? "border-white/20 bg-white/10" : "border-[#0F2A43]/10 bg-[#EAE2D2]"}`}>
-          {isPdfPreview ? (
-            <div className={`flex h-full items-center justify-center px-2 text-center text-xs font-bold ${isDark ? "text-white/75" : "text-[#66727C]"}`}>
-              PDF
-            </div>
-          ) : previewUrl ? (
+          {previewUrl ? (
             <Image
               key={previewUrl}
               src={previewUrl}
@@ -233,15 +216,13 @@ export default function ImageUploadField({
             {label}
           </label>
           <p id={helpId} className={`mt-1 text-[11px] leading-4 ${isDark ? "text-white/55" : "text-[#66727C]"}`}>
-            {description || (allowPdf
-              ? localize("JPEG, PNG, WebP hoặc PDF · tối đa 5 MB.", "JPEG, PNG, WebP or PDF · up to 5 MB.")
-              : localize("JPEG, PNG hoặc WebP · tối đa 5 MB.", "JPEG, PNG or WebP · up to 5 MB."))}
+            {description || localize("JPEG, PNG hoặc WebP · tối đa 5 MB.", "JPEG, PNG or WebP · up to 5 MB.")}
           </p>
           <input
             ref={inputRef}
             id={inputId}
             type="file"
-            accept={allowPdf ? REFUND_PROOF_UPLOAD_ACCEPT : IMAGE_UPLOAD_ACCEPT}
+            accept={IMAGE_UPLOAD_ACCEPT}
             disabled={disabled || isUploading}
             aria-describedby={`${helpId} ${statusId}`}
             onChange={handleFileChange}

@@ -7,11 +7,13 @@ import { useLanguage } from "@/components/i18n/LanguageProvider";
 export type CustomerRefund = {
   channel: "MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER";
   status: "AWAITING_CUSTOMER_INFO" | "READY_FOR_MANUAL_TRANSFER" | "REQUESTED" | "PROCESSING" | "SUCCEEDED" | "FAILED" | "MANUAL_REVIEW";
+  awaitingStaffConfirmation?: boolean;
   amount: number;
   requestedAt?: string;
   completedAt?: string;
   transferredAt?: string;
   proofImageUrl?: string;
+  proofContentType?: string;
   completionMethod?: "SEPAY_WEBHOOK" | "MANUAL_FALLBACK" | "CASH_HANDOVER" | "LEGACY";
 };
 
@@ -26,7 +28,12 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
   const titleId = useId();
   if (refunds.length === 0) return null;
 
-  const statusMeta = (status: CustomerRefund["status"]) => {
+  const statusMeta = (refund: CustomerRefund) => {
+    const { status } = refund;
+    if (refund.awaitingStaffConfirmation) return {
+      label: localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed"),
+      tone: "border-sky-200 bg-sky-50 text-sky-800",
+    };
     if (status === "SUCCEEDED") return {
       label: localize("Đã hoàn tiền", "Refund completed"),
       tone: "border-emerald-200 bg-emerald-50 text-emerald-800",
@@ -61,7 +68,7 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
 
       <div className="mt-4 space-y-3">
         {refunds.map((refund, index) => {
-          const status = statusMeta(refund.status);
+          const status = statusMeta(refund);
           const isBankTransfer = refund.channel === "MANUAL_BANK_TRANSFER";
           const completedTime = refund.transferredAt || refund.completedAt;
           return (
@@ -89,12 +96,11 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
 
               {isBankTransfer && refund.status === "SUCCEEDED" && refund.proofImageUrl && (
                 <div className="mt-4 grid gap-3 border-t border-[#0F2A43]/10 pt-4 sm:grid-cols-[7rem_minmax(0,1fr)] sm:items-center">
-                  <a href={refund.proofImageUrl} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border border-[#0F2A43]/10 bg-white focus:outline-none focus:ring-2 focus:ring-[#B8944F]">
+                  {refund.proofContentType !== "application/pdf" && <a href={refund.proofImageUrl} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border border-[#0F2A43]/10 bg-white focus:outline-none focus:ring-2 focus:ring-[#B8944F]">
                     <Image src={refund.proofImageUrl} alt={localize("Biên lai hoàn tiền của khách sạn", "Hotel refund receipt")} width={400} height={300} unoptimized className="aspect-[4/3] h-full w-full object-cover" />
-                  </a>
+                  </a>}
                   <div>
                     <p className="text-sm font-bold text-[#0F2A43]">{localize("Biên lai chuyển khoản", "Transfer receipt")}</p>
-                    <p className="mt-1 text-xs leading-5 text-[#66727C]">{localize("Nhấn vào ảnh để xem minh chứng đầy đủ do khách sạn cung cấp.", "Open the image to view the full proof supplied by the hotel.")}</p>
                     <a href={refund.proofImageUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex min-h-11 items-center text-sm font-bold text-[#0F2A43] underline decoration-[#B8944F] underline-offset-4">
                       {localize("Xem minh chứng", "View proof")}
                     </a>
@@ -103,10 +109,10 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
               )}
 
               {isBankTransfer && refund.status === "SUCCEEDED" && !refund.proofImageUrl && (
-                <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                <p className="mt-3 text-xs font-medium text-[#66727C]">
                   {refund.completionMethod === "SEPAY_WEBHOOK"
-                    ? localize("Khoản hoàn đã được ngân hàng xác nhận tự động; kênh này không bắt buộc ảnh biên lai.", "This refund was confirmed automatically by the bank; a receipt image is not required.")
-                    : localize("Khoản hoàn đã được ghi nhận hoàn tất trong sổ đối soát; ảnh biên lai không bắt buộc.", "This refund was recorded as completed in the reconciliation ledger; a receipt image is not required.")}
+                    ? localize("Hệ thống đã đối chiếu khoản hoàn với giao dịch tiền ra qua SePay.", "The refund was matched to the outgoing bank transfer through SePay.")
+                    : localize("Hồ sơ khoản hoàn này chưa lưu ảnh biên lai.", "This refund record has no receipt image.")}
                 </p>
               )}
               {refund.channel === "CASH_AT_COUNTER" && refund.status === "SUCCEEDED" && (

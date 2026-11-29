@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriComponentsBuilder;
 
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -64,7 +65,7 @@ public class SePayApiClient {
         int maxPages = Math.max(1, Math.min(config.getReconciliationMaxPages(), 100));
         List<SePayApiTransaction> result = new ArrayList<>();
         for (int page = 1; page <= maxPages; page++) {
-            String url = UriComponentsBuilder.fromUriString(baseUrl + "/transactions")
+            URI uri = UriComponentsBuilder.fromUriString(baseUrl + "/transactions")
                     .queryParam("transfer_type", transferType)
                     .queryParamIfPresent("bank_account_id", optional(config.getApiBankAccountId()))
                     .queryParam("transaction_date_from", fromDate)
@@ -74,10 +75,10 @@ public class SePayApiClient {
                     .queryParam("timestamp_format", "iso8601")
                     .build()
                     .encode()
-                    .toUriString();
+                    .toUri();
 
             SePayTransactionListResponse response = restClient.get()
-                    .uri(url)
+                    .uri(uri)
                     .header(HttpHeaders.AUTHORIZATION, "Bearer " + config.getApiAccessToken().trim())
                     .retrieve()
                     .body(SePayTransactionListResponse.class);

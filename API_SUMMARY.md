@@ -64,7 +64,7 @@ Quy uoc:
 - `GET /api/rooms/available`
 - `GET /api/reservations/availability`
 - `POST /api/payments/create` (public o lop security, nhung service van kiem tra user so huu reservation hoac `X-Guest-Token` hop le va bat buoc `Idempotency-Key`)
-- `POST /api/payments/sepay/webhook` (khong dung JWT; bat buoc `Authorization: Apikey ...` hop le)
+- `POST /api/payments/sepay/webhook` (xác thực bằng HMAC-SHA256 hoặc API key theo cấu hình)
 - `GET /api/payments/result/{transactionId}`
 
 ### Can dang nhap
@@ -91,7 +91,7 @@ Quy uoc:
 3. `POST /api/payments/create` voi `provider: "SEPAY"` (neu bo trong provider thi backend mac dinh `SEPAY`). Guest gui them `X-Guest-Token`; moi client gui `Idempotency-Key`. Backend chi tao RoomHold khi phat hanh QR `DEPOSIT`.
 4. Backend tu tinh tien coc/final payment, tao payment `PENDING`, ma chuyen khoan rieng va thoi gian het han. Response tra `transactionId`, `paymentUrl` cua trang theo doi, `qrCodeUrl`, `transferContent`, thong tin tai khoan nhan, `expectedAmount`, `expiresAt`.
 5. Frontend hien VietQR va poll `GET /api/payments/result/{transactionId}`. Endpoint polling public, `Cache-Control: no-store`, va cung tra lai thong tin QR de reload trang khong mat phien thanh toan.
-6. Khi tien vao, SePay goi `POST /api/payments/sepay/webhook`. Backend xac minh API key, chong trung event, doi chieu tai khoan + ma chuyen khoan + so tien roi moi cap nhat `PENDING -> SUCCESS` va RoomHold `CONVERTED`.
+6. Khi tien vao, SePay goi `POST /api/payments/sepay/webhook`. Backend xac thuc webhook, chong trung event, doi chieu tai khoan + ma chuyen khoan + so tien roi moi cap nhat `PENDING -> SUCCESS` va RoomHold `CONVERTED`.
 7. Thanh toan coc thanh cong chuyen reservation sang `DRAFT`; `PATCH /api/reservations/confirm/{id}` chi confirm neu tong payment hop le >= requiredDeposit (hien la 50% total), sau do reservation `CONFIRMED`.
 8. Staff `PATCH /api/reservations/check-in/{id}` gui danh sach phong + guest va `Idempotency-Key`. Mot reservation co the gom nhieu RoomType va quantity; backend bat buoc gan du tung slot dung RoomType. Mot Room vat ly chi duoc thuoc mot active stay trong khoang thoi gian chong lap.
 9. `GET /api/reservations/{id}/final-payment` tra `totalAmount`, `paidAmount`, `remainingAmount = total - paid`, `fullyPaid`.
@@ -213,7 +213,7 @@ Base path: `/api/payments`
 | Method | Endpoint | Body / Params | Mo ta |
 | --- | --- | --- | --- |
 | POST | `/api/payments/create` | Body `PaymentRequest` voi `provider: "SEPAY"`; header `Idempotency-Key`; guest gui `X-Guest-Token` | Tao/tra lai giao dich SePay VietQR `PENDING`; backend tu tinh so tien. Tra canonical UTC fields song song alias local |
-| POST | `/api/payments/sepay/webhook` | Raw JSON SePay; header `Authorization: Apikey <key>` | Webhook public ve network nhung bat buoc API key hop le; ghi nhan ca `in` va `out`, xu ly idempotent theo event SePay |
+| POST | `/api/payments/sepay/webhook` | JSON gốc, `X-SePay-Signature` và `X-SePay-Timestamp` khi dùng HMAC, hoặc `Authorization: Apikey <key>` khi cấu hình API key | Xác thực sự kiện tiền vào và tiền ra. Cùng một giao dịch chỉ được ghi sổ một lần. |
 | GET | `/api/payments/sepay/events/review` | Khong co | Staff/Admin lay cac receipt SePay `REVIEW_REQUIRED` chua ghep duoc payment; response `no-store` |
 | GET | `/api/payments/result/{transactionId}` | UUID giao dich noi bo | Public polling cho trang ket qua; tra status, amount/expectedAmount/receivedAmount va thong tin VietQR neu la SePay |
 | POST | `/api/payments/cash` | Body `PaymentRequest`, header `Idempotency-Key` | Staff/Admin ghi nhan tien mat tai quay |
@@ -223,15 +223,15 @@ Base path: `/api/payments`
 | GET | `/api/payments/refunds/pending` | Khong co | Staff/Admin lay hang doi hoan tien dang can xu ly |
 | GET | `/api/payments/refunds/payout-config` | Khong co | Staff/Admin lay metadata tai khoan nguon da che; khong tra credential chuyen tien |
 | GET | `/api/payments/refund/{refundId}/manual-details` | Path `refundId` | Staff/Admin lay ba thong tin nguoi nhan, noi dung hoan duy nhat va URL VietQR de chuyen khoan |
-| PATCH | `/api/payments/refund/{refundId}/manual-fallback/open` | Body `{ "reason": "..." }`, header `Idempotency-Key` | Chi Admin mo fallback truoc timeout; khong hoan tat refund |
-| PATCH | `/api/payments/refund/{refundId}/manual-complete` | Body `ManualRefundCompleteRequest`, header `Idempotency-Key` | Fallback sau timeout/Admin mo; bat buoc ly do, proof tuy chon |
+| PATCH | `/api/payments/refund/{refundId}/manual-fallback/open` | Body `{ "reason": "..." }`, header `Idempotency-Key` | Chi Admin mo khi doi soat tu dong gap su co, bat buoc ghi ly do |
+| PATCH | `/api/payments/refund/{refundId}/confirm` | Body `BankRefundConfirmationRequest`, header `Idempotency-Key` | Tuong thich voi ho so cu dang cho xac nhan tai quay. Giao dich SePay moi khop ma va so tien tu hoan tat |
+| PATCH | `/api/payments/refund/{refundId}/manual-complete` | Body `ManualRefundCompleteRequest`, header `Idempotency-Key` | Staff/Admin sau khi Admin mo du phong. Bat buoc ly do, thoi diem chuyen va anh bien lai |
 | PATCH | `/api/payments/refund/{refundId}/retry` | Header `Idempotency-Key` | Reactivate nghia vu hoan QR/tien mat da `CANCELLED`; khong go bo nghia vu hoan |
 
 ### Xac thuc webhook SePay
 
-- Contract hien hanh dung `Authorization: Apikey <SEPAY_WEBHOOK_API_KEY>` va so sanh constant-time.
-- `SEPAY_WEBHOOK_SECRET` la alias tuong thich cho API key local cu. HMAC raw-body chi la fallback legacy qua `SEPAY_WEBHOOK_HMAC_SECRET` khi khong co API key.
-- Khi API key da cau hinh, header sai tra `401` va khong duoc ha cap sang HMAC. Request hop le tra `200` voi `{"success":true}`.
+- Với HMAC-SHA256, cấu hình `SEPAY_WEBHOOK_HMAC_SECRET` (hoặc tên cũ `SEPAY_WEBHOOK_SECRET`). Máy chủ kiểm chữ ký trên thời điểm gửi và nội dung JSON gốc.
+- Nếu có `SEPAY_WEBHOOK_API_KEY`, máy chủ yêu cầu `Authorization: Apikey <key>`. Xác thực sai trả `401`. Phản hồi `200` với `{"success":true}` xác nhận tiếp nhận. Kết quả ghi nhận tiền hoặc đưa vào hàng chờ đối soát được lưu theo sự kiện.
 - Event trung `id`/reference khong ghi nhan payment hay tao refund lan hai.
 
 ### Quy tac ghi nhan SePay
@@ -245,18 +245,18 @@ Base path: `/api/payments`
 - Thua tien: payment thanh cong trong pham vi con phai thu va tao hoan thu cong phan thua; checkout bi chan den khi khoan hoan bat buoc hoan tat.
 - Tien den muon khi payment/reservation khong con du dieu kien: khong credit reservation, chuyen `REFUND_PENDING` va tao hoan thu cong toan bo.
 - Lan chuyen thu hai cho payment da `SUCCESS`, `REFUND_PENDING` hoac `REFUNDED` duoc ghi thanh giao dich bo sung rieng va dua toan bo vao hang doi hoan; khong cong them vao reservation.
-- Giao dich `out` chi hoan tat refund QR `REQUESTED/PROCESSING` khi noi dung chua dung mot `refund_code` va `transferAmount == expected_amount`; sai/khong khop vao `REVIEW_REQUIRED`.
+- Với `out`, đúng tài khoản chi, một mã `RF` trong nội dung chuyển và đúng số tiền sẽ tự hoàn tất khoản chờ (`SUCCEEDED`). Giao dịch sai mã hoặc sai tiền vào hàng đợi đối soát. Cấu hình webhook cho cả hai chiều, giữ `LP` cho tiền vào và `RF` cho tiền hoàn. Ứng dụng tạo mã hoàn bằng `RF` theo sau bởi 16 ký tự hệ thập lục phân.
 
 ### Reconciliation SePay
 
 - Scheduler doc ca giao dich tien vao va tien ra trong khoang lookback cau hinh, co the gioi han dung tai khoan bang `SEPAY_API_BANK_ACCOUNT_ID`, moi trang toi da 100 ban ghi, tiep tuc theo `meta.pagination.has_more` den `sepay.reconciliation-max-pages` (backend gioi han 1-100 trang).
-- Moi event xu ly idempotent theo thu tu provider event ID -> merchant + provider transaction ID -> fingerprint; scoped bank reference la alias compatibility cuoi. Event `REVIEW_REQUIRED` duoc phep thu ghep lai, con event da `PROCESSED`/`IGNORED` khong xu ly lai.
+- Webhook và tác vụ đối soát dùng chung định danh giao dịch. Sự kiện `REVIEW_REQUIRED` có thể được đối chiếu lại. Với hồ sơ cũ còn `PROCESSING` đã gắn đúng sự kiện tiền ra `PROCESSED`, khi nhận lại sự kiện đó hệ thống hoàn tất khoản còn chờ. Khoản đã hoàn giữ nguyên bút toán.
 
 ### Hoan tien
 
 - `SEPAY`: he thong khong phat lenh chuyen tien; Staff/Admin quet QR trong app ngan hang. SePay tu dong xac nhan giao dich tien ra qua webhook/reconciliation.
 - Khach chi nhap ba thong tin nhin thay: ngan hang, so tai khoan, ho ten chu tai khoan. `bankCode` duoc suy ra tu lua chon ngan hang; du lieu nhay cam duoc ma hoa trong DB va API khach chi doc ban da che.
-- Staff/Admin lay `manual-details`, quet VietQR va ghi dung `refund_code`. UI cho SePay tu dong cap nhat `SUCCEEDED`; `manual-complete` chi la fallback sau timeout/Admin mo, bat buoc ly do va proof tuy chon.
+- Nhân viên hoặc quản trị viên lấy `manual-details`, quét VietQR và chuyển đúng `refund_code`. Webhook khớp tự hoàn tất khoản hoàn và ghi chi. Khi thiếu thông báo phù hợp, quản trị viên ghi lý do và mở `manual-fallback/open`. Nhân viên đối chiếu giao dịch, nhập giờ chuyển, tải biên lai lên và gọi `manual-complete`. Thông báo phù hợp đầu tiên đến sau đó được gắn với khoản đã chốt để đối chiếu. Một giao dịch tiền ra khác dùng lại mã này vẫn phải kiểm tra riêng.
 - `CASH`: Staff/Admin xac nhan da giao tien tai quay; khong can anh minh chung.
 - `refundRoute: "MIXED"` nghia la reservation co ca nghia vu hoan chuyen khoan QR va tien mat.
 
@@ -289,7 +289,7 @@ Base path: `/files`
 
 | Method | Endpoint | Body / Params | Mo ta |
 | --- | --- | --- | --- |
-| POST | `/files/upload` | Multipart `file`, `folder`; Staff/Admin cho `REFUND_PROOFS` | Upload anh; folder refund proof nhan them PDF da validate |
+| POST | `/files/upload` | Multipart `file`, `folder`, và `refundId` với `REFUND_PROOFS` | Nhân viên và quản trị viên có thể tải ảnh biên lai JPEG, PNG hoặc WebP cho khoản hoàn đủ điều kiện |
 
 ## Chat
 
@@ -531,7 +531,7 @@ UI chi hien ba truong. `bankCode` la metadata noi bo cua muc ngan hang da chon.
 }
 ```
 
-`proofAssetId` la tuy chon; form khong co truong nhap ma giao dich ngan hang.
+`proofAssetId` bat buoc tro den anh JPEG, PNG hoac WebP da gan voi dung khoan hoan. Luong `confirm` dung cung cac truong, tru `fallbackReason`. `transferredAt` la gio tren bien lai theo mui gio Viet Nam.
 
 ### CreateReviewRequest
 
