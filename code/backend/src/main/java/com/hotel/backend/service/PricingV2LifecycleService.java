@@ -292,7 +292,12 @@ public class PricingV2LifecycleService {
             committedBase = committedBase.add(initialBase);
             plannedRoomCharge = plannedRoomCharge.add(
                     money(commitment.getFinalRoomCharge()));
+            // An early arrival can raise the estimate through the scheduled
+            // departure. Only the booked stay and agreed extensions set the
+            // price against which an early departure gives a discount.
             BigDecimal lineReductionReference = snapshots.stream()
+                    .filter(snapshot -> snapshot.getSnapshotStage() == RateSnapshotStage.COMMITMENT
+                            || snapshot.getSnapshotStage() == RateSnapshotStage.EXTENSION)
                     .map(ReservationRateSnapshot::getFinalRoomCharge)
                     .map(this::money)
                     .max(BigDecimal::compareTo)
