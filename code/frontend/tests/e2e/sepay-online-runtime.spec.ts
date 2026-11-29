@@ -59,8 +59,18 @@ type ManualRefundDetails = {
   status: string;
   transferContent: string;
   awaitingBankConfirmation: boolean;
+  awaitingStaffConfirmation: boolean;
+  completionMethod?: string;
   bankReferenceCode?: string;
 };
+
+function expectCompletedBankRefund(details: ManualRefundDetails) {
+  expect(details.status).toBe("SUCCEEDED");
+  expect(details.completionMethod).toBe("SEPAY_WEBHOOK");
+  expect(details.awaitingBankConfirmation).toBe(false);
+  expect(details.awaitingStaffConfirmation).toBe(false);
+  expect(details.bankReferenceCode).toBeTruthy();
+}
 
 function qaUrl(path: string) {
   return `${QA_API}${path}`;
@@ -339,7 +349,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     expect((await confirm100.json() as ApiEnvelope<Reservation>).data.status).toBe("CONFIRMED");
   });
 
-  test("underpayment cancels immediately; overpayment refunds only the excess; outgoing webhook completes each refund once", async ({ request }) => {
+  test("underpayment cancels, overpayment refunds the excess, and each matching debit completes its refund automatically", async ({ request }) => {
     expect(WEBHOOK_SECRET).not.toBe("");
     expect(MERCHANT_ACCOUNT).not.toBe("");
 
@@ -450,8 +460,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     );
     expect(completedUnderResponse.status()).toBe(200);
     const completedUnder = await completedUnderResponse.json() as ManualRefundDetails;
-    expect(completedUnder.status).toBe("SUCCEEDED");
-    expect(completedUnder.bankReferenceCode).toBeTruthy();
+    expectCompletedBankRefund(completedUnder);
 
     const overCheckIn = hotelLocalDateTime(20, 15, 7);
     const overCheckOut = hotelLocalDateTime(20, 19, 31);
@@ -552,7 +561,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
       { headers: staffHeaders },
     );
     expect(completedOverResponse.status()).toBe(200);
-    expect((await completedOverResponse.json() as ManualRefundDetails).status).toBe("SUCCEEDED");
+    expectCompletedBankRefund(await completedOverResponse.json() as ManualRefundDetails);
 
     const overLedgerResponse = await request.get(
       qaUrl(`/api/payments/booking/${overReservation.id}`),

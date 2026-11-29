@@ -68,6 +68,7 @@ public class PaymentRefundResponse {
     private boolean canCompleteManually;
     private boolean canCompleteCash;
     private boolean awaitingBankConfirmation;
+    private boolean awaitingStaffConfirmation;
 
     public static PaymentRefundResponse from(PaymentRefund refund) {
         var payment = refund.getPaymentTransaction();
@@ -134,24 +135,11 @@ public class PaymentRefundResponse {
                 .completedAtUtc(refund.getCompletedAtUtc())
                 .updatedAt(refund.getUpdatedAt())
                 .canRetry(refund.getStatus() == RefundStatus.CANCELLED)
-                .canCompleteManually(refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER
-                        && java.util.List.of(RefundStatus.REQUESTED,
-                        RefundStatus.PROCESSING,
-                        RefundStatus.READY_FOR_MANUAL_TRANSFER).contains(refund.getStatus())
-                        && refund.getRecipient() != null
-                        && (refund.getManualFallbackOpenedAtUtc() != null
-                        || (refund.getManualFallbackAvailableAtUtc() != null
-                        && !java.time.Instant.now().isBefore(
-                        refund.getManualFallbackAvailableAtUtc()))
-                        || (refund.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER
-                        && refund.getManualFallbackAvailableAtUtc() == null)))
+                .canCompleteManually(refund.isManualFallbackOpen())
                 .canCompleteCash(refund.getChannel() == RefundChannel.CASH_AT_COUNTER
                         && refund.getStatus() == RefundStatus.REQUESTED)
-                .awaitingBankConfirmation(refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER
-                        && java.util.List.of(RefundStatus.REQUESTED,
-                        RefundStatus.PROCESSING,
-                        RefundStatus.READY_FOR_MANUAL_TRANSFER).contains(refund.getStatus())
-                        && refund.getRecipient() != null)
+                .awaitingBankConfirmation(refund.isAwaitingBankConfirmation())
+                .awaitingStaffConfirmation(refund.isAwaitingStaffConfirmation())
                 .build();
     }
 }

@@ -3,7 +3,6 @@ import { apiClient } from "@/lib/api";
 
 export const IMAGE_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 export const IMAGE_UPLOAD_ACCEPT = "image/jpeg,image/png,image/webp";
-export const REFUND_PROOF_UPLOAD_ACCEPT = `${IMAGE_UPLOAD_ACCEPT},application/pdf`;
 
 export type ImageUploadFolder =
   | "AVATAR"
@@ -33,7 +32,6 @@ export interface UploadedImage {
 interface UploadImageOptions {
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
-  allowPdf?: boolean;
   refundId?: string;
 }
 
@@ -46,11 +44,11 @@ export class ImageUploadError extends Error {
   }
 }
 
-export const validateImageFile = (file: File, allowPdf = false) => {
+export const validateImageFile = (file: File) => {
   if (file.size <= 0) throw new ImageUploadError("EMPTY_FILE");
   if (file.size > IMAGE_UPLOAD_MAX_BYTES) throw new ImageUploadError("FILE_TOO_LARGE");
   const normalizedType = file.type.toLowerCase();
-  if (!ALLOWED_IMAGE_TYPES.has(normalizedType) && !(allowPdf && normalizedType === "application/pdf")) {
+  if (!ALLOWED_IMAGE_TYPES.has(normalizedType)) {
     throw new ImageUploadError("UNSUPPORTED_TYPE");
   }
 };
@@ -95,7 +93,7 @@ export async function uploadImage(
   folder: ImageUploadFolder,
   options: UploadImageOptions = {},
 ): Promise<UploadedImage> {
-  validateImageFile(file, options.allowPdf);
+  validateImageFile(file);
 
   const body = new FormData();
   body.append("file", file);
@@ -115,6 +113,7 @@ export async function uploadImage(
   });
 
   const uploaded = parseUploadResponse(response.data);
+  if (folder === "REFUND_PROOFS" && !uploaded.assetId) throw new ImageUploadError("INVALID_RESPONSE");
   options.onProgress?.(100);
   return uploaded;
 }

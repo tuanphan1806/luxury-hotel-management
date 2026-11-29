@@ -49,7 +49,7 @@ public class PaymentRefund {
     @JoinColumn(name = "provider_event_id")
     private PaymentProviderEvent providerEvent;
 
-    /** Giao dịch tiền ra đã hoàn tất refund; khác với providerEvent nguồn tiền vào. */
+    /** Giao dịch tiền ra đã được đối chiếu với khoản hoàn này. */
     @OneToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "completion_provider_event_id", unique = true)
     private PaymentProviderEvent completionProviderEvent;
@@ -176,6 +176,22 @@ public class PaymentRefund {
     @UpdateTimestamp
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+
+    public boolean isAwaitingBankConfirmation() {
+        return channel == RefundChannel.MANUAL_BANK_TRANSFER && recipient != null
+                && completionProviderEvent == null
+                && (status == RefundStatus.REQUESTED || status == RefundStatus.PROCESSING
+                    || status == RefundStatus.READY_FOR_MANUAL_TRANSFER);
+    }
+
+    public boolean isAwaitingStaffConfirmation() {
+        return channel == RefundChannel.MANUAL_BANK_TRANSFER && status == RefundStatus.PROCESSING
+                && completionProviderEvent != null;
+    }
+
+    public boolean isManualFallbackOpen() {
+        return isAwaitingBankConfirmation() && manualFallbackOpenedAtUtc != null;
+    }
 
     @PrePersist
     void inferLegacyChannel() {

@@ -44,6 +44,6 @@ public class SePayConfig {
     /** Giới hạn request webhook theo địa chỉ peer đã được resolver xác thực. */
     private int webhookRateLimitPerMinute = 120;
     private int paymentTimeoutMinutes = 5;
-    /** Thời gian chờ webhook giao dịch tiền ra trước khi cho phép fallback. */
+    /** Mốc chờ phục vụ đối soát, lưu tương thích với các khoản hoàn trước đây. */
     private int refundWebhookTimeoutMinutes = 45;
 }

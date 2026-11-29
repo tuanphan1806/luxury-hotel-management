@@ -39,7 +39,7 @@ public class FileController {
     private final MediaAssetService mediaAssetService;
     private final PaymentRefundService paymentRefundService;
 
-    @Operation(summary = "Upload media", description = "Upload validated images; REFUND_PROOFS also accepts PDF")
+    @Operation(summary = "Upload media", description = "Upload validated images, including refund receipts")
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasRole('ADMIN')"
             + " or (hasRole('STAFF') and #folder == T(com.hotel.backend.constant.UploadFolder).REFUND_PROOFS)"
@@ -54,6 +54,15 @@ public class FileController {
                 && (refundId == null || refundId.isBlank())) {
             throw new ValidationException(
                     "refundId không được để trống khi tải minh chứng hoàn tiền");
+        }
+
+        User currentUser = authentication != null
+                && authentication.getPrincipal() instanceof User user ? user : null;
+        if (folder == UploadFolder.REFUND_PROOFS) {
+            paymentRefundService.checkProofUploadAllowed(refundId.trim(), currentUser);
+            if ("application/pdf".equalsIgnoreCase(file.getContentType())) {
+                throw new ValidationException("Minh chứng hoàn tiền phải là ảnh JPEG, PNG hoặc WebP");
+            }
         }
 
         String principal = authentication == null ? "anonymous" : authentication.getName();
@@ -83,8 +92,6 @@ public class FileController {
         }
 
         if (folder == UploadFolder.REFUND_PROOFS) {
-            User currentUser = authentication != null
-                    && authentication.getPrincipal() instanceof User user ? user : null;
             paymentRefundService.attachManualTransferProof(
                     refundId.trim(), asset.getId(), currentUser);
         }

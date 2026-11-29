@@ -1,5 +1,7 @@
 package com.hotel.backend.integration;
 
+import org.springframework.security.access.AccessDeniedException;
+import com.hotel.backend.exception.AppException;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.dto.request.*;
 import com.hotel.backend.dto.response.FinalPaymentResponse;
@@ -265,37 +267,25 @@ class ReservationScenarioIntegrationTest {
         assertEquals(paid, refund.getAmount());
         assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
 
-        User refundStaff = userRepository.save(staff());
-        String cancellationProofSuffix = suffix();
-        MediaAsset proof = mediaAssetRepository.save(MediaAsset.builder()
-                .url("https://cdn.example.test/refund_proofs/cancel-"
-                        + cancellationProofSuffix + ".webp")
-                .objectKey("refund_proofs/cancel-" + cancellationProofSuffix + ".webp")
-                .purpose(UploadFolder.REFUND_PROOFS)
-                .status(MediaAssetStatus.TEMPORARY)
-                .contentType("image/webp")
-                .fileSize(24_000L)
-                .width(1200)
-                .height(900)
-                .uploadedByUserId(refundStaff.getId())
-                .build());
-        paymentRefundService.attachManualTransferProof(refund.getId(), proof.getId(), refundStaff);
+        User admin = userRepository.save(admin());
+        var fallback = new ManualRefundFallbackOpenRequest();
+        fallback.setReason("Quản trị viên đã kiểm tra giao dịch nhưng khách sạn chưa nhận được sự kiện ngân hàng");
+        String refundId = refund.getId();
+        paymentRefundService.openManualFallback(refundId, fallback, admin);
+        var details = paymentRefundService.getManualDetails(refundId);
+        MediaAsset proof = refundReceipt(admin);
+        paymentRefundService.attachManualTransferProof(refundId, proof.getId(), admin);
         reloadPersistenceContext();
         assertEquals(ReservationStatus.CANCELLATION_PENDING,
-                reservationRepository.findById(reservation.getId()).orElseThrow().getStatus(),
-                "Upload proof alone must not finalize the reservation");
+                reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
 
-        var details = paymentRefundService.getManualDetails(refund.getId());
-        refund = paymentRefundRepository.findById(refund.getId()).orElseThrow();
-        refund.setManualFallbackAvailableAtUtc(Instant.now().minusSeconds(1));
-        paymentRefundRepository.save(refund);
-        reloadPersistenceContext();
         ManualRefundCompleteRequest completion = new ManualRefundCompleteRequest();
         completion.setRecipientId(details.getRecipientId());
         completion.setRecipientVersion(details.getRecipientVersion());
-        completion.setTransferredAt(LocalDateTime.now());
-        completion.setFallbackReason("SePay không gửi webhook sau thời gian chờ");
-        paymentRefundService.completeManualTransfer(refund.getId(), completion, refundStaff);
+        completion.setTransferredAt(LocalDateTime.now().minusMinutes(1));
+        completion.setProofAssetId(proof.getId());
+        completion.setFallbackReason(fallback.getReason());
+        paymentRefundService.completeManualTransfer(refundId, completion, admin);
         reloadPersistenceContext();
 
         assertEquals(ReservationStatus.CANCELLED,
@@ -304,7 +294,7 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
-    void staffQrCancellationKeepsPreviousStatusUntilSePayOutgoingIsConfirmed() {
+    void legacyMatchedDebitStillSupportsDeskConfirmationWithAReceipt() {
         RoomType roomType = roomType(2);
         room(roomType);
         User customer = customer();
@@ -345,8 +335,61 @@ class ReservationScenarioIntegrationTest {
         assertEquals(ReservationStatus.CONFIRMED,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
 
+        PaymentProviderEvent outgoing = outgoingFor(refund);
+        User staff = userRepository.save(staff());
+        String refundId = refund.getId();
+        var request = new BankRefundConfirmationRequest();
+        var details = paymentRefundService.getManualDetails(refundId);
+        request.setRecipientId(details.getRecipientId());
+        request.setRecipientVersion(details.getRecipientVersion());
+        var proof = refundReceipt(staff);
+        assertThrows(AppException.class, () -> paymentRefundService.attachManualTransferProof(refundId, proof.getId(), staff));
+        assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
+
+        // Recreate the state persisted by versions that required a desk receipt after a match.
+        refund.setCompletionProviderEvent(outgoing);
+        refund.setStatus(RefundStatus.PROCESSING);
+        paymentRefundRepository.saveAndFlush(refund);
+        reloadPersistenceContext();
+        var bankDetails = paymentRefundService.getManualDetails(refundId);
+        assertNotNull(bankDetails.getBankConfirmedAtUtc());
+        assertEquals(outgoing.getBankReferenceCode(), bankDetails.getBankReferenceCode());
+        assertNull(bankDetails.getRefundQrCodeUrl());
+        assertFalse(bankDetails.isFallbackAvailable());
+        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
+        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertTrue(reservationService.getReservation(reservation.getId(), customer, null).getRefunds().get(0).isAwaitingStaffConfirmation());
+
+        request.setTransferredAt(LocalDateTime.now().minusMinutes(1));
+        assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
+        paymentRefundService.attachManualTransferProof(refundId, proof.getId(), staff);
+        assertNull(reservationService.getReservation(reservation.getId(), customer, null).getRefunds().get(0).getProofImageUrl());
+        request.setProofAssetId(proof.getId() + 1);
+        assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
+        request.setProofAssetId(proof.getId());
+        request.setTransferredAt(null);
+        assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
+        request.setTransferredAt(LocalDateTime.now().plusDays(1));
+        assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
+        request.setTransferredAt(LocalDateTime.now().minusMinutes(1));
+        var finished = paymentRefundService.completeBankConfirmedRefund(refundId, request, staff);
+        assertEquals(finished.getCompletedAtUtc(), paymentRefundService.completeBankConfirmedRefund(refundId, request, staff).getCompletedAtUtc());
+        reloadPersistenceContext();
+
+        PaymentRefund completed = paymentRefundRepository.findById(refund.getId()).orElseThrow();
+        assertEquals(RefundStatus.SUCCEEDED, completed.getStatus());
+        assertEquals(RefundCompletionMethod.SEPAY_WEBHOOK, completed.getCompletionMethod());
+        assertEquals(outgoing.getId(), completed.getCompletionProviderEvent().getId());
+        assertEquals(proof.getId(), completed.getProofAsset().getId());
+        assertEquals(staff.getUsername(), completed.getManualTransferredBy());
+        assertEquals(ReservationStatus.CANCELLED,
+                reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
+    }
+
+    private PaymentProviderEvent outgoingFor(PaymentRefund refund) {
         String eventSuffix = suffix();
-        PaymentProviderEvent outgoing = paymentProviderEventRepository.save(
+        return paymentProviderEventRepository.save(
                 PaymentProviderEvent.builder()
                         .provider(PaymentProvider.SEPAY)
                         .providerEventId("refund-out-" + eventSuffix)
@@ -362,16 +405,56 @@ class ReservationScenarioIntegrationTest {
                         .receivedAtUtc(Instant.now())
                         .processingAttempts(1)
                         .build());
-        paymentRefundService.completeFromSePayOutgoing(refund.getId(), outgoing, refund.getAmount());
-        reloadPersistenceContext();
+    }
 
-        PaymentRefund completed = paymentRefundRepository.findById(refund.getId()).orElseThrow();
+    @Test
+    void matchedDebitSettlesCancellationAndReleasesItsHoldAutomatically() {
+        RoomType type = roomType(2);
+        room(type);
+        User guest = customer();
+        Reservation reservation = confirmedReservation(guest, type, 1, 1);
+        reservationService.cancelReservation(reservation.getId(), cancellation("Khách đổi lịch", false), guest, null);
+        reservationService.approveCancellation(reservation.getId(), cancellation("Hoàn tiền đặt phòng", true));
+        reloadPersistenceContext();
+        PaymentRefund refund = paymentRefundRepository.findByReservationId(reservation.getId()).get(0);
+        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        var debit = outgoingFor(refund);
+        var completed = paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount());
         assertEquals(RefundStatus.SUCCEEDED, completed.getStatus());
-        assertEquals(RefundCompletionMethod.SEPAY_WEBHOOK, completed.getCompletionMethod());
-        assertEquals(outgoing.getId(), completed.getCompletionProviderEvent().getId());
-        assertEquals(ReservationStatus.CANCELLED,
-                reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
+        assertEquals(refund.getAmount(), completed.getActualRefundAmount());
+        assertFalse(completed.isAwaitingStaffConfirmation());
+        assertNotNull(completed.getCompletedAtUtc());
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
         assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
+        assertEquals(RefundStatus.SUCCEEDED, reservationService.getReservation(reservation.getId(), guest, null).getRefunds().get(0).getStatus());
+    }
+
+    @Test
+    void aSecondRefundCanReceiveBankDetailsWhileTheFirstIsUnderReview() {
+        Reservation reservation = directConfirmedReservation(LocalDateTime.now().plusDays(1));
+        User admin = userRepository.save(admin());
+        var first = paymentRefundRepository.saveAndFlush(PaymentRefund.builder()
+                .reservation(reservation).channel(RefundChannel.MANUAL_BANK_TRANSFER).provider(PaymentProvider.SEPAY)
+                .status(RefundStatus.AWAITING_CUSTOMER_INFO).requestId("qa-" + suffix()).amount(10_000L).build());
+        var account = new RefundRecipientRequest();
+        account.setBankCode("VCB");
+        account.setBankName("Vietcombank");
+        account.setAccountNumber("000000001234");
+        account.setAccountHolderName("KHACH THU");
+        refundRecipientService.submitForRefund(first.getId(), account, admin, null);
+        var reason = new ManualRefundFallbackOpenRequest();
+        reason.setReason("Đang kiểm tra chứng từ thử");
+        paymentRefundService.openManualFallback(first.getId(), reason, admin);
+        var second = paymentRefundRepository.saveAndFlush(PaymentRefund.builder()
+                .reservation(reservation).channel(RefundChannel.MANUAL_BANK_TRANSFER).provider(PaymentProvider.SEPAY)
+                .status(RefundStatus.AWAITING_CUSTOMER_INFO).requestId("qa-" + suffix()).amount(5_000L).build());
+        account.setAccountNumber("000000005678");
+        refundRecipientService.submit(reservation.getId(), account, admin, null);
+        reloadPersistenceContext();
+        assertEquals("000000001234", paymentRefundService.getManualDetails(first.getId()).getAccountNumber());
+        assertEquals(RefundRecipientStatus.SUBMITTED, paymentRefundService.getManualDetails(first.getId()).getRecipientStatus());
+        assertEquals("000000005678", paymentRefundService.getManualDetails(second.getId()).getAccountNumber());
     }
 
     @Test
@@ -1138,20 +1221,25 @@ class ReservationScenarioIntegrationTest {
         User refundStaff = userRepository.save(staff());
         String readyRefundId = ready.getId();
 
-        // Chuyển khoản ngân hàng không được xác nhận thủ công khi vẫn còn trong
-        // thời gian chờ SePay, dù staff đã điền đủ thông tin fallback.
-        assertThrows(RuntimeException.class,
+        ready.setManualFallbackAvailableAtUtc(Instant.now().minusSeconds(30));
+        paymentRefundRepository.saveAndFlush(ready);
+        assertFalse(paymentRefundService.getManualDetails(readyRefundId).isFallbackAvailable());
+        User refundAdmin = userRepository.save(admin());
+        var proof = refundReceipt(refundStaff);
+        assertThrows(AppException.class,
                 () -> paymentRefundService.completeManualTransfer(readyRefundId, completeRequest, refundStaff));
-
+        assertThrows(AppException.class,
+                () -> paymentRefundService.completeManualTransfer(readyRefundId, completeRequest, refundAdmin));
         ManualRefundFallbackOpenRequest openFallback = new ManualRefundFallbackOpenRequest();
         openFallback.setReason("Admin xác minh ngân hàng không gửi webhook");
-        var opened = paymentRefundService.openManualFallback(
-                readyRefundId, openFallback, userRepository.save(admin()));
-        assertNotNull(opened.getManualFallbackOpenedAtUtc());
-        reloadPersistenceContext();
-        assertEquals(RefundStatus.REQUESTED,
-                paymentRefundRepository.findById(readyRefundId).orElseThrow().getStatus(),
-                "Admin mở fallback chỉ cấp quyền xác nhận, không tự hoàn tất refund");
+        assertThrows(AccessDeniedException.class, () -> paymentRefundService.openManualFallback(readyRefundId, openFallback, refundStaff));
+        assertNotNull(paymentRefundService.openManualFallback(readyRefundId, openFallback, refundAdmin).getManualFallbackOpenedAtUtc());
+        assertThrows(AppException.class,
+                () -> paymentRefundService.completeManualTransfer(readyRefundId, completeRequest, refundStaff));
+        assertThrows(AppException.class,
+                () -> paymentRefundService.completeManualTransfer(readyRefundId, completeRequest, refundAdmin));
+        paymentRefundService.attachManualTransferProof(readyRefundId, proof.getId(), refundStaff);
+        completeRequest.setProofAssetId(proof.getId());
         paymentRefundService.completeManualTransfer(readyRefundId, completeRequest, refundStaff);
         reloadPersistenceContext();
 
@@ -1160,7 +1248,7 @@ class ReservationScenarioIntegrationTest {
         assertEquals(RefundChannel.MANUAL_BANK_TRANSFER, completed.getChannel());
         assertNull(completed.getManualTransferReference());
         assertNull(completed.getProviderRefundTxnId());
-        assertNull(completed.getProofAsset(), "Ảnh minh chứng chỉ là tùy chọn ở fallback");
+        assertEquals(proof.getId(), completed.getProofAsset().getId());
         assertEquals(RefundCompletionMethod.MANUAL_FALLBACK, completed.getCompletionMethod());
         assertEquals(RefundRecipientStatus.VERIFIED, completed.getRecipient().getStatus());
         assertNotNull(completed.getRecipient().getVerifiedAt());
@@ -1169,7 +1257,7 @@ class ReservationScenarioIntegrationTest {
         // minh chứng; không đưa số tài khoản hoặc mã giao dịch ngân hàng ra ngoài.
         ReservationResponse customerView = reservationService.getReservation(reservationId, customer, null);
         assertEquals(1, customerView.getRefunds().size());
-        assertNull(customerView.getRefunds().get(0).getProofImageUrl());
+        assertEquals(proof.getUrl(), customerView.getRefunds().get(0).getProofImageUrl());
         assertEquals(RefundStatus.SUCCEEDED, customerView.getRefunds().get(0).getStatus());
         PaymentTransaction refundedCash = paymentTransactionRepository.findById(cashPaymentId).orElseThrow();
         assertEquals(PaymentProvider.CASH, refundedCash.getRefundProvider());
@@ -1562,6 +1650,14 @@ class ReservationScenarioIntegrationTest {
     private int availableFor(RoomType type, LocalDateTime arrival, LocalDateTime departure) {
         return reservationService.checkAvailability(arrival, departure).stream()
                 .filter(item -> item.getRoomTypeId().equals(type.getId())).findFirst().orElseThrow().getAvailableRooms();
+    }
+
+    private MediaAsset refundReceipt(User operator) {
+        String path = "refund_proofs/test-" + suffix() + ".webp";
+        return mediaAssetRepository.save(MediaAsset.builder()
+                .url("/uploads/" + path).objectKey(path).purpose(UploadFolder.REFUND_PROOFS)
+                .status(MediaAssetStatus.TEMPORARY).contentType("image/webp").fileSize(24000L)
+                .width(1200).height(900).uploadedByUserId(operator.getId()).build());
     }
 
     private void reloadPersistenceContext() {

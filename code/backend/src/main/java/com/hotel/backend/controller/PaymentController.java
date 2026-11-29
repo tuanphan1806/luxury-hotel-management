@@ -1,6 +1,7 @@
 package com.hotel.backend.controller;
 
 import com.hotel.backend.dto.request.PaymentRequest;
+import com.hotel.backend.dto.request.BankRefundConfirmationRequest;
 import com.hotel.backend.dto.request.ManualRefundCompleteRequest;
 import com.hotel.backend.dto.request.ManualRefundFallbackOpenRequest;
 import com.hotel.backend.dto.request.CashRefundCompleteRequest;
@@ -106,9 +107,8 @@ public class PaymentController {
 
     // ==================== SEPAY WEBHOOK ====================
 
-    /** API Key là contract hiện hành của SePay; HMAC chỉ còn là fallback legacy. */
     @Operation(summary = "SePay transaction webhook",
-            description = "Receive a signed incoming-bank-transaction notification from SePay")
+            description = "Receive authenticated incoming payments and outgoing refund notifications from SePay")
     @PostMapping(value = "/sepay/webhook", consumes = "application/json")
     public ResponseEntity<Map<String, Object>> sePayWebhook(
             @RequestBody byte[] rawBody,
@@ -400,6 +400,24 @@ public class PaymentController {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(paymentRefundService.getManualDetails(refundId));
+    }
+
+    @PatchMapping("/refund/{refundId}/confirm")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<PaymentRefundResponse> confirmBankRefund(
+            @PathVariable String refundId,
+            @Valid @RequestBody BankRefundConfirmationRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @AuthenticationPrincipal User currentUser) {
+        return ResponseEntity.ok(idempotencyService.execute(
+                idempotencyKey,
+                "REFUND_CONFIRM_BANK_EVIDENCE",
+                idempotencyService.actorScope(currentUser, null),
+                Map.of("refundId", refundId, "request", request),
+                "PAYMENT_REFUND",
+                () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, currentUser),
+                PaymentRefundResponse::getRefundId,
+                paymentRefundService::getById));
     }
 
     @PatchMapping("/refund/{refundId}/manual-complete")
