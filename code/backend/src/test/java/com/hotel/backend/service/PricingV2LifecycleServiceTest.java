@@ -266,6 +266,32 @@ class PricingV2LifecycleServiceTest {
     }
 
     @Test
+    void earlyArrivalEstimateDoesNotDiscountAnUnchangedTwoHourPackage() {
+        LocalDateTime arrival = LocalDateTime.of(2026, 11, 28, 15, 41);
+        LocalDateTime bookedStart = arrival.plusMinutes(23);
+        LocalDateTime bookedEnd = bookedStart.plusHours(2);
+        configureCommitment(bookedStart, bookedEnd, StayPackage.HOURLY, "70000");
+        reservation.setActualCheckIn(arrival);
+
+        // Staying until the booked end would cross into a third billable hour.
+        ReservationRateSnapshot checkIn = snapshot(
+                2, RateSnapshotStage.CHECK_IN, PricingTransitionReason.HOURLY_WINDOW,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), bookedEnd,
+                money("90000"), money("0"), money("20000"),
+                1, 1, StayPackage.HOURLY, money("70000"));
+        reservation.setTotalAmount(money("90000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(
+                reservationLine.getId())).thenReturn(List.of(commitment, checkIn));
+
+        var preview = service.project(reservation, arrival.plusMinutes(1));
+        assertEquals(money("70000"), preview.plannedRoomCharge());
+        assertEquals(money("70000"), preview.actualRoomCharge());
+        assertEquals(money("70000"), preview.projectedTotalAmount());
+        assertEquals(money("-20000"), preview.deltaAmount());
+        assertEquals(money("0"), preview.earlyCheckoutAdjustment());
+    }
+
+    @Test
     void dailyEarlyCheckoutRepricesFullUsageInsteadOfKeepingDailyFloor() {
         configureCommitment(
                 LocalDateTime.of(2026, 8, 1, 12, 0),
