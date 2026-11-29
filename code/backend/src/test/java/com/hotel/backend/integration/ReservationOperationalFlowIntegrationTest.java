@@ -210,6 +210,25 @@ class ReservationOperationalFlowIntegrationTest {
         }
     }
 
+    @Test
+    void prepaidGuestArrivingEarlyOwesNothingAndGetsNoDiscountWithinTheBookedBlock() {
+        try (MockedStatic<LocalDateTime> ignored = freezeAtDaytime()) {
+            Fixture fixture = confirmedFixture(LocalDateTime.now().plusMinutes(30), 1);
+            payRemainingDirectly(fixture.reservationId(), PaymentProvider.SEPAY);
+            checkIn(fixture);
+            var reconciliation = reservationService.getCheckoutReconciliation(fixture.reservationId(), staff());
+
+            assertEquals(100_000L, reconciliation.getPlannedRoomCharge());
+            assertEquals(100_000L, reconciliation.getActualRoomCharge());
+            assertEquals(100_000L, reconciliation.getAcceptedAmount());
+            assertEquals(0L, reconciliation.getOutstandingAmount());
+            assertEquals(0L, reconciliation.getUncoveredRefundAmount());
+            assertEquals(0L, reconciliation.getEarlyCheckoutAdjustment());
+            assertEquals(ReservationStatus.CHECKED_OUT,
+                    reservationService.checkOut(fixture.reservationId()).getStatus());
+        }
+    }
+
     /**
      * TC-CO-02 - Checkout trong cùng đơn vị giờ tính giá không bị giảm hoặc
      * cộng thêm tiền.
