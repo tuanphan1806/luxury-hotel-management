@@ -43,6 +43,7 @@ class ReservationAuditServiceTest {
     @Mock ReservationAuditLogRepository auditRepository;
     @Mock AuditNotificationOutboxRepository outboxRepository;
     @Mock UserRepository userRepository;
+    @Mock com.hotel.backend.repository.MediaAssetRepository mediaAssets;
 
     private ReservationAuditService service;
 
@@ -51,7 +52,7 @@ class ReservationAuditServiceTest {
         service = new ReservationAuditService(
                 auditRepository, outboxRepository,
                 new com.hotel.backend.scheduled.MaintenancePollGate(true, 900000),
-                userRepository, new ObjectMapper());
+                userRepository, new ObjectMapper(), mediaAssets);
         ReflectionTestUtils.setField(service, "configuredAlertRecipients", "ops@example.com");
         User admin = User.builder()
                 .fullName("Admin audit")
@@ -126,6 +127,23 @@ class ReservationAuditServiceTest {
         assertNull(replay);
         verify(auditRepository, times(1)).save(any(ReservationAuditLog.class));
         verify(outboxRepository, times(1)).save(any(AuditNotificationOutbox.class));
+    }
+
+    @Test
+    void historyResolvesUrlOnlyReceiptsWithoutRewritingOldEventsOrReturningExternalLinks() {
+        var mapper = new ObjectMapper();
+        var before = mapper.createObjectNode().put("proofUrl", "https://archive.example.test/previous");
+        var after = mapper.createObjectNode().put("proofUrl", "https://archive.example.test/latest").put("proofAssetId", "24");
+        var unknown = mapper.createObjectNode().put("proofImageUrl", "https://archive.example.test/unknown");
+        var log = ReservationAuditLog.builder().action(ReservationAuditAction.REFUND)
+                .oldValueJson(before).newValueJson(after).detailJson(unknown).build();
+        when(auditRepository.findByReservationIdOrderByOccurredAtUtcDescIdDesc(88L)).thenReturn(List.of(log));
+        when(mediaAssets.findReceiptIdByUrl(before.get("proofUrl").asText())).thenReturn(java.util.Optional.of(21L));
+        var shown = service.getByReservation(88L).get(0);
+        assertEquals("/api/refund-proofs/21", shown.getOldValue().get("proofUrl").asText());
+        assertEquals("/api/refund-proofs/24", shown.getNewValue().get("proofUrl").asText());
+        assertFalse(shown.getDetail().has("proofImageUrl"));
+        assertTrue(before.get("proofUrl").asText().startsWith("https://"));
     }
 
     @Test

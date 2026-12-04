@@ -4,7 +4,6 @@ import com.hotel.backend.constant.MediaAssetStatus;
 import com.hotel.backend.entity.MediaAsset;
 import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.repository.MediaAssetRepository;
-import com.hotel.backend.storage.UploadStorage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
@@ -27,7 +26,7 @@ import java.util.List;
 public class MediaAssetCleanupService {
 
     private final MediaAssetRepository mediaAssetRepository;
-    private final UploadStorage uploadStorage;
+    private final FileStorageService fileStorage;
 
     public int cleanupExpired(Duration temporaryTtl, Duration orphanedTtl, int requestedBatchSize) {
         Duration safeTemporaryTtl = requirePositive(temporaryTtl, "TTL file tạm");
@@ -44,7 +43,7 @@ public class MediaAssetCleanupService {
         int deleted = 0;
         for (MediaAsset asset : expired) {
             try {
-                uploadStorage.delete(asset.getObjectKey());
+                fileStorage.delete(asset.getObjectKey());
                 asset.setStatus(MediaAssetStatus.DELETED);
                 asset.setDeletedAt(now);
                 asset.setOwnerType(null);
@@ -79,7 +78,7 @@ public class MediaAssetCleanupService {
                     return;
                 }
                 try {
-                    uploadStorage.delete(objectKey);
+                    fileStorage.delete(objectKey);
                 } catch (IOException | RuntimeException cleanupError) {
                     log.error("Không thể rollback object sau khi lưu metadata thất bại: {}",
                             objectKey, cleanupError);

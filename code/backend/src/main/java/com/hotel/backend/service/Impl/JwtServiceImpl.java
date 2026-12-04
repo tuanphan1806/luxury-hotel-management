@@ -69,7 +69,6 @@ public class JwtServiceImpl implements JwtService{
     }
 
     public String generateAccessToken(String username, List<String> authorities, long securityVersion){
-        log.info("Generate AccessToken for username {} with authorities {}", username,authorities);
         Map<String,Object> claims=new HashMap<>();
 
         claims.put("role", authorities);
@@ -79,7 +78,6 @@ public class JwtServiceImpl implements JwtService{
         return generateToken(claims, username);
     }
     public String generateRefreshToken(String username, List<String> authorities, long securityVersion){
-        log.info("Generate RefreshToken for username {} with authorities {}", username,authorities);
         Map<String,Object> claims=new HashMap<>();
 
         claims.put("role", authorities);
@@ -111,7 +109,6 @@ public class JwtServiceImpl implements JwtService{
     }
 
     private String generateToken(Map<String, Object> claims, String username) {
-        log.info("Generate AccessToken for user {} with claims {}", username, claims);
         return Jwts.builder()
                 .id(UUID.randomUUID().toString()) 
                 .claims(claims)
@@ -122,7 +119,6 @@ public class JwtServiceImpl implements JwtService{
                 .compact();
     }
     private String generateRefershToken(Map<String, Object> claims, String username) {
-        log.info("Generate RefershToken for user {} with claims {}", username, claims);
         return Jwts.builder()
                 .id(UUID.randomUUID().toString())
                 .claims(claims)

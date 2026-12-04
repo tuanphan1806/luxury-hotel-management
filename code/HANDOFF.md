@@ -1,5 +1,66 @@
 ## Task handoff
 
+### SePay payments and refunds, 2026-11-29
+
+The live webhook now accepts both `LP` and `RF` for both transfer directions. The application changes are local. A matching outgoing transfer settles the refund once. If a bank notification is missing, an administrator can open the exception and staff can finish it with the transfer time and a receipt. A matching notification arriving later links to the existing settlement. The real UAT09 refund on 28 November used the documented manual workflow. [Test results and environments](../output/ra-soat-datn/du-lieu/kiem-thu-lai-webhook-20261129/ket-qua.json)
+
+### Homepage hero photo and composition — 2026-10-02 (local only)
+
+- Branch `chore/home-hero-20261001`: use the supplied hotel/pool photo adapted
+  to a local 1600x900 WebP (238126 bytes) and matching VI/EN headline/alt text.
+- User rejected the full-image aspect-ratio layout. Restored the compact
+  overlay composition from their screenshot, with image below the 80px header,
+  focal point 58%/15%, and stronger mobile shading for readable text.
+- Cover intentionally crops edges on differing viewport ratios. No full-image
+  visibility guarantee when zooming out; no separate mobile text panel.
+- Final lint, production build and diff whitespace check pass. Chrome visual
+  checks at 1440px and 386px CSS widths show no horizontal overflow; screenshots
+  in `output/home-hero-2026-10-02/`. Temporary viewport override reset.
+- Hero commit `a9f1512` changes no business contracts or schema. PR #169 targets
+  develop. Release CI then found Jackson and braces security advisories.
+- Jackson BOM patched 2.21.6 -> 2.21.7 in `4bb0072`; 741 local unit tests pass.
+  Local migration gate cannot start Docker; CI PostgreSQL/container gates pass
+  on that commit. No schema or API change.
+- Commit `10fc71c` applies a pnpm depth-guard patch to the dev-only braces chain
+  and adds 12 regression checks. OSV/pnpm version-only advisory exceptions cover
+  only the locally remediated GHSA-vfj7-8cjw-p6xm. Review deadline 2026-10-17 is
+  enforced by OSV expiry and required frontend tests. See frontend/patches/README.md.
+- Local frontend lint, coverage (133 tests before adding expiry check) and build
+  pass; final focused security suite 12/12 passes. Combined release CI pending.
+- Image-generation prompt/provenance: `output/home-hero-2026-10-01/README.md`.
+
+### Production rollout verification — 2026-10-01
+
+- PRs #167 and #168 passed all 12 checks and merged into main `0e5c36d`
+  and develop `b4e0346`; their source trees match. Main Quality gates #376,
+  CodeQL #96 and develop Quality gates #377 passed after merge.
+- Vercel production is Ready on `0e5c36d`, deployment
+  `8PHRHxY5mZQ6KgusKUks8tQbvUv9`, serving `www.luxuryhotelvn.site`.
+- Render did not auto-start the frontend-only follow-up. After all main CI
+  checks passed, manually deployed exact main `0e5c36d`; deployment
+  `dep-daut40vpn0mc7392fh9g` became Live at 10:29:36 ICT.
+- Verified public readiness 200/UP before changing the existing service health
+  path to `/actuator/health/readiness`. Resulting configuration deployment
+  `dep-daut7irncjis73889r40` became Live at 10:33:14 ICT. Restored Blueprint
+  Auto Sync to Yes; service auto-deploy remains After CI Checks Pass.
+- Public catalog at 10:34 ICT: 200, success=true, all six room types, 0.214s
+  total (gzip). Readiness: 200/UP in 0.309s. Homepage displayed room data;
+  no console warning/error captured. No payment, email or reservation mutation.
+- Startup still took 139.996s / 142.597s on Render Free. Warm-response checks
+  do not establish cold-start improvement. No keep-awake monitor was enabled.
+- On resuming at ~16:31 ICT, Neon compute `ep-falling-brook-b3vrzziw` was
+  Suspended (UI: an hour ago), confirming autosuspend after this rollout.
+  Render was also idle; a readiness request hit the 15s timeout and logs show
+  a fresh process starting at 16:31:47 ICT. This is not evidence that database
+  sleep was observed while Render remained warm. Real pending work still
+  consumes compute; no guarantee that Free quota can never be exhausted.
+- Final 16:34 ICT cold-start verification: `Started BackendApplication in
+  167.405 seconds` (process 174.315s); subsequent readiness 200/UP in 0.272s.
+  Deployment/configuration work is complete; Free cold-start latency remains.
+- Current rollout evidence and screenshots:
+  `output/domain-2026-09-29/idle-rollout-status.md`.
+- This handoff-only update is local; deployed code is the verified `0e5c36d`.
+
 ### Visitor-triggered backend wakeup — 2026-11-09 (in progress)
 
 - Added a browser-only readiness request on visible visits, independent of

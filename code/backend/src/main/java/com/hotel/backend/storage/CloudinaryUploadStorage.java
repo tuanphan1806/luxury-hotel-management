@@ -93,6 +93,21 @@ public class CloudinaryUploadStorage implements UploadStorage {
         }
     }
 
+    @Override
+    public byte[] readLegacyReceipt(String key) throws IOException {
+        if (!validateRelativeKey(key).startsWith(rootFolder + "/refund_proofs/")) throw new IOException("Invalid receipt reference");
+        // Generate the origin from this tenant's configuration, never from a stored external URL.
+        var url = java.net.URI.create(cloudinary.url().secure(true).generate(key)).toURL();
+        var connection = (java.net.HttpURLConnection) url.openConnection();
+        connection.setConnectTimeout(5000);
+        connection.setReadTimeout(10000);
+        connection.setInstanceFollowRedirects(false);
+        try {
+            if (connection.getResponseCode() != 200) throw new IOException("Legacy receipt unavailable");
+            try (var input = connection.getInputStream()) { return input.readAllBytes(); }
+        } finally { connection.disconnect(); }
+    }
+
     private static String withoutExtension(String value) {
         int slash = value.lastIndexOf('/');
         int dot = value.lastIndexOf('.');

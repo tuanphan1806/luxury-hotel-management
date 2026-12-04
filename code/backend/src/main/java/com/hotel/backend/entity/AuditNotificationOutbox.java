@@ -29,7 +29,15 @@ public class AuditNotificationOutbox {
     @JoinColumn(name = "audit_log_id")
     private ReservationAuditLog auditLog;
 
-    @Column(name = "reservation_id", unique = true)
+    @Column(length = 191, unique = true)
+    private String businessKey;
+    private Long cancellationId;
+    private String refundId;
+    @Column(length = 64)
+    private String linkDigest;
+    private Instant linkExpiresAt;
+
+    @Column(name = "reservation_id")
     private Long reservationId;
 
     @Column(name = "encrypted_message", columnDefinition = "text")

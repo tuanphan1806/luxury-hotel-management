@@ -7,7 +7,7 @@ Stack miễn phí được chọn cho bản đồ án/demo/UAT:
 - Frontend Next.js: Vercel Hobby, root `code/frontend`.
 - Backend Spring Boot: Render Free, Docker, region Singapore.
 - Database: Neon PostgreSQL Free.
-- Ảnh: Cloudinary Free hiện có.
+- Ảnh danh mục dùng Cloudinary. Biên lai hoàn tiền mới nằm trong PostgreSQL từ V45.
 
 Đây không phải kiến trúc production có SLA. Vercel Hobby chỉ dành cho mục đích
 cá nhân/phi thương mại. Render Free sleep sau thời gian không có request, lần gọi
@@ -128,9 +128,8 @@ HOTEL_NAME=Luxury Hotel
 Lần deploy đầu có thể dùng URL project Vercel vừa được đề xuất. Sau khi Render
 có URL thật, thay ba biến backend và redeploy frontend.
 
-Không đưa database password, JWT key, SendGrid, SePay hoặc Cloudinary API secret
-vào Vercel. Cloudinary URL công khai được dùng trong ảnh là an toàn; API secret
-chỉ ở backend.
+Giữ thông tin đăng nhập database và khóa JWT, SendGrid, SePay, Cloudinary trong
+secret manager của backend. Chỉ dùng URL công khai cho ảnh được phép công bố, như ảnh phòng.
 
 ## 4. Tạo backend Render Free
 
@@ -292,7 +291,9 @@ CLOUDINARY_FOLDER=hotel-media
 SEED_MEDIA_BASE_URL=https://res.cloudinary.com/<cloud-name>/image/upload/hotel-media/static
 ```
 
-Không cần chuyển ảnh và không cần upload lại ảnh cũ.
+Ảnh danh mục tiếp tục dùng URL hiện có. Với biên lai, kiểm kê cả ảnh cũ trong
+lịch sử đính chính, xác minh bản sao riêng và thu hồi truy cập tại kho/CDN theo
+[quy trình triển khai hoàn tiền](REFUND_RELEASE.md).
 
 ### Email/audit
 
@@ -317,8 +318,8 @@ Sau khi deploy, kiểm tra:
 https://<render-service>.onrender.com/actuator/health
 ```
 
-Phải trả HTTP 200 và trạng thái `UP`. Trong log, Flyway phải hoàn tất tới version
-`28` trước khi Hibernate validate thành công. Trước lần rollout V26–V28, tạo
+Phải trả HTTP 200 và trạng thái `UP`. Bản có luồng hoàn tiền này yêu cầu
+Flyway đến V45 và Hibernate validate thành công. Trước lần rollout V26–V28, tạo
 snapshot/branch Neon và kiểm tra `flyway_schema_history`. Nếu một môi trường từng
 chạy bản V26 thử nghiệm có checksum khác, dừng deploy: đối chiếu table, constraint,
 index, trigger và function với database sạch trước; không chạy repair vô điều kiện.
@@ -391,8 +392,8 @@ webhook phản hồi ổn định theo thời gian thực, free backend không �
 - Cloudinary Free: 25 credits/tháng dùng chung cho storage, bandwidth và
   transformations.
 
-Không dùng ping giả để lách cơ chế sleep. Không lưu refund proof hoặc ảnh upload
-trên filesystem Render; project đã cấu hình Cloudinary cho mục đích này.
+Filesystem Render là tạm thời. Dùng kho ảnh cấu hình cho ảnh danh mục và dự trù
+dung lượng PostgreSQL, bản sao lưu cho biên lai hiện tại cùng các bản đính chính.
 
 Theo dõi hằng ngày:
 

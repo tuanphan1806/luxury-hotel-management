@@ -771,32 +771,39 @@ public class SePayService {
         }
 
         String refundCode = refundCodes.iterator().next();
+        event.setPaymentCode(refundCode);
         var match = refundRepository.findBankRefundForDebit(
                 refundCode, RefundChannel.MANUAL_BANK_TRANSFER, DEBIT_MATCH_STATUSES);
         if (match.isEmpty()) {
-            markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Không tìm thấy khoản hoàn để đối chiếu với mã giao dịch", null);
+            reviewRefundDebit(event, refundCode, transferredAmount, "Không tìm thấy khoản hoàn đang chờ giao dịch này");
             return "outgoing_refund_review_required";
         }
 
         var refund = match.get();
-        event.setPaymentCode(refundCode);
         if (transferredAmount != refund.getExpectedAmount()) {
-            markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "refund_code đúng nhưng số tiền ra không khớp expected_amount", null);
+            reviewRefundDebit(event, refundCode, transferredAmount, "Mã hoàn khớp nhưng số tiền ra khác số tiền cần hoàn");
             return "outgoing_refund_amount_mismatch_review_required";
         }
 
         PaymentRefundResponse matched = paymentRefundService.recordSePayOutgoing(
                 refund.getRefundId(), event, transferredAmount);
         if (matched == null) {
-            markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Khoản hoàn không còn chờ đối chiếu giao dịch này", null);
+            reviewRefundDebit(event, refundCode, transferredAmount, "Khoản hoàn đã thay đổi hoặc đã khớp một giao dịch khác");
             return "outgoing_refund_state_conflict_review_required";
         }
         markEvent(event, PaymentProviderEventStatus.PROCESSED,
                 "Đã đối chiếu đúng mã và số tiền ra, khoản hoàn đã hoàn tất.", null);
         return "outgoing_refund_bank_confirmed";
+    }
+
+    private void reviewRefundDebit(PaymentProviderEvent event, String code, long amount, String reason) {
+        markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED, reason, null);
+        refundRepository.findByRefundCode(code).filter(r -> r.getReservation() != null).ifPresent(r ->
+                reservationAuditService.recordSystem(r.getReservation(), "PAYMENT_REFUND", r.getId(),
+                        ReservationAuditAction.PROVIDER_EVENT_REVIEW_REQUIRED,
+                        r.isVoidedByRestoration() ? "Giao dịch tiền ra đến sau khi khôi phục. Cần đối soát khoản " + code : reason,
+                        null, null, java.util.Map.of("amount", amount, "refundCode", code),
+                        null, "refund-debit-review:" + event.getId()));
     }
 
     private LinkedHashSet<String> resolveRefundCodes(String content) {

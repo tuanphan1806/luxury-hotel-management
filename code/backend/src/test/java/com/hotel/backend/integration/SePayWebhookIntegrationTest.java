@@ -12,6 +12,9 @@ import com.hotel.backend.entity.PaymentRefund;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.repository.FinancialJournalEntryRepository;
+import com.hotel.backend.repository.ReservationAuditLogRepository;
+import com.hotel.backend.repository.MediaAssetRepository;
+import com.hotel.backend.constant.MediaAssetStatus;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
 import com.hotel.backend.service.JwtService;
@@ -45,6 +48,10 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -74,6 +81,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class SePayWebhookIntegrationTest {
+    @Autowired ReservationAuditLogRepository auditLogs;
+    @Autowired MediaAssetRepository mediaAssets;
     private static final String ROUTE = "/api/payments/sepay/webhook";
     private static final String SECRET = "local-sepay-route-test-only";
     private static final String ACCOUNT = "012345678901";
@@ -247,6 +256,9 @@ class SePayWebhookIntegrationTest {
         String admin = testBearer(UserType.ADMIN);
         var refund = pendingRefundWithRecipient(staff);
         String path = "/api/payments/refund/" + refund.getId();
+        startQr(refund, admin);
+        String originalQr = mapper.readTree(mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray()).required("refundQrCodeUrl").asText();
         byte[] reason = mapper.writeValueAsBytes(Map.of("reason", "Đã kiểm tra giao dịch thử chưa có webhook"));
         mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", staff)
                         .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(reason))
@@ -264,11 +276,48 @@ class SePayWebhookIntegrationTest {
         body.put("recipientId", info.get("recipientId").asText());
         body.put("recipientVersion", info.get("recipientVersion").asLong());
         body.put("transferredAt", LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh")).minusMinutes(1).toString());
+        long beforeReceipts = auditLogs.count();
         mvc.perform(patch(path + "/manual-complete").header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
                         .contentType("application/json").content(mapper.writeValueAsBytes(body))).andExpect(status().isBadRequest());
         var upload = mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
                         .param("refundId", refund.getId()).header("Authorization", staff)).andExpect(status().isOk()).andReturn();
-        body.put("proofAssetId", mapper.readTree(upload.getResponse().getContentAsByteArray()).get("assetId").asLong());
+        var firstProof = mapper.readTree(upload.getResponse().getContentAsByteArray());
+        String firstId = firstProof.get("assetId").asText();
+        assertEquals(beforeReceipts, auditLogs.count());
+        mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", admin)
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                        .content(mapper.writeValueAsBytes(Map.of("refundVersion", firstProof.get("refundVersion").asLong(), "transferState", "NOT_SENT"))))
+                .andExpect(status().isOk());
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(jsonPath("$.fallbackOpened").value(false)).andExpect(jsonPath("$.awaitingBankConfirmation").value(true))
+                .andExpect(jsonPath("$.refundQrCodeUrl").value(originalQr)).andExpect(jsonPath("$.proofAssetId").value(firstProof.get("assetId").asInt()))
+                .andExpect(jsonPath("$.refundCode").value(refund.getRefundCode()));
+        body.put("proofAssetId", firstProof.get("assetId").asLong());
+        body.put("refundVersion", firstProof.get("refundVersion").asLong());
+        mvc.perform(patch(path + "/manual-complete").header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
+                        .contentType("application/json").content(mapper.writeValueAsBytes(body))).andExpect(status().isConflict());
+        mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                        .contentType("application/json").content(reason)).andExpect(status().isOk());
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(jsonPath("$.fallbackOpened").value(true)).andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist())
+                .andExpect(jsonPath("$.proofImageUrl").value(firstProof.get("url").asText()));
+        long beforeReplacement = auditLogs.count();
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", firstId).header("Authorization", staff))
+                .andExpect(status().isForbidden());
+        var replacement = mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", firstId).header("Authorization", admin))
+                .andExpect(status().isOk()).andReturn();
+        var newProof = mapper.readTree(replacement.getResponse().getContentAsByteArray());
+        assertEquals(beforeReplacement, auditLogs.count());
+        assertEquals(MediaAssetStatus.ORPHANED, mediaAssets.findById(firstProof.get("assetId").asLong()).orElseThrow().getStatus());
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", firstId).header("Authorization", admin))
+                .andExpect(status().isConflict());
+        mvc.perform(patch(path + "/manual-complete").header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
+                        .contentType("application/json").content(mapper.writeValueAsBytes(body))).andExpect(status().isConflict());
+        body.put("proofAssetId", newProof.get("assetId").asLong());
+        body.put("refundVersion", newProof.get("refundVersion").asLong());
         long journalBefore = journal.count();
         String key = UUID.randomUUID().toString();
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -279,6 +328,42 @@ class SePayWebhookIntegrationTest {
                     .andExpect(jsonPath("$.actualRefundAmount").value(35_000));
         }
         var manual = refunds.findById(refund.getId()).orElseThrow();
+        mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", admin)
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                        .content(mapper.writeValueAsBytes(Map.of("refundVersion", manual.getVersion()))))
+                .andExpect(status().isConflict());
+        String confirmedProof = newProof.get("assetId").asText();
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", confirmedProof)
+                        .header("Authorization", admin)).andExpect(status().isBadRequest());
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", confirmedProof)
+                        .param("changeReason", "Sai ảnh").header("Authorization", staff)).andExpect(status().isForbidden());
+        var corrected = mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", confirmedProof)
+                        .param("changeReason", "Biên lai rõ hơn").header("Authorization", admin)).andExpect(status().isOk()).andReturn();
+        long correctedId = mapper.readTree(corrected.getResponse().getContentAsByteArray()).get("assetId").asLong();
+        mvc.perform(get("/api/refund-proofs/" + correctedId).header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"));
+        mvc.perform(get("/api/refund-proofs/" + confirmedProof).header("Authorization", admin))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/refund-proofs/" + confirmedProof).header("Authorization", staff))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/refund-proofs/" + correctedId)).andExpect(status().is4xxClientError());
+        var receiptChanges = auditLogs.findAll((root, query, cb) -> cb.equal(root.get("targetId"), refund.getId()))
+                .stream().filter(log -> log.getDetailJson() != null && log.getDetailJson().has("changeReason")).toList();
+        assertEquals(1, receiptChanges.size());
+        var change = receiptChanges.get(0);
+        assertEquals("Biên lai rõ hơn", change.getDetailJson().get("changeReason").asText());
+        assertEquals("ADMIN", change.getActorRole());
+        assertNotNull(change.getOccurredAtUtc());
+        assertEquals(newProof.get("assetId").asLong(), change.getOldValueJson().get("proofAssetId").asLong());
+        assertEquals(newProof.get("url").asText(), change.getOldValueJson().get("proofUrl").asText());
+        assertEquals(correctedId, change.getNewValueJson().get("proofAssetId").asLong());
+        assertEquals(MediaAssetStatus.ACTIVE, mediaAssets.findById(newProof.get("assetId").asLong()).orElseThrow().getStatus());
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", refund.getId()).param("previousProofAssetId", confirmedProof)
+                        .param("changeReason", "Ảnh khác").header("Authorization", admin)).andExpect(status().isConflict());
         var debit = debitFor(refund);
         byte[] late = mapper.writeValueAsBytes(debit);
         signed(late, timestamp()).andExpect(status().isOk());
@@ -289,15 +374,204 @@ class SePayWebhookIntegrationTest {
         assertEquals(bankEvent.getId(), linked.getCompletionProviderEvent().getId());
         assertEquals(manual.getCompletionMethod(), linked.getCompletionMethod());
         assertEquals(manual.getCompletedAtUtc(), linked.getCompletedAtUtc());
-        assertEquals(manual.getProofAsset().getId(), linked.getProofAsset().getId());
+        assertEquals(correctedId, linked.getProofAsset().getId());
         assertEquals(journalBefore + 1, journal.count());
         assertTrue(journal.existsByRefundId(refund.getId()));
+        var matches = auditLogs.findAll((root, query, cb) -> cb.equal(root.get("targetId"), refund.getId()))
+                .stream().filter(log -> log.getDetailJson() != null && log.getDetailJson().has("bankConfirmedAt")).toList();
+        assertEquals(1, matches.size());
+        assertEquals(bankEvent.getBankReferenceCode(), matches.get(0).getDetailJson().get("bankReferenceCode").asText());
 
         var separateDebit = debitFor(refund);
         signed(mapper.writeValueAsBytes(separateDebit), timestamp()).andExpect(status().isOk());
         assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, events.findByProviderAndProviderEventId(
                 PaymentProvider.SEPAY, separateDebit.get("id").toString()).orElseThrow().getStatus());
         assertEquals(bankEvent.getId(), refunds.findById(refund.getId()).orElseThrow().getCompletionProviderEvent().getId());
+    }
+
+    @Test
+    void returnToQrAndConcurrentBankDebitKeepOneRefundAndOneJournalPosting() throws Exception {
+        String staff = testStaffBearer();
+        String admin = testBearer(UserType.ADMIN);
+        var refund = pendingRefundWithRecipient(staff);
+        String path = "/api/payments/refund/" + refund.getId();
+        startQr(refund, admin);
+        var initial = mapper.readTree(mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andReturn().getResponse().getContentAsByteArray());
+        long journalBefore = journal.count(), refundCount = refunds.count();
+        byte[] reason = mapper.writeValueAsBytes(Map.of("reason", "Kiểm tra giao dịch thử"));
+        mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(reason)).andExpect(status().isOk());
+        String returnPath = path + "/manual-fallback/return-to-qr";
+        long openedVersion = refunds.findById(refund.getId()).orElseThrow().getVersion();
+        byte[] returningToQr = mapper.writeValueAsBytes(Map.of("refundVersion", openedVersion, "transferState", "NOT_SENT"));
+        mvc.perform(patch(returnPath).header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(returningToQr)).andExpect(status().isForbidden());
+        String key = UUID.randomUUID().toString();
+        for (int retry = 0; retry < 2; retry++) {
+            mvc.perform(patch(returnPath).header("Authorization", admin).header("Idempotency-Key", key)
+                    .contentType("application/json").content(returningToQr)).andExpect(status().isOk());
+        }
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin)).andExpect(jsonPath("$.fallbackOpened").value(false))
+                .andExpect(jsonPath("$.awaitingBankConfirmation").value(true))
+                .andExpect(jsonPath("$.refundQrCodeUrl").value(initial.get("refundQrCodeUrl").asText()))
+                .andExpect(jsonPath("$.refundCode").value(refund.getRefundCode()));
+        assertEquals(journalBefore, journal.count());
+
+        mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(reason)).andExpect(status().isOk());
+        byte[] active = mapper.writeValueAsBytes(Map.of("refundVersion",
+                refunds.findById(refund.getId()).orElseThrow().getVersion()));
+        byte[] debit = mapper.writeValueAsBytes(debitFor(refund));
+        int returning = raceWithDebit(debit, () -> mvc.perform(patch(returnPath).header("Authorization", admin)
+                .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(active))
+                .andReturn().getResponse().getStatus());
+        assertTrue(returning == 200 || returning == 409);
+        signed(debit, timestamp()).andExpect(status().isOk());
+        mvc.perform(patch(returnPath).header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(active)).andExpect(status().isConflict());
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(refundCount, refunds.count());
+        assertEquals(journalBefore + 1, journal.count());
+    }
+
+    @Test
+    void receiptBytesRequireAnAuthorizedParticipantAndAreNeverPubliclyCached() throws Exception {
+        String handler = testStaffBearer(), otherStaff = testStaffBearer(), admin = testBearer(UserType.ADMIN);
+        var refund = pendingRefundWithRecipient(handler);
+        var unrelated = pendingRefundWithRecipient(otherStaff);
+        assertNotEquals(refund.getId(), unrelated.getId());
+        mvc.perform(patch("/api/payments/refund/" + refund.getId() + "/manual-fallback/open")
+                .header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                .content(mapper.writeValueAsBytes(Map.of("reason", "Đã kiểm tra sao kê thử")))).andExpect(status().isOk());
+        var file = receipt();
+        var response = mvc.perform(multipart("/files/upload").file(file).param("folder", "REFUND_PROOFS")
+                .param("refundId", refund.getId()).header("Authorization", handler)).andExpect(status().isOk()).andReturn();
+        var upload = mapper.readTree(response.getResponse().getContentAsByteArray());
+        assertFalse(upload.has("objectKey"));
+        String path = upload.required("url").asText();
+        assertEquals("/api/refund-proofs/" + upload.required("assetId").asLong(), path);
+        for (String token : List.of(handler, admin)) {
+            var proof = mvc.perform(get(path).header("Authorization", token)).andExpect(status().isOk()).andReturn().getResponse();
+            assertEquals("no-store", proof.getHeader("Cache-Control"));
+            assertEquals("nosniff", proof.getHeader("X-Content-Type-Options"));
+            assertArrayEquals(file.getBytes(), proof.getContentAsByteArray());
+        }
+        mvc.perform(get(path)).andExpect(status().isNotFound());
+        mvc.perform(get(path).header("Authorization", otherStaff)).andExpect(status().isNotFound());
+        mvc.perform(get(path).header("Authorization", testBearer(UserType.CUSTOMER))).andExpect(status().isNotFound());
+    }
+
+    private void startQr(com.hotel.backend.entity.PaymentRefund refund, String bearer) throws Exception {
+        mvc.perform(post("/api/reservation-operations/refunds/" + refund.getId() + "/begin").header("Authorization", bearer)
+                .contentType("application/json").content(mapper.writeValueAsBytes(Map.of("version", refunds.findById(refund.getId()).orElseThrow().getVersion()))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.refundQrCodeUrl").isString());
+    }
+
+    @Test
+    void onlyPayoutOwnerCanMarkSubmissionAndOnlyAdminCanReopenVerifiedStandaloneRefund() throws Exception {
+        String staff = testStaffBearer(), admin = testBearer(UserType.ADMIN);
+        var refund = pendingRefundWithRecipient(staff);
+        startQr(refund, staff);
+        String path = "/api/payments/refund/" + refund.getId();
+        var version = refunds.findById(refund.getId()).orElseThrow().getVersion();
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(jsonPath("$.payoutHandledByAnotherOperator").value(true))
+                .andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist());
+        mvc.perform(post("/api/reservation-operations/refunds/" + refund.getId() + "/begin").header("Authorization", admin)
+                .contentType("application/json").content(mapper.writeValueAsBytes(Map.of("version", version))))
+                .andExpect(status().isConflict());
+        mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(mapper.writeValueAsBytes(Map.of("refundVersion", version, "transferState", "SENT_OR_UNKNOWN"))))
+                .andExpect(status().isOk());
+        version = refunds.findById(refund.getId()).orElseThrow().getVersion();
+        var verification = mapper.writeValueAsBytes(Map.of("refundVersion", version, "transferState", "VERIFIED_UNPAID", "evidence", "Đã đối chiếu sao kê"));
+        mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", staff).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(verification)).andExpect(status().isForbidden());
+        mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(verification)).andExpect(status().isOk());
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(jsonPath("$.payoutStartRequired").value(true))
+                .andExpect(jsonPath("$.payoutReconciliationRequired").value(false));
+    }
+
+    @Test
+    void uncertainTransferStaysLockedAcrossReopenUntilBankSettlesIt() throws Exception {
+        String admin = testBearer(UserType.ADMIN);
+        var refund = pendingRefundWithRecipient(admin);
+        String path = "/api/payments/refund/" + refund.getId();
+        long before = journal.count();
+        for (String state : java.util.List.of("SENT_OR_UNKNOWN", "NOT_SENT")) {
+            mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", admin)
+                    .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                    .content(mapper.writeValueAsBytes(Map.of("reason", "Đối chiếu ngân hàng")))).andExpect(status().isOk());
+            long version = refunds.findById(refund.getId()).orElseThrow().getVersion();
+            mvc.perform(patch(path + "/manual-fallback/return-to-qr").header("Authorization", admin)
+                    .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                    .content(mapper.writeValueAsBytes(Map.of("refundVersion", version, "transferState", state)))).andExpect(status().isOk());
+            mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                    .andExpect(jsonPath("$.payoutReconciliationRequired").value(true))
+                    .andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist()).andExpect(jsonPath("$.payoutStartRequired").value(false));
+            assertTrue(refunds.findById(refund.getId()).orElseThrow().isRecipientLocked());
+        }
+        byte[] payload = mapper.writeValueAsBytes(debitFor(refund));
+        signed(payload, timestamp()).andExpect(status().isOk());
+        signed(payload, timestamp()).andExpect(status().isOk());
+        assertEquals(before + 1, journal.count());
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void manualConfirmationRacingTheWebhookSettlesAndPostsExactlyOnce() throws Exception {
+        String admin = testBearer(UserType.ADMIN);
+        var refund = pendingRefundWithRecipient(admin);
+        String path = "/api/payments/refund/" + refund.getId();
+        String reason = "Đã kiểm tra chứng từ tại quầy";
+        mvc.perform(patch(path + "/manual-fallback/open").header("Authorization", admin).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(mapper.writeValueAsBytes(Map.of("reason", reason)))).andExpect(status().isOk());
+        mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                .param("refundId", refund.getId()).header("Authorization", admin)).andExpect(status().isOk());
+        var info = mapper.readTree(mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andReturn().getResponse().getContentAsByteArray());
+        byte[] confirm = mapper.writeValueAsBytes(Map.of("refundVersion", info.required("refundVersion").asLong(),
+                "recipientId", info.required("recipientId").asText(), "recipientVersion", info.required("recipientVersion").asLong(),
+                "proofAssetId", info.required("proofAssetId").asLong(), "fallbackReason", reason,
+                "transferredAt", LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh")).minusMinutes(1).toString()));
+        var event = debitFor(refund);
+        byte[] debit = mapper.writeValueAsBytes(event);
+        long entries = journal.count();
+        int confirmation = raceWithDebit(debit, () -> mvc.perform(patch(path + "/manual-complete").header("Authorization", admin)
+                .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(confirm))
+                .andReturn().getResponse().getStatus());
+        assertTrue(confirmation == 200 || confirmation == 409);
+        signed(debit, timestamp()).andExpect(status().isOk());
+        mvc.perform(get(path + "/manual-details").header("Authorization", admin))
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.completionMethod").value(confirmation == 200 ? "MANUAL_FALLBACK" : "SEPAY_WEBHOOK"))
+                .andExpect(jsonPath("$.bankReferenceCode").value(event.get("referenceCode")))
+                .andExpect(jsonPath("$.proofAssetId").value(info.required("proofAssetId").asInt()))
+                .andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist());
+        assertEquals(entries + 1, journal.count());
+        assertTrue(journal.existsByRefundId(refund.getId()));
+    }
+
+    private int raceWithDebit(byte[] debit, Callable<Integer> deskAction) throws Exception {
+        var start = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var desk = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return deskAction.call();
+            });
+            var bank = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return signed(debit, timestamp()).andReturn().getResponse().getStatus();
+            });
+            assertEquals(200, bank.get(15, TimeUnit.SECONDS));
+            return desk.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private PaymentRefund pendingRefundWithRecipient(String staff) throws Exception {

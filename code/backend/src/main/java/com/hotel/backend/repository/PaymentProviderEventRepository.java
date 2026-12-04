@@ -35,6 +35,9 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
             PaymentProvider provider,
             com.hotel.backend.constant.PaymentProviderEventStatus status);
 
+    boolean existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(String code, String direction,
+            Collection<com.hotel.backend.constant.PaymentProviderEventStatus> statuses);
+
     long countByReceivedAtUtcBetween(Instant from, Instant to);
 
     long countByStatus(com.hotel.backend.constant.PaymentProviderEventStatus status);

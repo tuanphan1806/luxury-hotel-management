@@ -264,7 +264,7 @@ public class AuthenticationServiceImpl implements AuthenticationService{
             }
         });
 
-        log.info("Logout success — tokens invalidated, jti={}", jti);
+        log.debug("Logout completed");
         }
 
 

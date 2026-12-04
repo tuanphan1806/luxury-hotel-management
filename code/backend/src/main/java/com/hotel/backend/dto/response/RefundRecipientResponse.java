@@ -21,4 +21,5 @@ public class RefundRecipientResponse {
     private String accountHolderNameMasked;
     private LocalDateTime providedAt;
     private boolean required;
+    private boolean locked;
 }

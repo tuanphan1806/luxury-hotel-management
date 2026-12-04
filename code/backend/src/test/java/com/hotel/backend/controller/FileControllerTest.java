@@ -1,6 +1,7 @@
 package com.hotel.backend.controller;
 
 import com.hotel.backend.constant.UploadFolder;
+import com.hotel.backend.dto.response.PaymentRefundResponse;
 import com.hotel.backend.entity.MediaAsset;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.exception.ValidationException;
@@ -56,25 +57,28 @@ class FileControllerTest {
                 stored.contentType(), stored.size(), stored.width(), stored.height()))
                 .thenReturn(asset);
 
+        when(paymentRefundService.attachManualTransferProof("refund-123", 91L, null, null, staff))
+                .thenReturn(PaymentRefundResponse.builder().refundVersion(3L).build());
         var response = controller.upload(
-                file, UploadFolder.REFUND_PROOFS, "refund-123", authentication);
+                file, UploadFolder.REFUND_PROOFS, "refund-123", null, null, authentication);
 
         assertEquals(91L, response.getBody().get("assetId"));
         verify(paymentRefundService).attachManualTransferProof(
-                "refund-123", 91L, staff);
+                "refund-123", 91L, null, null, staff);
+        assertEquals(3L, response.getBody().get("refundVersion"));
     }
 
     @Test
     void refundReceiptRejectsPdfBeforeWritingFile() throws Exception {
         when(file.getContentType()).thenReturn("application/pdf");
-        assertThrows(ValidationException.class, () -> controller.upload(file, UploadFolder.REFUND_PROOFS, "refund-123", authentication));
+        assertThrows(ValidationException.class, () -> controller.upload(file, UploadFolder.REFUND_PROOFS, "refund-123", null, null, authentication));
         verify(fileStorageService, never()).store(file, UploadFolder.REFUND_PROOFS);
     }
 
     @Test
     void refundProofUploadRejectsMissingRefundIdBeforeWritingFile() throws Exception {
         assertThrows(ValidationException.class, () -> controller.upload(
-                file, UploadFolder.REFUND_PROOFS, null, authentication));
+                file, UploadFolder.REFUND_PROOFS, null, null, null, authentication));
 
         verify(fileStorageService, never()).store(file, UploadFolder.REFUND_PROOFS);
     }

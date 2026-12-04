@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { apiClient, getApiErrorMessage, publicApiClient } from "@/lib/api";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
+import type { CustomerRefund } from "./RefundProgressCard";
 import BankAccountFields from "@/components/forms/BankAccountFields";
 
 export type RefundRoute = "NONE" | "MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER" | "MIXED";
@@ -11,14 +12,27 @@ export type RefundDestinationStatus = "NOT_REQUIRED" | "REQUIRED" | "SUBMITTED" 
 type RefundRecipientApiStatus = RefundDestinationStatus | "REJECTED" | "SUPERSEDED";
 
 interface RefundRecipientPayload {
+  refundId?: string;
   bankCode?: string;
   bankName?: string;
   accountNumberMasked?: string;
   accountHolderNameMasked?: string;
   status?: RefundRecipientApiStatus;
   required?: boolean;
+  locked?: boolean;
   refundBankSummary?: string;
   refundDestinationStatus?: RefundDestinationStatus;
+}
+
+export function savedRecipientFields(refunds: CustomerRefund[] | undefined, recipient: RefundRecipientPayload) {
+  const updated = (refunds || []).map(refund => refund.refundId && refund.refundId === recipient.refundId
+    ? { ...refund, bankSummary: recipient.refundBankSummary,
+        status: refund.status === "AWAITING_CUSTOMER_INFO" ? "REQUESTED" as const : refund.status }
+    : refund);
+  const needsAccount = updated.some(refund => refund.channel === "MANUAL_BANK_TRANSFER"
+    && refund.status === "AWAITING_CUSTOMER_INFO");
+  return { refunds: updated, refundDestinationStatus: needsAccount ? "REQUIRED" as const : recipient.refundDestinationStatus || "SUBMITTED" as const,
+    refundBankSummary: needsAccount ? undefined : recipient.refundBankSummary };
 }
 
 interface RefundRecipientFormProps {
@@ -27,6 +41,10 @@ interface RefundRecipientFormProps {
   status?: RefundDestinationStatus;
   bankSummary?: string;
   guestToken?: string;
+  refunds?: CustomerRefund[];
+  refundId?: string;
+  noticeId?: string;
+  noticeToken?: string;
   onSaved?: (recipient: RefundRecipientPayload) => void;
 }
 
@@ -37,12 +55,24 @@ const unwrapData = <T,>(payload: unknown): T => {
   return payload as T;
 };
 
-export default function RefundRecipientForm({
+export default function RefundRecipientForm(props: RefundRecipientFormProps) {
+  const active = props.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.status !== "CANCELLED");
+  if ((props.refunds?.length || 0) > 1 && active?.length) return <div className="space-y-3">{active.map(r =>
+    <div key={r.refundId}><p className="mb-1 text-sm font-bold">{r.refundCode} · {r.amount.toLocaleString("vi-VN")} đ</p>
+      <RecipientFields {...props} refundId={r.refundId} status={r.bankSummary ? "SUBMITTED" : r.recipientLocked ? "NOT_REQUIRED" : "REQUIRED"} bankSummary={r.bankSummary}/></div>
+  )}</div>;
+  return <RecipientFields {...props} refundId={props.refundId || active?.[0]?.refundId}/>;
+}
+
+function RecipientFields({
   reservationId,
   route,
   status = "REQUIRED",
   bankSummary,
   guestToken,
+  noticeId,
+  refundId,
+  noticeToken,
   onSaved,
 }: RefundRecipientFormProps) {
   const { localize } = useLanguage();
@@ -53,16 +83,25 @@ export default function RefundRecipientForm({
   const [summary, setSummary] = useState(bankSummary || "");
   const [currentStatus, setCurrentStatus] = useState<RefundRecipientApiStatus>(status);
   const [isEditing, setIsEditing] = useState(status === "REQUIRED");
+  const [locked, setLocked] = useState<boolean>();
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
   const requiresManualDestination = route === "MANUAL_BANK_TRANSFER" || route === "MIXED";
+  const endpoint = noticeId ? `/api/booking-notices/${noticeId}` : refundId ? `/api/payments/refunds/${refundId}/recipient` : `/api/reservations/${reservationId}/refund-recipient`;
+  const client = guestToken || noticeToken ? publicApiClient : apiClient;
   const requestConfig = useMemo(
-    () => guestToken ? { headers: { "X-Guest-Token": guestToken } } : undefined,
-    [guestToken],
+    () => noticeToken ? { headers: { "X-Notice-Token": noticeToken } }
+      : guestToken ? { headers: { "X-Guest-Token": guestToken } } : undefined,
+    [guestToken, noticeToken],
   );
+  const readRecipient = useCallback(async () => {
+    const response = await client.get(endpoint, requestConfig);
+    if (noticeId) return { ...response.data.recipient, required: !response.data.recipient, locked: !response.data.canEdit } as RefundRecipientPayload;
+    return unwrapData<RefundRecipientPayload>(response.data);
+  }, [client, endpoint, noticeId, requestConfig]);
 
   useEffect(() => {
     setCurrentStatus(status);
@@ -78,12 +117,11 @@ export default function RefundRecipientForm({
       setIsLoading(true);
       setError("");
       try {
-        const client = guestToken ? publicApiClient : apiClient;
-        const response = await client.get(`/api/reservations/${reservationId}/refund-recipient`, requestConfig);
-        const recipient = unwrapData<RefundRecipientPayload>(response.data);
+        const recipient = await readRecipient();
         if (!active || !recipient) return;
         setBankCode(recipient.bankCode || "");
         setBankName(recipient.bankName || "");
+        setLocked(recipient.locked);
         setSummary(
           recipient.refundBankSummary
           || [recipient.bankName || recipient.bankCode, recipient.accountNumberMasked].filter(Boolean).join(" · "),
@@ -104,9 +142,26 @@ export default function RefundRecipientForm({
     return () => {
       active = false;
     };
-  }, [currentStatus, guestToken, localize, requestConfig, requiresManualDestination, reservationId]);
+  }, [currentStatus, localize, readRecipient, requiresManualDestination]);
 
   if (!requiresManualDestination || currentStatus === "NOT_REQUIRED") return null;
+
+  const startEditing = async () => {
+    setIsLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      const recipient = await readRecipient();
+      setLocked(recipient.locked);
+      setBankCode(recipient.bankCode || "");
+      setBankName(recipient.bankName || "");
+      setIsEditing(!recipient.locked);
+    } catch (loadError) {
+      setError(getApiErrorMessage(loadError, localize("Không thể tải thông tin nhận hoàn tiền.", "Could not load refund recipient details.")));
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   const validate = () => {
     if (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())) {
@@ -136,11 +191,10 @@ export default function RefundRecipientForm({
     setIsSaving(true);
     setError("");
     setSuccess("");
-    const operationScope = `reservation:${reservationId}:REFUND_RECIPIENT`;
+    const operationScope = `reservation:${reservationId}:REFUND_RECIPIENT${noticeId || refundId ? ":" + (noticeId || refundId) : ""}`;
     try {
-      const client = guestToken ? publicApiClient : apiClient;
       const response = await client.put(
-        `/api/reservations/${reservationId}/refund-recipient`,
+        endpoint,
         {
           bankCode: bankCode.trim().toUpperCase(),
           bankName: bankName.trim(),
@@ -162,12 +216,18 @@ export default function RefundRecipientForm({
       const nextStatus: RefundDestinationStatus = recipient.status === "VERIFIED" || recipient.refundDestinationStatus === "VERIFIED" ? "VERIFIED" : "SUBMITTED";
       setSummary(nextSummary);
       setCurrentStatus(nextStatus);
+      setLocked(recipient.locked);
       setAccountNumber("");
       setIsEditing(false);
       setSuccess(localize("Đã lưu thông tin nhận hoàn tiền an toàn.", "Refund recipient details were saved securely."));
-      onSaved?.({ ...recipient, refundBankSummary: nextSummary, refundDestinationStatus: nextStatus });
+      onSaved?.({ ...recipient, refundId: refundId || recipient.refundId, refundBankSummary: nextSummary, refundDestinationStatus: nextStatus });
     } catch (saveError: unknown) {
       setError(getApiErrorMessage(saveError, localize("Không thể lưu thông tin nhận hoàn tiền.", "Could not save refund recipient details.")));
+      const latest = await readRecipient().catch(() => undefined);
+      if (latest?.locked) {
+        setLocked(true);
+        setIsEditing(false);
+      }
     } finally {
       setIsSaving(false);
     }
@@ -184,9 +244,10 @@ export default function RefundRecipientForm({
                 : localize("Đã gửi thông tin nhận tiền", "Refund recipient submitted")}
             </h4>
             <p className="mt-1 text-sm font-medium text-emerald-800">{isLoading ? localize("Đang tải...", "Loading...") : summary || localize("Thông tin tài khoản đã được che bớt để bảo mật.", "Account details are masked for security.")}</p>
+            {locked && <p className="mt-1 text-sm text-emerald-900">{localize("Tài khoản đã khóa để đối chiếu khoản hoàn.", "The account is locked for refund reconciliation.")}</p>}
           </div>
-          {currentStatus !== "VERIFIED" && (
-            <button type="button" onClick={() => { setIsEditing(true); setError(""); setSuccess(""); }} className="min-h-11 shrink-0 rounded-lg border border-emerald-700 px-4 text-sm font-bold text-emerald-800 hover:bg-emerald-100 focus:outline-none focus:ring-2 focus:ring-emerald-600/40">
+          {!(locked ?? currentStatus === "VERIFIED") && (
+            <button type="button" disabled={isLoading} onClick={() => void startEditing()} className="min-h-11 shrink-0 rounded-lg border border-emerald-700 px-4 text-sm font-bold text-emerald-800 hover:bg-emerald-100 focus:outline-none focus:ring-2 focus:ring-emerald-600/40">
               {localize("Cập nhật", "Update")}
             </button>
           )}

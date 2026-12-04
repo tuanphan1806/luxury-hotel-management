@@ -1,0 +1,427 @@
+package com.hotel.backend.service;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.hotel.backend.constant.*;
+import com.hotel.backend.entity.*;
+import com.hotel.backend.event.CancellationNoticeEvent;
+import com.hotel.backend.event.CapturedRefundOnClosedBooking;
+import com.hotel.backend.exception.AppException;
+import com.hotel.backend.exception.ErrorCode;
+import com.hotel.backend.repository.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.event.EventListener;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.*;
+import java.util.*;
+import static com.hotel.backend.constant.ReservationCancellationReasonCode.*;
+import static com.hotel.backend.entity.ReservationRestoration.Status.*;
+
+@Service
+@RequiredArgsConstructor
+@Transactional
+public class ReservationCancellationService {
+    private final ReservationRepository reservations;
+    private final ReservationCancellationRepository decisions;
+    private final ReservationRestorationRepository requests;
+    private final RoomHoldRepository holds;
+    private final RoomTypeRepository types;
+    private final ReservationRoomTypeRepository lines;
+    private final RoomInventoryService inventory;
+    private final PaymentRefundRepository refunds;
+    private final PaymentTransactionRepository payments;
+    private final PaymentProviderEventRepository bankEvents;
+    private final PaymentRefundService ledger;
+    private final ReservationAuditService audit;
+    private final ApplicationEventPublisher events;
+
+    @org.springframework.beans.factory.annotation.Value("${app.reservation.no-show-grace-minutes:360}")
+    private long noShowGraceMinutes;
+
+    @org.springframework.beans.factory.annotation.Value("${app.reservation.restoration-valid-hours:48}")
+    private long restorationValidHours;
+
+    public ReservationCancellation capture(Reservation booking, String kind, String reason, String actor, boolean legacy) {
+        var decision = new ReservationCancellation();
+        decision.setReservationId(booking.getId());
+        decision.setKind(kind);
+        decision.setPreviousStatus(booking.getStatus() == ReservationStatus.CANCELLATION_PENDING
+                ? booking.getStatusBeforeCancellation() : booking.getStatus());
+        decision.setActor(actor);
+        decision.setReason(reason == null || reason.isBlank() ? kind : reason);
+        decision.setDecidedAt(Instant.now());
+        decision.setLegacy(legacy);
+        if (!legacy) {
+            decision.setPreviousFee(booking.getCancellationFee());
+            decision.setPreviousRefundable(booking.getRefundableAmount());
+            var snapshot = JsonNodeFactory.instance.objectNode();
+            holds.findByReservationIdForUpdate(booking.getId()).forEach(h ->
+                    snapshot.put(h.getId().toString(), h.getStatus().name()));
+            decision.setHoldSnapshot(snapshot);
+        }
+        return decisions.save(decision);
+    }
+
+    public void finish(Reservation booking, ReservationCancellation decision) {
+        holds.findByReservationIdForUpdate(booking.getId()).stream()
+                .filter(h -> h.getStatus() == HoldStatus.ACTIVE || h.getStatus() == HoldStatus.CONVERTED)
+                .forEach(h -> h.setStatus(HoldStatus.RELEASED));
+        booking.setStatus(ReservationStatus.CANCELLED);
+        booking.setStatusBeforeCancellation(null);
+        booking.setCancellationReasonCode(decision.getKind());
+        reservations.save(booking);
+        boolean needsAccount = false;
+        for (var refund : refunds.findByReservationId(booking.getId())) {
+            if (refund.getCancellationId() == null && separateTransfer(refund)
+                    && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO) {
+                refund.setCancellationId(decision.getId());
+            }
+            if (decision.getId().equals(refund.getCancellationId())
+                    && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
+                    && refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER) {
+                events.publishEvent(new CancellationNoticeEvent(decision.getId(), refund.getId(), "REFUND_ACCOUNT"));
+                needsAccount = true;
+            }
+        }
+        if (!needsAccount) events.publishEvent(new CancellationNoticeEvent(decision.getId(), null, "BOOKING_CANCELLED"));
+    }
+
+    private boolean separateTransfer(PaymentRefund refund) {
+        return refund.getSourceType() == RefundSourceType.UNACCEPTED_PAYMENT
+                || refund.getSourceType() == RefundSourceType.CHECKOUT_OVERPAYMENT
+                || refund.getSourceType() == RefundSourceType.ADDITIONAL_TRANSFER;
+    }
+
+    @EventListener
+    public void notifyCapturedRefund(CapturedRefundOnClosedBooking event) {
+        var booking = locked(event.reservationId());
+        var refund = refunds.findByIdForUpdate(event.refundId()).orElseThrow();
+        if (booking.getStatus() != ReservationStatus.CANCELLED || !separateTransfer(refund)
+                || refund.getStatus() != RefundStatus.AWAITING_CUSTOMER_INFO || refund.getCancellationId() != null) return;
+        var decision = decisions.findFirstByReservationIdOrderByIdDesc(booking.getId())
+                .filter(d -> d.getRestoredAt() == null)
+                .orElseGet(() -> {
+                    var context = capture(booking, "PAYMENT_CANCELLED", booking.getCancellationReason(), "SYSTEM", true);
+                    context.setPreviousStatus(null);
+                    return context;
+                });
+        refund.setCancellationId(decision.getId());
+        events.publishEvent(new CancellationNoticeEvent(decision.getId(), refund.getId(), "REFUND_ACCOUNT"));
+    }
+
+    public void finishLegacy(long id, String reason, String actor) {
+        var booking = locked(id);
+        if (booking.getStatus() == ReservationStatus.CANCELLED
+                && decisions.findFirstByReservationIdOrderByIdDesc(id).filter(ReservationCancellation::isLegacy).isPresent()) return;
+        var matching = legacyObligations(booking);
+        String kind = finalReasonCode(booking.getCancellationReasonCode());
+        var decision = capture(booking, kind, booking.getCancellationReason(), actor, true);
+        matching.forEach(r -> r.setCancellationId(decision.getId()));
+        finish(booking, decision);
+        audit.record(booking, ReservationAuditAction.CANCEL, "Chốt quyết định hủy cũ, giữ nguyên khoản hoàn. " + reason);
+    }
+
+    private List<PaymentRefund> legacyObligations(Reservation booking) {
+        String kind = finalReasonCode(booking.getCancellationReasonCode());
+        if (!isRefundPending(booking.getCancellationReasonCode())
+                || !List.of(STAFF_CANCELLED, STAFF_REJECTED, CANCELLATION_APPROVED).contains(kind)
+                || booking.getActualCheckIn() != null
+                || !List.of(ReservationStatus.DRAFT, ReservationStatus.CONFIRMED, ReservationStatus.CANCELLATION_PENDING)
+                        .contains(booking.getStatus())) throw invalid("Cần rà soát quyết định hủy cũ trước khi chốt");
+        var matching = refunds.findByReservationId(booking.getId()).stream().filter(r -> r.getCancellationId() == null
+                && r.getPaymentTransaction() != null && r.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION
+                && ("reservation-cancellation:" + booking.getId() + ":" + r.getPaymentTransaction().getId()).equals(r.getSourceKey())).toList();
+        if (matching.isEmpty()) throw invalid("Thiếu liên kết khoản hoàn của lần hủy cũ. Cần rà soát thủ công.");
+        long linkedAmount = matching.stream().filter(r -> r.getStatus() != RefundStatus.CANCELLED)
+                .mapToLong(PaymentRefund::getAmount).sum();
+        if (linkedAmount <= 0 || booking.getRefundableAmount() == null
+                || booking.getRefundableAmount().compareTo(BigDecimal.valueOf(linkedAmount)) != 0)
+            throw invalid("Số tiền phải hoàn của quyết định cũ chưa khớp sổ. Cần rà soát thủ công.");
+        return matching;
+    }
+
+    public ReservationRestoration request(long id, long decisionId, String reason, String contact,
+            boolean consent, String actor) {
+        var booking = locked(id);
+        var decision = current(booking, decisionId);
+        if (!consent) throw invalid("Cần xác nhận khách vẫn muốn giữ phòng");
+        basicEligibility(booking, decision);
+        var latest = requests.findFirstByCancellationIdOrderByIdDesc(decisionId);
+        if (latest.isPresent() && latest.get().getStatus() == PENDING && !expireIfDue(booking, latest.get())) return latest.get();
+        requests.flush();
+        var request = new ReservationRestoration();
+        request.setCancellationId(decisionId);
+        request.setReason(reason);
+        request.setContactMethod(contact);
+        request.setRequestedBy(actor);
+        request.setRequestedAt(Instant.now());
+        request.setExpiresAt(request.getRequestedAt().plus(Duration.ofHours(Math.max(1, restorationValidHours))));
+        request.setStatus(PENDING);
+        requests.save(request);
+        audit.record(booking, ReservationAuditAction.CANCEL,
+                "Yêu cầu khôi phục #" + request.getId() + ". Đã xác nhận với khách qua " + contact + ". " + reason);
+        return request;
+    }
+
+    public ReservationRestoration decide(long id, long requestId, String action, String evidence, String actor) {
+        var booking = locked(id);
+        var decision = decisions.findFirstByReservationIdOrderByIdDesc(id).orElseThrow(() -> invalid("Thiếu sự kiện hủy"));
+        var request = requests.findById(requestId).filter(r -> r.getCancellationId().equals(decision.getId()))
+                .orElseThrow(() -> invalid("Yêu cầu không thuộc lần hủy hiện tại"));
+        var status = switch (action) {
+            case "approve" -> APPROVED;
+            case "reject" -> REJECTED;
+            case "withdraw" -> WITHDRAWN;
+            default -> throw invalid("Quyết định không hợp lệ");
+        };
+        if (expireIfDue(booking, request) || request.getStatus() == EXPIRED || request.getStatus() == status) return request;
+        if (request.getStatus() != PENDING) throw invalid("Yêu cầu đã được xử lý");
+        if (status == WITHDRAWN && !actor.equals(request.getRequestedBy())) throw invalid("Chỉ người gửi được rút yêu cầu");
+        if (status == APPROVED) {
+            basicEligibility(booking, decision);
+            var related = related(id, decision.getId());
+            checkInventory(booking, decision, true);
+            for (var refund : related) {
+                refund.setStatus(RefundStatus.CANCELLED);
+                refund.setVoidedByRestoration(true);
+                refund.setCancelledAtUtc(Instant.now());
+                refund.setCancelledBy(actor);
+                refund.setCancellationReason("Khôi phục đặt phòng theo yêu cầu #" + requestId);
+                if (refund.getPaymentTransaction() != null) ledger.syncLegacyPaymentState(refund.getPaymentTransaction());
+                audit.record(booking, ReservationAuditAction.REFUND, "Dừng khoản hoàn " + refund.getRefundCode()
+                        + " do khôi phục, " + refund.getAmount() + " VND");
+            }
+            BigDecimal required = booking.getRequiredInitialPayment();
+            if (required == null || required.signum() == 0) required = booking.getTotalAmount()
+                    .multiply(new BigDecimal("0.5")).setScale(0, RoundingMode.CEILING);
+            if (decision.getPreviousStatus() == ReservationStatus.CONFIRMED && ledger.getNetPaidAmount(id) < required.longValue())
+                throw invalid("Tiền thực giữ không đủ mức cọc của đơn. Cần đối soát trước khi khôi phục.");
+            booking.setStatus(decision.getPreviousStatus());
+            booking.setCancellationReason(null);
+            booking.setCancellationReasonCode(null);
+            booking.setStatusBeforeCancellation(null);
+            booking.setCancellationFee(decision.getPreviousFee());
+            booking.setRefundableAmount(decision.getPreviousRefundable());
+            decision.setRestoredAt(Instant.now());
+            events.publishEvent(new CancellationNoticeEvent(decision.getId(), null, "BOOKING_RESTORED"));
+        }
+        request.setStatus(status);
+        request.setDecidedBy(actor);
+        request.setDecidedAt(Instant.now());
+        request.setDecisionReason(evidence);
+        audit.record(booking, ReservationAuditAction.CANCEL, switch (status) {
+            case APPROVED -> "Đã khôi phục đặt phòng. Căn cứ xác minh chưa chi tiền: " + evidence;
+            case REJECTED -> "Từ chối khôi phục: " + evidence;
+            default -> "Rút yêu cầu khôi phục: " + evidence;
+        });
+        return request;
+    }
+
+    public void expireDueRequest(long bookingId) {
+        var booking = locked(bookingId);
+        decisions.findFirstByReservationIdOrderByIdDesc(bookingId)
+                .flatMap(d -> requests.findFirstByCancellationIdOrderByIdDesc(d.getId()))
+                .ifPresent(request -> expireIfDue(booking, request));
+    }
+
+    private boolean expireIfDue(Reservation booking, ReservationRestoration request) {
+        if (request.getStatus() != PENDING || request.getExpiresAt().isAfter(Instant.now())) return false;
+        request.setStatus(EXPIRED);
+        request.setDecidedAt(Instant.now());
+        request.setDecidedBy("SYSTEM");
+        request.setDecisionReason("Đã hết thời hạn phê duyệt khôi phục. Cần xác nhận lại với khách.");
+        audit.recordSystem(booking, "RESERVATION_RESTORATION", request.getId().toString(), ReservationAuditAction.CANCEL,
+                request.getDecisionReason(), null, null, Map.of("expiresAt", request.getExpiresAt().toString()), null,
+                "restoration-expired:" + request.getId());
+        return true;
+    }
+
+    private void basicEligibility(Reservation booking, ReservationCancellation decision) {
+        if (booking.getStatus() != ReservationStatus.CANCELLED || booking.getActualCheckIn() != null
+                || decision.getReplacementId() != null || decision.isLegacy() || decision.getRestoredAt() != null || !STAFF_CANCELLED.equals(decision.getKind())
+                || !(decision.getPreviousStatus() == ReservationStatus.DRAFT || decision.getPreviousStatus() == ReservationStatus.CONFIRMED))
+            throw invalid("Chỉ khôi phục đơn nhân viên hủy nhầm có đủ dữ liệu trước khi hủy");
+        // Stay times and hold expirations use the same local clock as check-in and no-show processing.
+        var now = LocalDateTime.now();
+        if (!booking.getCheckOut().isAfter(now) || !booking.getCheckIn().plusMinutes(Math.max(0, noShowGraceMinutes)).isAfter(now))
+            throw invalid("Đã hết thời hạn nhận phòng của đơn. Cần thỏa thuận đặt phòng mới.");
+        checkFunds(related(booking.getId(), decision.getId()));
+    }
+
+    private void checkFunds(List<PaymentRefund> related) {
+        for (var r : related) {
+            if (!(r.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO || r.getStatus() == RefundStatus.REQUESTED
+                    || r.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER || r.getStatus() == RefundStatus.FAILED)
+                    || (r.getStatus() == RefundStatus.FAILED && r.getNoPayoutVerifiedAt() == null)
+                    || r.isPayoutReconciliationRequired() || r.getPayoutStartedAt() != null || ((r.getManualFallbackOpenedAtUtc() != null || r.getProofAsset() != null)
+                        && !(r.getStatus() == RefundStatus.FAILED && r.getNoPayoutVerifiedAt() != null))
+                    || r.getManualTransferredAtUtc() != null || r.getCompletionProviderEvent() != null
+                    || r.getProviderRefundTxnId() != null || (r.getActualRefundAmount() != null && r.getActualRefundAmount() > 0)
+                    || bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(r.getRefundCode(), "out",
+                        EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)))) {
+                throw invalid("Khoản " + r.getRefundCode() + " đã chi hoặc cần đối soát. Không thể khôi phục trực tiếp.");
+            }
+        }
+    }
+
+    private void checkInventory(Reservation booking, ReservationCancellation decision, boolean acquire) {
+        var items = lines.findDetailsByReservationId(booking.getId());
+        if (items.isEmpty()) throw invalid("Thiếu chi tiết hạng phòng");
+        var demand = new TreeMap<Long, Integer>();
+        items.forEach(item -> demand.merge(item.getRoomType().getId(), item.getQuantity(), Integer::sum));
+        var now = LocalDateTime.now();
+        var start = booking.getCheckIn();
+        var end = booking.getInventoryProtectedUntil();
+        if (end == null || end.isBefore(booking.getCheckOut())) end = booking.getCheckOut();
+        if (acquire) demand.keySet().forEach(type -> types.findByIdForUpdate(type).orElseThrow(() -> invalid("Thiếu hạng phòng")));
+        Map<Long, LocalDateTime> ends = new TreeMap<>();
+        for (Long typeId : demand.keySet()) ends.put(typeId, end);
+        var occupied = inventory.demand(start, ends, booking.getId(), now);
+        for (var item : demand.entrySet()) {
+            var type = types.findById(item.getKey()).orElseThrow(() -> invalid("Thiếu hạng phòng"));
+            if (!Boolean.TRUE.equals(type.getActive()) || types.countAvailableRoomsByType(type.getId(), !start.isAfter(now))
+                    - occupied.getOrDefault(type.getId(), RoomInventoryService.Demand.NONE).total() < item.getValue())
+                throw invalid("Không đủ phòng hạng " + type.getTypeName() + " trong toàn bộ thời gian lưu trú");
+        }
+        for (var item : items) {
+            var hold = item.getRoomHold();
+            if (hold == null) continue; // An unheld draft does not acquire a hold until its payment session starts.
+            if (decision.getHoldSnapshot() == null || hold.getStatus() != HoldStatus.RELEASED)
+                throw invalid("Không xác minh được dữ liệu giữ phòng trước khi hủy");
+            String original = decision.getHoldSnapshot().path(hold.getId().toString()).asText();
+            if (!"CONVERTED".equals(original) && !("ACTIVE".equals(original) && hold.getExpiresAt().isAfter(now)))
+                throw invalid("Lượt giữ phòng ban đầu không còn hiệu lực");
+            if (acquire) hold.setStatus(HoldStatus.valueOf(original));
+        }
+    }
+
+    public void verifyNoPayout(long id, String refundId, String evidence, String actor) {
+        var booking = locked(id);
+        var refund = refunds.findByIdForUpdate(refundId).filter(r -> !r.isVoidedByRestoration()
+                && refunds.findAggregateReservationId(r.getId()).filter(booking.getId()::equals).isPresent()).orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
+        if (refund.getNoPayoutVerifiedAt() != null && refund.getStatus() == RefundStatus.FAILED) return;
+        if ((booking.getStatus() != ReservationStatus.CANCELLED && !refund.isPayoutReconciliationRequired())
+                || refund.getStatus() == RefundStatus.CANCELLED || refund.getStatus() == RefundStatus.SUCCEEDED
+                || refund.getCompletionProviderEvent() != null || refund.getProviderRefundTxnId() != null
+                || refund.getActualRefundAmount() != null || refund.getManualTransferredAtUtc() != null
+                || bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refund.getRefundCode(), "out",
+                        EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
+            throw invalid("Đã có chứng cứ chi hoặc sự kiện ngân hàng cần đối soát");
+        if (refund.getPayoutStartedAt() == null && !refund.isManualFallbackOpen() && refund.getProofAsset() == null
+                && !refund.isPayoutReconciliationRequired() && refund.getStatus() != RefundStatus.FAILED
+                && refund.getStatus() != RefundStatus.PROCESSING && refund.getStatus() != RefundStatus.MANUAL_REVIEW)
+            throw invalid("Khoản hoàn chưa có thao tác chi cần xác minh");
+        refund.setStatus(RefundStatus.FAILED);
+        refund.setPayoutReconciliationRequired(false);
+        refund.setNoPayoutVerifiedAt(Instant.now());
+        refund.setPayoutStartedAt(null);
+        audit.record(booking, ReservationAuditAction.REFUND, "Đã xác minh giao dịch không chi tiền, khoản " + refund.getRefundCode()
+                + ". Người đối soát " + actor + ". Căn cứ " + evidence);
+    }
+
+    public void resumeVerifiedPayout(long id, String refundId, String reason) {
+        var booking = locked(id);
+        var r = refunds.findByIdForUpdate(refundId).filter(row ->
+                refunds.findAggregateReservationId(row.getId()).filter(booking.getId()::equals).isPresent())
+                .orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
+        if (r.getStatus() != RefundStatus.FAILED || r.getNoPayoutVerifiedAt() == null || r.isVoidedByRestoration()) throw invalid("Chỉ thử lại sau khi xác minh chưa chi");
+        checkFunds(List.of(r));
+        r.setNoPayoutVerifiedAt(null);
+        r.setPayoutStartedBy(null);
+        r.setManualFallbackOpenedAtUtc(null);
+        r.setManualFallbackOpenedBy(null);
+        r.setManualFallbackReason(null);
+        if (r.getProofAsset() != null) {
+            audit.record(booking, "PAYMENT_REFUND", r.getId(), ReservationAuditAction.REFUND,
+                    "Lưu biên lai của lần chi đã xác minh thất bại", Map.of("proofAssetId", r.getProofAsset().getId()),
+                    null, Map.of("reason", reason), null, null);
+            r.setProofAsset(null);
+        }
+        r.setStatus(r.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER && r.getRecipient() == null
+                ? RefundStatus.AWAITING_CUSTOMER_INFO : RefundStatus.REQUESTED);
+        audit.record(booking, ReservationAuditAction.REFUND, "Cho phép thử lại khoản " + r.getRefundCode() + ". " + reason);
+    }
+
+    public void linkReplacement(long id, long decisionId, String code, String consent) {
+        var candidate = reservations.findByReservationCode(code.trim()).orElseThrow(() -> invalid("Không tìm thấy mã đơn mới"));
+        if (candidate.getId() == id) throw invalid("Cần chọn đơn mới");
+        // Consistent order even if two operators propose opposite links.
+        long other = candidate.getId();
+        var first = locked(Math.min(id, other));
+        var second = locked(Math.max(id, other));
+        var booking = first.getId() == id ? first : second;
+        var replacement = first.getId() == id ? second : first;
+        var d = current(booking, decisionId);
+        if (Objects.equals(d.getReplacementId(), other)) return;
+        if (booking.getStatus() != ReservationStatus.CANCELLED || d.getReplacementId() != null
+                || !booking.getCustomerProfile().getId().equals(replacement.getCustomerProfile().getId())
+                // Hibernate writes @CreationTimestamp LocalDateTime values with the application's JVM clock.
+                || !replacement.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().isAfter(d.getDecidedAt())
+                || !EnumSet.of(ReservationStatus.PAYMENT_PENDING, ReservationStatus.DRAFT, ReservationStatus.CONFIRMED).contains(replacement.getStatus())
+                || related(id, decisionId).stream().noneMatch(r -> r.disbursedAmount() > 0))
+            throw invalid("Cần đơn mới còn hiệu lực của cùng khách và khoản hoàn đã chi ở đơn cũ");
+        d.setReplacementId(other);
+        audit.record(booking, ReservationAuditAction.CANCEL, "Khách đồng ý chuyển sang đơn mới " + code + ". " + consent);
+        audit.record(replacement, ReservationAuditAction.CONFIRM, "Đơn mới thay cho " + booking.getReservationCode() + ". " + consent);
+    }
+
+    public record Details(Long cancellationId, String kind, String previousStatus, String reason,
+            String actor, Instant cancelledAt, boolean legacyPending, String blocker,
+            ReservationRestoration restoration, Long replacementId, List<BookingNoticeService.DeliveryView> notices,
+            long totalPaid, boolean canLinkReplacement) {}
+
+    private final BookingNoticeService notices;
+
+    @Transactional(readOnly = true)
+    public Details details(long id) {
+        var booking = reservations.findById(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        var decision = decisions.findFirstByReservationIdOrderByIdDesc(id).orElse(null);
+        if (decision == null) {
+            boolean pending = isRefundPending(booking.getCancellationReasonCode());
+            String review = null;
+            if (pending) {
+                try { legacyObligations(booking); }
+                catch (AppException error) { review = error.getMessage(); }
+            }
+            return new Details(null, null, null, booking.getCancellationReason(), null, null,
+                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), false);
+        }
+        String blocker = null;
+        try {
+            basicEligibility(booking, decision);
+            checkInventory(booking, decision, false);
+        } catch (AppException e) { blocker = e.getMessage(); }
+        return new Details(decision.getId(), decision.getKind(), Objects.toString(decision.getPreviousStatus(), null),
+                decision.getReason(), decision.getActor(), decision.getDecidedAt(), false, blocker,
+                requests.findFirstByCancellationIdOrderByIdDesc(decision.getId()).orElse(null), decision.getReplacementId(),
+                notices.deliveries(id), payments.totalAcceptedForBooking(id), booking.getStatus() == ReservationStatus.CANCELLED
+                        && decision.getReplacementId() == null && related(id, decision.getId()).stream().anyMatch(r -> r.disbursedAmount() > 0));
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String,List<Long>> index() {
+        return Map.of("pending", pending(), "history", decisions.reservationIds(), "contact", notices.overdueReservations());
+    }
+
+    @Transactional(readOnly = true)
+    public List<Long> pending() {
+        return requests.reservationIdsByStatus(PENDING);
+    }
+
+    private List<PaymentRefund> related(long booking, long decision) {
+        return refunds.findByReservationId(booking).stream().filter(r -> Objects.equals(decision, r.getCancellationId())
+                && r.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION).toList();
+    }
+    private Reservation locked(long id) {
+        return reservations.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+    }
+    private ReservationCancellation current(Reservation booking, long id) {
+        return decisions.findFirstByReservationIdOrderByIdDesc(booking.getId())
+                .filter(d -> d.getId() == id && d.getRestoredAt() == null).orElseThrow(() -> invalid("Lần hủy đã thay đổi"));
+    }
+    private AppException invalid(String message) { return new AppException(ErrorCode.INVALID_REQUEST, message); }
+}

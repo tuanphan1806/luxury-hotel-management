@@ -85,6 +85,8 @@ public class ChatBotService {
             Pattern.compile("(\\d{1,3})\\s*(?:khach|guest|guests|nguoi(?!\\s+lon))\\b");
     private static final String POSITIVE_NUMBER_WORDS =
             "mot|hai|ba|bon|nam|sau|bay|tam|chin|muoi|one|two|three|four|five|six|seven|eight|nine|ten";
+    private static final Pattern UNASSIGNED_ROOM_COUNT = Pattern.compile(
+            "(?<![\\p{L}\\d:/-])(\\d{1,2}|" + POSITIVE_NUMBER_WORDS + ")\\s+(?:phong|rooms?)\\b");
 
     private final ThreadLocal<List<String>> apiFetchErrors = ThreadLocal.withInitial(ArrayList::new);
     private final ChatInputPolicy inputPolicy;
@@ -209,8 +211,8 @@ public class ChatBotService {
 
         if (currentIntent == ChatIntent.PRIVATE_BOOKING_LOOKUP) {
             return openMyBookings(locale,
-                    "Chatbot public không đọc hoặc hiển thị dữ liệu đơn riêng tư. Hãy mở Lịch sử đặt phòng để tra cứu an toàn sau khi đăng nhập.",
-                    "The public chatbot cannot read or reveal private booking data. Open My bookings to look it up securely after signing in.");
+                    "Bạn chọn “Mở lịch sử đặt phòng” bên dưới để xem các đơn của mình. Nếu chưa đăng nhập, bạn có thể đăng nhập ở trang đó. Trợ lý không đọc thông tin riêng trong đơn.",
+                    "Select “Open My bookings” below to see your bookings. If you’re signed out, you can sign in on that page. The assistant cannot read your private booking details.");
         }
 
         if (currentIntent == ChatIntent.RESERVATION_CANCEL_OR_CHANGE && !continuingBooking) {
@@ -223,20 +225,26 @@ public class ChatBotService {
                 previousBookingContext,
                 normalizedQuestion
         );
-        boolean reservationCreation = currentIntent == ChatIntent.RESERVATION_CREATE
+        boolean handlesStayInquiry = currentIntent == ChatIntent.RESERVATION_CREATE
                 || currentIntent == ChatIntent.RESERVATION_CANCEL_OR_CHANGE
                 || currentIntent == ChatIntent.AVAILABILITY
                 || continuingBooking && isBookingContinuationQuestion(normalizedQuestion, bookingState);
 
         // Tool-aware path: câu hỏi availability có ngày/giờ sẽ gọi GET API thật thay vì để LLM đoán.
-        if (reservationCreation) {
+        if (handlesStayInquiry) {
+            ChatIntent inquiryIntent = currentIntent;
+            if (currentIntent != ChatIntent.RESERVATION_CREATE && currentIntent != ChatIntent.AVAILABILITY
+                    && previousBookingContext != null
+                    && intentClassifier.classify(previousBookingContext) == ChatIntent.AVAILABILITY) {
+                inquiryIntent = ChatIntent.AVAILABILITY;
+            }
             Optional<ChatResponse> availabilityAnswer = answerAvailabilityQuestion(
                     normalizedQuestion,
                     bookingQuestion,
                     bookingState,
                     clientKey,
                     locale,
-                    currentIntent == ChatIntent.RESERVATION_CREATE
+                    inquiryIntent
             );
             if (availabilityAnswer.isPresent()) {
                 return availabilityAnswer.get();
@@ -394,6 +402,9 @@ public class ChatBotService {
                 || extractRoomQuantity(normalized).isPresent()
                 || extractGuestBreakdown(normalized).hasAnyValue()) {
             return true;
+        }
+        if (containsAnyWholePhrase(normalized, "may gio", "what time", "check-in and check-out times")) {
+            return false;
         }
         if (containsAnyWholePhrase(
                 normalized,
@@ -656,7 +667,7 @@ public class ChatBotService {
                     + ". Contact reception to confirm early check-in or late check-out availability and charges.");
         }
         if (normalized.contains("deposit")) {
-            return Optional.of("The current booking flow requires at least a 50% deposit to confirm a booking. You can also choose full payment on the booking page.");
+            return Optional.of("When you book online, you can pay a 50% deposit or pay 100% upfront. Once payment is recorded, your booking awaits confirmation by hotel staff.");
         }
         if (normalized.contains("payment") || normalized.contains("cash")
                 || normalized.contains("bank transfer") || normalized.contains("sepay")
@@ -795,7 +806,7 @@ public class ChatBotService {
 
         if (normalized.contains("dat coc") || normalized.contains("can coc")
                 || normalized.contains("deposit")) {
-            return Optional.of("Theo cấu hình hiện tại, đặt phòng cần thanh toán/đặt cọc tối thiểu 50% giá trị đặt phòng để xác nhận.");
+            return Optional.of("Khi đặt phòng trực tuyến, bạn có thể đặt cọc 50% giá trị đơn hoặc thanh toán trước 100%. Sau khi hệ thống ghi nhận khoản tiền, đơn sẽ chờ nhân viên khách sạn xác nhận.");
         }
 
         if (normalized.contains("huy phong") || normalized.contains("hoan tien")) {
@@ -1476,9 +1487,9 @@ public class ChatBotService {
             ChatBookingStateRequest existingState,
             String clientKey,
             String locale,
-            boolean explicitBookingIntent
+            ChatIntent inquiryIntent
     ) {
-        if (!explicitBookingIntent
+        if (inquiryIntent != ChatIntent.RESERVATION_CREATE && inquiryIntent != ChatIntent.AVAILABILITY
                 && !isAvailabilityQuestion(bookingQuestion)
                 && !isReservationCreationQuestion(bookingQuestion)
                 && !hasBookingState(existingState)) {
@@ -1538,7 +1549,7 @@ public class ChatBotService {
                     availability,
                     existingState,
                     locale,
-                    explicitBookingIntent
+                    inquiryIntent
             ));
         } catch (Exception e) {
             log.error("Could not check room availability for conversation={}: {}", clientKey, e.getClass().getSimpleName());
@@ -1622,8 +1633,8 @@ public class ChatBotService {
             return new StayWindowResolution(
                     checkIn,
                     checkOut,
-                    "Để kiểm tra và chuẩn bị đặt phòng, bạn vui lòng cho tôi đủ ngày/giờ nhận phòng và ngày/giờ trả phòng. Ví dụ: \"Đặt 1 phòng Deluxe từ ngày mai 14:00 đến ngày kia 12:00 cho 2 người lớn\".",
-                    "Please provide both check-in and check-out dates and times. Example: \"Book 1 Deluxe room from tomorrow 2:00 PM to day after tomorrow 12:00 PM for 2 adults\"."
+                    "Bạn cho mình biết ngày/giờ nhận phòng và ngày/giờ trả phòng để mình kiểm tra phòng trống nhé. Ví dụ: “Từ ngày mai 14:00 đến ngày kia 12:00”.",
+                    "What dates and times would you like to check in and check out? I’ll use them to check availability. For example, “From tomorrow 2:00 PM to the day after tomorrow 12:00 PM”."
             );
         }
 
@@ -1938,12 +1949,16 @@ public class ChatBotService {
 
         if (matchingRoomTypes.isEmpty()) {
             return localize(locale,
-                    "Tôi chưa tìm thấy loại phòng bạn nhắc tới trong hệ thống. Bạn có thể hỏi theo tên loại phòng hiện có hoặc hỏi tất cả phòng trống trong khoảng ngày đó.",
-                    "I could not find the room type you mentioned. Try an available room-type name or ask for all availability in that period.");
+                    "Chưa có hạng phòng nào để hiển thị cho khoảng lưu trú này. Bạn có thể chọn thời gian khác hoặc liên hệ lễ tân.",
+                    "There are no room types to show for this stay. You can try different dates or contact reception.");
         }
 
-        StringBuilder answer = new StringBuilder();
-        answer.append(localize(locale, "Kết quả kiểm tra phòng trống từ ", "Availability from "))
+        int availableRooms = matchingRoomTypes.stream().mapToInt(AvailabilityResponse::getAvailableRooms).sum();
+        String summary = availableRooms == 0
+                ? localize(locale, "Không còn phòng trống từ ", "No rooms are available from ")
+                : localize(locale, "Còn " + availableRooms + " phòng trống từ ",
+                        availableRooms + (availableRooms == 1 ? " room is available from " : " rooms are available from "));
+        StringBuilder answer = new StringBuilder(summary)
                 .append(formatDateTime(checkIn))
                 .append(localize(locale, " đến ", " to "))
                 .append(formatDateTime(checkOut))
@@ -2009,13 +2024,12 @@ public class ChatBotService {
             List<AvailabilityResponse> availability,
             ChatBookingStateRequest existingState,
             String locale,
-            boolean explicitBookingIntent
+            ChatIntent inquiryIntent
     ) {
         String answer = formatAvailabilityAnswer(bookingQuestion, checkIn, checkOut, availability, locale);
 
-        if (!explicitBookingIntent
-                && !isReservationCreationQuestion(bookingQuestion)
-                && !hasBookingState(existingState)) {
+        if (inquiryIntent == ChatIntent.AVAILABILITY || (inquiryIntent != ChatIntent.RESERVATION_CREATE
+                && !isReservationCreationQuestion(bookingQuestion) && !hasBookingState(existingState))) {
             return answerOnly(answer);
         }
 
@@ -2058,6 +2072,8 @@ public class ChatBotService {
                 || existingState.getPendingRoomTypeIds() == null
                 ? Set.of()
                 : Set.copyOf(existingState.getPendingRoomTypeIds());
+        boolean hasAssignedRooms = !pendingQuantityIds.isEmpty() || (existingState != null
+                && existingState.getRoomTypes() != null && !existingState.getRoomTypes().isEmpty());
 
         if (explicitlyRequestedRoomTypes.size() > 1
                 && currentRoomTypes.isEmpty()
@@ -2088,10 +2104,16 @@ public class ChatBotService {
             if (requestedQuantity.isEmpty()) {
                 requestedQuantity = existingRoomQuantity(existingState, roomType.getRoomTypeId());
             }
-            if (requestedQuantity.isEmpty() && existingState == null) {
-                requestedQuantity = extractQuantityForRoomType(bookingQuestion, roomType);
+            if (requestedQuantity.isEmpty() && !hasAssignedRooms) {
+                String initialRequest = existingState == null ? bookingQuestion : existingState.getContext();
+                requestedQuantity = extractQuantityForRoomType(initialRequest, roomType);
                 if (requestedQuantity.isEmpty() && explicitlyRequestedRoomTypes.size() == 1) {
-                    requestedQuantity = extractRoomQuantity(bookingQuestion);
+                    if (existingState == null) {
+                        requestedQuantity = extractRoomQuantity(bookingQuestion);
+                    } else if (findExplicitRequestedRoomTypes(initialRequest, availability).isEmpty()) {
+                        // Apply an earlier unsplit count only to the first, unambiguous choice.
+                        requestedQuantity = lastUnassignedRoomCount(initialRequest);
+                    }
                 }
             }
             Optional<Integer> previousQuantity = existingRoomQuantity(
@@ -2715,6 +2737,16 @@ public class ChatBotService {
         return availability.stream()
                 .filter(item -> availabilityAliases(item).stream().anyMatch(normalizedQuestion::contains))
                 .toList();
+    }
+
+    private Optional<Integer> lastUnassignedRoomCount(String question) {
+        var matcher = UNASSIGNED_ROOM_COUNT.matcher(normalizeForMatching(question));
+        Optional<Integer> count = Optional.empty();
+        while (matcher.find()) {
+            String value = matcher.group(1);
+            count = Character.isDigit(value.charAt(0)) ? parsePositiveInt(value) : parsePositiveNumberWord(value);
+        }
+        return count;
     }
 
     private Optional<Integer> extractRoomQuantity(String question) {

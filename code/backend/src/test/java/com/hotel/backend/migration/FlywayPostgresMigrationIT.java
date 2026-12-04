@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "42";
+    private static final String LATEST_VERSION = "45";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -54,6 +54,13 @@ class FlywayPostgresMigrationIT {
                 .isEqualTo(LATEST_VERSION);
 
         try (Connection connection = POSTGRES.createConnection("")) {
+            assertTableExists(connection, "reservation_cancellations");
+            assertTableExists(connection, "reservation_restorations");
+            assertIndex(connection, "uq_current_reservation_cancellation");
+            assertIndex(connection, "uq_pending_restoration");
+            assertConstraint(connection, "uq_email_business_key");
+            assertConstraintAbsent(connection, "uk_booking_email_delivery");
+            assertIndex(connection, "uk_booking_email_delivery");
             assertTableExists(connection, "reservations");
             assertTableExists(connection, "payment_provider_events");
             assertTableExists(connection, "payment_refunds");
@@ -1985,6 +1992,67 @@ class FlywayPostgresMigrationIT {
             assertColumn(connection, "audit_notification_outbox", "provider_message_id");
         }
         assertHibernateSchemaValidation();
+    }
+
+    @Test
+    void historicalCancellationUpgradesThroughRecipientHistoryAndRecoveryWithoutFinancialChanges() throws Exception {
+        var old = flyway("40");
+        old.clean();
+        old.migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO customer_profiles(id, full_name, source) VALUES (9071, 'QA upgrade', 'STAFF_CREATED');
+                    INSERT INTO room_types(id,code,type_name,max_guests) VALUES (9071,'QAUP','QA upgrade',2);
+                    INSERT INTO reservations(id, reservation_code, check_in, check_out, status, discount_amount,
+                        late_checkout_fee,tax_amount,total_amount,required_initial_payment,customer_profile_id,cancellation_fee,
+                        refundable_amount,early_checkout_adjustment,checkout_additional_fee,guest_count,cancellation_reason_code)
+                    VALUES (9071,'RES-QA-UP',CURRENT_TIMESTAMP + interval '4 days',CURRENT_TIMESTAMP + interval '5 days',
+                        'CONFIRMED',0,0,0,70000,35000,9071,0,35000,0,0,1,'REFUND_PENDING:STAFF_CANCELLED');
+                    INSERT INTO reservation_room_types(id,reservation_id,room_type_id,quantity,room_price,subtotal,line_guest_count)
+                        VALUES (9071,9071,9071,1,70000,70000,1);
+                    INSERT INTO room_holds(reservation_room_type_id,status,expires_at)
+                        VALUES (9071,'CONVERTED',CURRENT_TIMESTAMP + interval '1 day');
+                    INSERT INTO payment_transactions(id,reservation_id,amount,accepted_amount,received_amount,
+                        currency,provider,status,txn_ref) VALUES ('qa-pay',9071,35000,35000,35000,'VND','SEPAY','SUCCESS','qa-pay-ref');
+                    INSERT INTO payment_refunds(id,reservation_id,payment_transaction_id,provider,channel,status,
+                        amount,requested_amount,request_id,refund_code,source_type,source_key,manual_fallback_opened_at_utc)
+                        VALUES ('qa-ref',9071,'qa-pay','SEPAY','MANUAL_BANK_TRANSFER','REQUESTED',35000,35000,
+                        'QAUPREQ','RFQAUP','ACCEPTED_ALLOCATION','reservation-cancellation:9071:qa-pay',CURRENT_TIMESTAMP);
+                    INSERT INTO refund_recipients(id,reservation_id,payment_refund_id,method,bank_code,bank_name,account_number_ciphertext,
+                        account_number_last4,account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at)
+                        VALUES ('old-recipient',9071,'qa-ref','BANK_ACCOUNT','VCB','QA','encrypted-test','1234',
+                                'encrypted-holder','v1','SUBMITTED','qa',CURRENT_TIMESTAMP);
+                    UPDATE payment_refunds SET recipient_id='old-recipient' WHERE id='qa-ref';
+                    INSERT INTO audit_notification_outbox(reservation_id,notification_type,recipient_email,status,payload_json)
+                        VALUES (9071,'BOOKING_CONFIRMATION','qa@example.test','SENT','{}');
+                    """);
+        }
+        flyway("43").migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO refund_recipients(id,reservation_id,payment_refund_id,method,bank_code,bank_name,account_number_ciphertext,
+                        account_number_last4,account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at)
+                        SELECT 'new-recipient',reservation_id,payment_refund_id,method,bank_code,bank_name,'new-encrypted','5678',
+                               account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at FROM refund_recipients;
+                    UPDATE payment_refunds SET recipient_id='new-recipient' WHERE id='qa-ref';
+                    """);
+        }
+        flyway("44").migrate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select count(*) from reservation_cancellations", "0");
+            assertScalar(c, "select business_key from audit_notification_outbox where reservation_id=9071", "booking:9071");
+        }
+        flyway().migrate();
+        flyway().validate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select count(*) from refund_recipients where payment_refund_id='qa-ref'", "2");
+            assertScalar(c, "select count(*) from payment_refunds where reservation_id=9071", "1");
+            assertScalar(c, "select recipient_id from payment_refunds where id='qa-ref'", "new-recipient");
+            assertScalar(c, "select status from room_holds where reservation_room_type_id=9071", "CONVERTED");
+            assertScalar(c, "select accepted_amount from payment_transactions where id='qa-pay'", "35000");
+            assertScalar(c, "select amount from payment_refunds where id='qa-ref' and actual_refund_amount is null and payout_reconciliation_required", "35000");
+            assertScalar(c, "select status from audit_notification_outbox where reservation_id=9071", "SENT");
+        }
     }
 
     private Flyway flyway() {

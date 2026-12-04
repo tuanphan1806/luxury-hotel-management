@@ -12,6 +12,9 @@ import java.time.LocalDateTime;
 @Getter
 @Setter
 public class BankRefundConfirmationRequest {
+    @PositiveOrZero
+    private Long refundVersion;
+
     @NotBlank
     private String recipientId;
 

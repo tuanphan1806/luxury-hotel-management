@@ -19,6 +19,7 @@ export type ImageUploadErrorCode =
   | "INVALID_RESPONSE";
 
 export interface UploadedImage {
+  refundVersion?: number;
   assetId?: number;
   url: string;
   objectKey?: string;
@@ -33,6 +34,8 @@ interface UploadImageOptions {
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
   refundId?: string;
+  previousProofAssetId?: number;
+  changeReason?: string;
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -71,6 +74,7 @@ const parseUploadResponse = (payload: unknown): UploadedImage => {
   if (!url) throw new ImageUploadError("INVALID_RESPONSE");
 
   return {
+    refundVersion: typeof value?.refundVersion === "number" ? value.refundVersion : undefined,
     assetId: asPositiveNumber(value?.assetId),
     url,
     objectKey: typeof value?.objectKey === "string" ? value.objectKey : undefined,
@@ -99,6 +103,8 @@ export async function uploadImage(
   body.append("file", file);
   body.append("folder", folder);
   if (options.refundId) body.append("refundId", options.refundId);
+  if (options.previousProofAssetId != null) body.append("previousProofAssetId", String(options.previousProofAssetId));
+  if (options.changeReason?.trim()) body.append("changeReason", options.changeReason.trim());
 
   const response = await apiClient.post("/files/upload", body, {
     // Override the JSON default so Axios/browser can generate the multipart boundary.

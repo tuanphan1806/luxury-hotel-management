@@ -443,6 +443,14 @@ public class CashierShiftService {
         auditMovement(actor, movement, "Thu tiền mặt");
     }
 
+    @Transactional
+    public void requireCashRefundDrawer(User currentUser) {
+        User actor = requireOperator(currentUser);
+        if (actor.getType() != UserType.ADMIN && shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
+                .filter(s -> s.getStatus() == CashierShiftStatus.OPEN).isEmpty())
+            throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+    }
+
     /** Records a completed counter CASH refund in the caller's transaction. */
     @Transactional
     public void recordCashRefund(PaymentRefund refund, User currentUser) {

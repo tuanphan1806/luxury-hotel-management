@@ -17,6 +17,7 @@ import {
   LABEL_LOGIN_IDENTIFIER,
 } from '@/constants/auth';
 import { useLanguage } from '@/components/i18n/LanguageProvider';
+import { takeNoticeDestination } from "@/lib/booking-notice";
 import SocialAuthOptions from '@/components/auth/SocialAuthOptions';
 
 interface CurrentUserProfile {
@@ -88,7 +89,7 @@ export default function LoginForm() {
       if (role === "ADMIN" || role === "STAFF") {
         router.push("/dashboard");
       } else {
-        router.push("/");
+        router.push(takeNoticeDestination());
       }
 
     } catch (err: unknown) {

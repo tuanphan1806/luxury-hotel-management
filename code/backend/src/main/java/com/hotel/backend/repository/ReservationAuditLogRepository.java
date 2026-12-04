@@ -20,6 +20,16 @@ public interface ReservationAuditLogRepository extends JpaRepository<Reservation
 
     boolean existsByDedupKey(String dedupKey);
 
+    @Query("""
+            select count(a) > 0 from ReservationAuditLog a
+            where a.actorUserId = :userId and a.actorRole = 'STAFF'
+              and ((a.targetType = 'PAYMENT_REFUND' and a.targetId = :refundId)
+                or (a.targetType = 'RESERVATION' and a.reservationId = :bookingId and a.action in :actions))
+            """)
+    boolean handledRefundOrBooking(@Param("userId") long userId, @Param("refundId") String refundId,
+            @Param("bookingId") Long bookingId,
+            @Param("actions") Collection<com.hotel.backend.constant.ReservationAuditAction> actions);
+
     long countByRiskLevelInAndOccurredAtUtcAfter(
             Collection<AuditRiskLevel> riskLevels,
             Instant occurredAfter);

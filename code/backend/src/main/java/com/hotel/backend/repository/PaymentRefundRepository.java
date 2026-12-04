@@ -15,6 +15,10 @@ import java.util.Optional;
 import java.time.Instant;
 
 public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, String> {
+    Optional<PaymentRefund> findByProofAsset_Id(Long assetId);
+
+
+    boolean existsByRecipientIdAndIdNot(String recipientId, String refundId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.recipient LEFT JOIN FETCH r.proofAsset WHERE r.id = :id")
@@ -45,6 +49,8 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     List<PaymentRefund> findByPaymentTransaction_RoomFolioCollectionId(Long collectionId);
 
     List<PaymentRefund> findByPaymentTransactionId(String paymentTransactionId);
+
+    Optional<PaymentRefund> findByRefundCode(String refundCode);
 
     Optional<PaymentRefund> findBySourceKey(String sourceKey);
 
@@ -108,6 +114,13 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     """)
     List<PaymentRefund> findByReservationIds(
             @Param("reservationIds") Collection<Long> reservationIds);
+
+    @Query("select r.id from PaymentRefund r where r.cancellationId is not null and r.status = 'AWAITING_CUSTOMER_INFO' "
+            + "and r.recipient is null and r.requestedAtUtc between :earliest and :latest order by r.id")
+    List<String> reminderCandidates(@Param("earliest") Instant earliest, @Param("latest") Instant latest);
+
+    @Query("select distinct r.reservation.id from PaymentRefund r where r.status='AWAITING_CUSTOMER_INFO' and r.requestedAtUtc<=:cutoff")
+    List<Long> overdueReservationIds(@Param("cutoff") Instant cutoff);
 
     List<PaymentRefund> findByStatusAndCompletedAtUtcGreaterThanEqualAndCompletedAtUtcLessThan(
             RefundStatus status,

@@ -278,7 +278,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
     if (!shouldConserveData()) router.prefetch(href);
   };
 
-  const showMobileBookingBar = !pathname.startsWith("/reservation") && !pathname.startsWith("/booking");
+  const showMobileBookingBar = !["/reservation", "/booking", "/my-bookings"].some(isActiveRoute);
 
   return (
     <div className="guest-site home-color-story flex min-h-screen flex-col">

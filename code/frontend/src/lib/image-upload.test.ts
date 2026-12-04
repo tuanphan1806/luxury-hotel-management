@@ -54,4 +54,13 @@ describe("media upload contract", () => {
     expect(result.assetId).toBe(42);
     expect((vi.mocked(apiClient.post).mock.calls[0][1] as FormData).get("refundId")).toBe("refund-1");
   });
+
+  it("replaces the displayed receipt and returns the new refund version", async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { url: "/new.webp", assetId: 43, refundVersion: 5 } });
+    const result = await uploadImage(new File(["new"], "new.webp", { type: "image/webp" }), "REFUND_PROOFS",
+      { refundId: "refund-1", previousProofAssetId: 42, changeReason: "  Corrected receipt  " });
+    expect((vi.mocked(apiClient.post).mock.calls[0][1] as FormData).get("previousProofAssetId")).toBe("42");
+    expect((vi.mocked(apiClient.post).mock.calls[0][1] as FormData).get("changeReason")).toBe("Corrected receipt");
+    expect(result).toMatchObject({ assetId: 43, refundVersion: 5 });
+  });
 });

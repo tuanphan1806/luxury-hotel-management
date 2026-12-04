@@ -1,5 +1,7 @@
 package com.hotel.backend.service;
 
+import com.hotel.backend.constant.PaymentProviderEventStatus;
+import com.hotel.backend.repository.PaymentProviderEventRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -7,6 +9,7 @@ import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentStatus;
 import com.hotel.backend.constant.HoldStatus;
+import com.hotel.backend.constant.MediaAssetStatus;
 import com.hotel.backend.constant.RefundChannel;
 import com.hotel.backend.constant.RefundCompletionMethod;
 import com.hotel.backend.constant.RefundRecipientStatus;
@@ -20,6 +23,7 @@ import com.hotel.backend.constant.UserType;
 import com.hotel.backend.dto.request.BankRefundConfirmationRequest;
 import com.hotel.backend.dto.request.ManualRefundCompleteRequest;
 import com.hotel.backend.dto.request.ManualRefundFallbackOpenRequest;
+import com.hotel.backend.dto.request.RefundQrReturnRequest;
 import com.hotel.backend.dto.request.CashRefundCompleteRequest;
 import com.hotel.backend.dto.request.CancelRefundRequest;
 import com.hotel.backend.dto.request.RefundRequest;
@@ -27,6 +31,7 @@ import com.hotel.backend.dto.response.ManualRefundDetailsResponse;
 import com.hotel.backend.dto.response.PaymentRefundResponse;
 import com.hotel.backend.dto.response.ReservationResponse;
 import com.hotel.backend.entity.PaymentRefund;
+import com.hotel.backend.entity.MediaAsset;
 import com.hotel.backend.entity.PaymentProviderEvent;
 import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.entity.RefundRecipient;
@@ -58,6 +63,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 
 @Slf4j
 @Service
@@ -102,6 +110,16 @@ public class PaymentRefundService {
             RefundSourceType.CHECKOUT_OVERPAYMENT);
 
     private final PaymentRefundRepository refundRepository;
+    private final PaymentProviderEventRepository bankEvents;
+
+    private boolean requiresBankReconciliation(PaymentRefund refund) {
+        return refund.isPayoutReconciliationRequired() || (refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund));
+    }
+
+    private boolean hasOutgoingEvidence(PaymentRefund refund) {
+        return bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refund.getRefundCode(), "out",
+                EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)));
+    }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
     private final ReservationRepository reservationRepository;
@@ -187,13 +205,13 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Nguồn tiền hoàn không hợp lệ");
         }
-        if (hasText(sourceKey)) {
-            PaymentRefund existing = refundRepository.findBySourceKey(sourceKey).orElse(null);
-            if (existing != null) return PaymentRefundResponse.from(existing);
-        }
         if (payment.getReservation() != null) {
             reservationRepository.findByIdForUpdate(payment.getReservation().getId())
                     .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        }
+        if (hasText(sourceKey)) {
+            PaymentRefund existing = refundRepository.findBySourceKey(sourceKey).orElse(null);
+            if (existing != null) return PaymentRefundResponse.from(existing);
         }
         List<PaymentRefund> created = allocate(
                 List.of(payment), amount, RefundChannel.MANUAL_BANK_TRANSFER,
@@ -202,7 +220,12 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Không thể tạo yêu cầu hoàn cho giao dịch");
         }
-        return PaymentRefundResponse.from(created.get(0));
+        PaymentRefund refund = created.get(0);
+        if (payment.getReservation() != null && payment.getReservation().getStatus() == ReservationStatus.CANCELLED) {
+            eventPublisher.publishEvent(new com.hotel.backend.event.CapturedRefundOnClosedBooking(
+                    payment.getReservation().getId(), refund.getId()));
+        }
+        return PaymentRefundResponse.from(refund);
     }
 
     /**
@@ -329,6 +352,14 @@ public class PaymentRefundService {
             long penaltyAmount,
             String policyApplied,
             String policyNote) {
+        return requestCancellationRefund(reservationId, amount, refundChannel, reason, requestedBy,
+                originalAmount, penaltyAmount, policyApplied, policyNote, null);
+    }
+
+    @Transactional
+    public List<PaymentRefundResponse> requestCancellationRefund(Long reservationId, long amount,
+            RefundChannel refundChannel, String reason, String requestedBy, long originalAmount,
+            long penaltyAmount, String policyApplied, String policyNote, Long cancellationId) {
         if (amount <= 0L) return List.of();
         if (originalAmount <= 0L || penaltyAmount < 0L
                 || penaltyAmount > originalAmount
@@ -342,10 +373,12 @@ public class PaymentRefundService {
                 .sorted(Comparator.comparing(PaymentTransaction::getCreatedAt,
                         Comparator.nullsLast(Comparator.reverseOrder())))
                 .toList();
+        String source = cancellationSourcePrefix(reservationId) + (cancellationId == null ? "" : cancellationId + ":");
         List<PaymentRefund> created = allocate(
                 payments, amount, normalizeRefundChannel(refundChannel), reason, requestedBy,
                 RefundSourceType.ACCEPTED_ALLOCATION,
-                cancellationSourcePrefix(reservationId), null);
+                source, null);
+        created.forEach(refund -> refund.setCancellationId(cancellationId));
         created.forEach(refund -> refund.setRefundDetailJson(cancellationRefundDetail(
                 cancellationSourcePrefix(reservationId),
                 value(refund.getAmount()),
@@ -565,12 +598,16 @@ public class PaymentRefundService {
 
     @Transactional
     public PaymentRefundResponse retry(String refundId) {
+        lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         if (refund.getStatus() != RefundStatus.CANCELLED) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ nghĩa vụ hoàn tiền đã hủy mới được kích hoạt lại");
+        }
+        if (refund.isVoidedByRestoration()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn đã hết hiệu lực sau khi khôi phục đặt phòng");
         }
         String cancelledReason = refund.getCancellationReason();
         RefundStatus reactivated = refund.getChannel() == RefundChannel.CASH_AT_COUNTER
@@ -630,7 +667,11 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.CANCELLED) {
             return PaymentRefundResponse.from(refund);
         }
-        if (refund.getStatus() == RefundStatus.SUCCEEDED
+        if (refund.getPayoutStartedAt() != null || requiresBankReconciliation(refund)
+                || ((refund.getStatus() == RefundStatus.MANUAL_REVIEW || refund.getStatus() == RefundStatus.FAILED)
+                    && refund.getNoPayoutVerifiedAt() == null)
+                || refund.isManualFallbackOpen() || refund.getCompletionProviderEvent() != null
+                || refund.getStatus() == RefundStatus.SUCCEEDED
                 || refund.getStatus() == RefundStatus.PROCESSING
                 || (refund.getStatus() == RefundStatus.REQUESTED
                 && refund.getChannel() != RefundChannel.CASH_AT_COUNTER)) {
@@ -778,19 +819,63 @@ public class PaymentRefundService {
         return result;
     }
 
+    @Transactional
+    public ManualRefundDetailsResponse beginBankPayout(String refundId, Long version, String actor) {
+        lockRefundAggregate(refundId);
+        var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        if (!refund.isAwaitingBankConfirmation() || refund.isManualFallbackOpen() || refund.isVoidedByRestoration()
+                || requiresBankReconciliation(refund)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không còn sẵn sàng để mở QR chuyển khoản");
+        }
+        if (refund.getPayoutStartedAt() == null) {
+            if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Tài khoản hoặc khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
+            refund.setPayoutStartedAt(Instant.now());
+            refund.setPayoutStartedBy(actor);
+            refundRepository.saveAndFlush(refund);
+            auditRefund(refund, ReservationAuditAction.REFUND, "Đã bắt đầu chuyển khoản qua QR, khóa người nhận để đối chiếu");
+        }
+        if (!Objects.equals(actor, refund.getPayoutStartedBy())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                "Một nhân viên khác đang thực hiện khoản chi này");
+        return getManualDetails(refundId);
+    }
+
+    @Transactional
+    public PaymentRefundResponse beginCashPayout(String refundId, Long version, User user) {
+        lockRefundAggregate(refundId);
+        var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        if (refund.getChannel() != RefundChannel.CASH_AT_COUNTER || refund.getStatus() != RefundStatus.REQUESTED)
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không sẵn sàng giao tiền mặt");
+        if (refund.getPayoutStartedAt() != null) {
+            if (!user.getUsername().equals(refund.getPayoutStartedBy()))
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Nhân viên khác đã bắt đầu giao tiền");
+        } else {
+            if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi");
+            refund.setPayoutStartedAt(Instant.now());
+            cashierShiftService.requireCashRefundDrawer(user);
+            refund.setPayoutStartedBy(user.getUsername());
+            refundRepository.saveAndFlush(refund);
+            auditRefund(refund, ReservationAuditAction.REFUND, "Bắt đầu giao tiền mặt, chặn khôi phục trong khi chờ xác nhận");
+        }
+        return PaymentRefundResponse.from(refund);
+    }
+
     @Transactional(readOnly = true)
     public ManualRefundDetailsResponse getManualDetails(String refundId) {
         PaymentRefund refund = refundRepository.findById(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
-        RefundRecipient recipient = requireRecipient(refund);
+        RefundRecipient recipient = refund.getStatus() == RefundStatus.SUCCEEDED && refund.getRecipient() == null
+                ? null : requireRecipient(refund);
         Reservation refundReservation = refund.getReservation() != null
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                 ? refund.getPaymentTransaction().getReservation() : null;
-        return ManualRefundDetailsResponse.builder()
+        boolean reconcile = requiresBankReconciliation(refund);
+        var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
+                .refundVersion(refund.getVersion())
                 .reservationId(refundReservation != null ? refundReservation.getId() : null)
                 .reservationCode(refundReservation != null ? refundReservation.getReservationCode() : null)
                 .amount(refund.getAmount())
@@ -800,18 +885,15 @@ public class PaymentRefundService {
                 .status(refund.getStatus() != null ? refund.getStatus().name() : null)
                 .canonicalStatus(refund.getStatus() != null
                         ? refund.getStatus().canonicalName() : null)
-                .recipientId(recipient.getId())
-                .recipientVersion(recipient.getVersion())
-                .recipientStatus(recipient.getStatus())
-                .bankCode(VietQrBankCatalog.canonicalCode(recipient.getBankCode(), recipient.getBankName()))
-                .bankName(recipient.getBankName())
-                .accountNumber(refundDataCipher.decrypt(recipient.getAccountNumberCiphertext()))
-                .accountHolderName(refundDataCipher.decrypt(recipient.getAccountHolderCiphertext()))
-                .transferContent(buildRefundTransferContent(refund, recipient))
-                .refundQrCodeUrl(refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
+                .payoutReconciliationRequired(reconcile)
+                .payoutStartRequired(!reconcile && refund.getPayoutStartedAt() == null
+                        && refund.isAwaitingBankConfirmation())
+                .payoutHandledByAnotherOperator(refund.getPayoutStartedAt() != null && !ownsPayout(refund))
+                .refundQrCodeUrl(!reconcile && refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
+                        && refund.getPayoutStartedAt() != null && ownsPayout(refund)
                         ? buildRefundQrCodeUrl(refund, recipient) : null)
                 .proofAssetId(refund.getProofAsset() != null ? refund.getProofAsset().getId() : null)
-                .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().getUrl() : null)
+                .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().receiptPath() : null)
                 .proofContentType(refund.getProofAsset() != null
                         ? refund.getProofAsset().getContentType() : null)
                 .awaitingBankConfirmation(refund.isAwaitingBankConfirmation())
@@ -822,64 +904,106 @@ public class PaymentRefundService {
                 .fallbackAvailable(refund.isManualFallbackOpen())
                 .fallbackOpened(refund.getManualFallbackOpenedAtUtc() != null)
                 .fallbackOpenedBy(refund.getManualFallbackOpenedBy())
+                .fallbackOpenedAtUtc(refund.getManualFallbackOpenedAtUtc())
                 .fallbackReason(refund.getManualFallbackReason())
+                .transferredAt(refund.getManualTransferredAt())
+                .confirmedBy(refund.getManualTransferredBy())
+                .completedAt(refund.getCompletedAt())
                 .completionMethod(refund.getCompletionMethod() != null
                         ? refund.getCompletionMethod().name() : null)
                 .bankReferenceCode(refund.getCompletionProviderEvent() != null
-                        ? refund.getCompletionProviderEvent().getBankReferenceCode() : null)
-                .build();
+                        ? refund.getCompletionProviderEvent().getBankReferenceCode() : null);
+        if (recipient != null) {
+            details.recipientId(recipient.getId()).recipientVersion(recipient.getVersion())
+                    .recipientStatus(recipient.getStatus())
+                    .bankCode(VietQrBankCatalog.canonicalCode(recipient.getBankCode(), recipient.getBankName()))
+                    .bankName(recipient.getBankName())
+                    .accountNumber(refundDataCipher.decrypt(recipient.getAccountNumberCiphertext()))
+                    .accountHolderName(refundDataCipher.decrypt(recipient.getAccountHolderCiphertext()))
+                    .transferContent(buildRefundTransferContent(refund, recipient));
+        }
+        return details.build();
     }
 
     /**
-     * Links an uploaded receipt to exactly one pending bank refund. Uploading a
-     * receipt does not complete the refund or finalize the reservation.
+     * Attaches a receipt to a bank refund. After settlement, a correction updates
+     * the evidence and its audit trail in the same transaction.
      */
     @Transactional
     public PaymentRefundResponse attachManualTransferProof(
             String refundId,
             Long proofAssetId,
             User currentUser) {
+        return attachManualTransferProof(refundId, proofAssetId, null, null, currentUser);
+    }
+
+    @Transactional
+    public PaymentRefundResponse attachManualTransferProof(
+            String refundId, Long proofAssetId, Long previousProofAssetId, String changeReason, User currentUser) {
         lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
-        ensureManualBankTransfer(refund);
-        requireEvidenceStage(refund, currentUser);
-        if (refund.getProofAsset() != null && isReceiptImage(refund.getProofAsset().getContentType())) {
-            if (java.util.Objects.equals(refund.getProofAsset().getId(), proofAssetId)) {
-                return PaymentRefundResponse.from(refund);
-            }
-            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
-                    "Khoản hoàn đã có minh chứng; hãy tải lại trang trước khi tiếp tục");
+        var previous = refund.getProofAsset();
+        requireReceiptStage(refund, currentUser);
+        if (previous != null && Objects.equals(previous.getId(), proofAssetId)) {
+            return PaymentRefundResponse.from(refund);
         }
+        validateReceiptChange(refund, previousProofAssetId, changeReason, currentUser);
         var proofAsset = mediaAssetService.claimFinancialEvidence(
                 proofAssetId, UploadFolder.REFUND_PROOFS, currentUser);
         if (!isReceiptImage(proofAsset.getContentType())) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Minh chứng phải là ảnh JPEG, PNG hoặc WebP");
         }
         refund.setProofAsset(proofAsset);
-        refund.setMessage("Đã đính kèm biên lai, chờ xác nhận hoàn tất");
-        refund = refundRepository.save(refund);
-        auditRefund(refund, ReservationAuditAction.REFUND,
-                "Gắn minh chứng media #" + proofAsset.getId()
-                        + " vào refund " + refund.getId() + "; chưa hoàn tất khoản hoàn");
-        return PaymentRefundResponse.from(refund);
+        if (refund.getStatus() == RefundStatus.SUCCEEDED) {
+            // Both confirmed assets stay ACTIVE so earlier audit entries can still open their receipts.
+            auditRefund(refund, ReservationAuditAction.REFUND,
+                    previous == null ? "Bổ sung biên lai sau xác nhận hoàn tiền" : "Thay biên lai sau xác nhận hoàn tiền",
+                    receiptSnapshot(previous), receiptSnapshot(proofAsset), Map.of("changeReason", changeReason.trim()));
+        } else {
+            refund.setMessage("Đã đính kèm biên lai, chờ xác nhận hoàn tất");
+            if (previous != null) {
+                // A draft receipt belongs to this refund alone. The ordinary cleanup job retires its bytes.
+                previous.setStatus(MediaAssetStatus.ORPHANED);
+                previous.setOrphanedAt(LocalDateTime.now());
+            }
+        }
+        return PaymentRefundResponse.from(refundRepository.saveAndFlush(refund));
     }
 
     @Transactional(readOnly = true)
-    public void checkProofUploadAllowed(String refundId, User operator) {
+    public void checkProofUploadAllowed(String refundId, Long previousProofAssetId, String changeReason, User operator) {
         PaymentRefund refund = refundRepository.findById(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
-        requireEvidenceStage(refund, operator);
+        requireReceiptStage(refund, operator);
+        validateReceiptChange(refund, previousProofAssetId, changeReason, operator);
     }
 
-    private void requireEvidenceStage(PaymentRefund refund, User operator) {
+    private void requireReceiptStage(PaymentRefund refund, User operator) {
+        ensureManualBankTransfer(refund);
         requireRefundOperator(operator);
-        if (refund.isAwaitingStaffConfirmation() || refund.isManualFallbackOpen()) {
-            return;
+        if (refund.getStatus() == RefundStatus.SUCCEEDED) {
+            requireRefundAdmin(operator);
+        } else if (!refund.isAwaitingStaffConfirmation() && !refund.isManualFallbackOpen()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Chỉ nhận ảnh sau khi đối chiếu được tiền ra hoặc quản trị viên mở xử lý sự cố");
         }
-        throw new AppException(ErrorCode.INVALID_REQUEST,
-                "Chỉ nhận ảnh sau khi đối chiếu được tiền ra hoặc quản trị viên mở xử lý sự cố");
+    }
+
+    private void validateReceiptChange(PaymentRefund refund, Long previousId, String reason, User operator) {
+        Long currentId = refund.getProofAsset() == null ? null : refund.getProofAsset().getId();
+        if (currentId != null) requireRefundAdmin(operator);
+        if (refund.getStatus() == RefundStatus.SUCCEEDED && (!hasText(reason) || reason.trim().length() > 500)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần nhập lý do cập nhật biên lai sau xác nhận (tối đa 500 ký tự).");
+        }
+        if (!Objects.equals(previousId, currentId)) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Biên lai đã thay đổi. Hãy mở lại hồ sơ và kiểm tra ảnh hiện tại.");
+        }
+    }
+
+    private Map<String, ?> receiptSnapshot(MediaAsset asset) {
+        return asset == null ? null : Map.of("proofAssetId", asset.getId(), "proofUrl", asset.receiptPath());
     }
 
     private boolean isReceiptImage(String mimeType) {
@@ -894,7 +1018,7 @@ public class PaymentRefundService {
 
     private void requireRefundAdmin(User operator) {
         if (operator == null || operator.getType() != UserType.ADMIN) {
-            throw new AccessDeniedException("Chỉ quản trị viên được mở quy trình hoàn tiền dự phòng");
+            throw new AccessDeniedException("Thao tác này yêu cầu quyền quản trị viên");
         }
     }
 
@@ -922,6 +1046,9 @@ public class PaymentRefundService {
 
         String operator = currentUser != null && hasText(currentUser.getUsername())
                 ? currentUser.getUsername() : "hotel_system";
+        if (refund.getCancellationId() != null && (refund.getPayoutStartedAt() == null
+                || !Objects.equals(operator, refund.getPayoutStartedBy())))
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần bắt đầu giao tiền bằng tài khoản nhân viên chịu trách nhiệm");
         LocalDateTime refundedAt = request.getRefundedAt() != null
                 ? request.getRefundedAt() : LocalDateTime.now(HOTEL_ZONE);
         if (refundedAt.isAfter(LocalDateTime.now(HOTEL_ZONE))) {
@@ -941,6 +1068,11 @@ public class PaymentRefundService {
                 "Xác nhận đã giao tiền mặt " + refund.getAmount() + " VND trực tiếp cho khách");
         cashierShiftService.recordCashRefund(refund, currentUser);
         return PaymentRefundResponse.from(refund);
+    }
+
+    private boolean ownsPayout(PaymentRefund refund) {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return auth == null || Objects.equals(auth.getName(), refund.getPayoutStartedBy());
     }
 
     private String buildRefundQrCodeUrl(PaymentRefund refund, RefundRecipient recipient) {
@@ -1021,14 +1153,21 @@ public class PaymentRefundService {
         if (!paidAtDesk && !refund.isAwaitingBankConfirmation() && !refund.isAwaitingStaffConfirmation()) {
             return null;
         }
+        refund.setPayoutReconciliationRequired(false);
         refund.setCompletionProviderEvent(event);
         refund.setProviderRefundTxnId(hasText(event.getProviderTxnId())
                 ? event.getProviderTxnId() : event.getProviderEventId());
         if (paidAtDesk) {
             // The desk already posted this refund. Keep its receipt, actor, and completion time.
             refund = refundRepository.save(refund);
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("refundCode", refund.getRefundCode());
+            detail.put("refundAmount", transferredAmount);
+            detail.put("bankConfirmedAt", event.getProviderOccurredAtUtc());
+            detail.put("bankReferenceCode", event.getBankReferenceCode());
             auditRefund(refund, ReservationAuditAction.REFUND,
-                    "Đã đối chiếu giao dịch SePay " + event.getProviderEventId() + " với khoản đã hoàn theo biên lai");
+                    "Đã đối chiếu giao dịch SePay " + event.getProviderEventId() + " với khoản đã hoàn theo biên lai",
+                    null, null, detail);
             return PaymentRefundResponse.from(refund);
         }
         Instant bankTime = event.getProviderOccurredAtUtc();
@@ -1061,8 +1200,11 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ refund đang chờ SePay mới được mở fallback thủ công");
         }
-        if (refund.getManualFallbackOpenedAtUtc() != null) {
+        if (refund.isManualFallbackOpen()) {
             return PaymentRefundResponse.from(refund);
+        }
+        if (request.getRefundVersion() != null && !request.getRefundVersion().equals(refund.getVersion())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
         }
         String operator = currentUser.getUsername();
         refund.setManualFallbackOpenedAtUtc(Instant.now());
@@ -1072,6 +1214,61 @@ public class PaymentRefundService {
         refund = refundRepository.save(refund);
         auditRefund(refund, ReservationAuditAction.REFUND,
                 "Mở fallback xác nhận thủ công: " + request.getReason().trim());
+        return PaymentRefundResponse.from(refund);
+    }
+
+    @Transactional
+    public PaymentRefundResponse returnToQr(String refundId, RefundQrReturnRequest request, User operator) {
+        requireRefundOperator(operator);
+        boolean admin = operator.getType() == UserType.ADMIN;
+        if (!admin && request.getTransferState() != RefundQrReturnRequest.TransferState.SENT_OR_UNKNOWN)
+            throw new AccessDeniedException("Chỉ admin được mở lại mã QR");
+        lockRefundAggregate(refundId);
+        PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        ensureManualBankTransfer(refund);
+        if (refund.getStatus() == RefundStatus.SUCCEEDED) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Khoản hoàn đã hoàn tất. Bạn có thể xem kết quả trong hồ sơ hoàn tiền.");
+        }
+        boolean leavingFallback = refund.isManualFallbackOpen();
+        if (!admin && (leavingFallback || !Objects.equals(operator.getUsername(), refund.getPayoutStartedBy())))
+            throw new AccessDeniedException("Chỉ người thực hiện lệnh chuyển được ghi nhận trạng thái này");
+        boolean verifyStandalone = request.getTransferState() == RefundQrReturnRequest.TransferState.VERIFIED_UNPAID;
+        if (!refund.isAwaitingBankConfirmation() || (!leavingFallback && !verifyStandalone
+                && request.getTransferState() != RefundQrReturnRequest.TransferState.SENT_OR_UNKNOWN)
+                || !Objects.equals(refund.getVersion(), request.getRefundVersion())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Khoản hoàn đã thay đổi. Hãy kiểm tra trạng thái mới nhất.");
+        }
+        if (verifyStandalone) {
+            if (leavingFallback || !refund.isPayoutReconciliationRequired() || !hasText(request.getEvidence())
+                    || refundRepository.findAggregateReservationId(refundId).isPresent()
+                    || hasOutgoingEvidence(refund) || refund.getManualTransferredAtUtc() != null
+                    || refund.getProviderRefundTxnId() != null || refund.disbursedAmount() > 0)
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Cần xác minh khoản chưa chi và đối chiếu các sự kiện ngân hàng.");
+            refund.setPayoutReconciliationRequired(false);
+            refund.setPayoutStartedAt(null);
+            refund.setPayoutStartedBy(null);
+            String message = "Đã đối soát khoản chưa gắn đơn và xác minh chưa chi. " + request.getEvidence().trim();
+            refund.setMessage("Đã xác minh chưa chi, có thể bắt đầu lại khoản chuyển.");
+            refundRepository.saveAndFlush(refund);
+            auditRefund(refund, ReservationAuditAction.REFUND, message);
+            return PaymentRefundResponse.from(refund);
+        }
+        refund.setManualFallbackOpenedAtUtc(null);
+        refund.setManualFallbackOpenedBy(null);
+        refund.setManualFallbackReason(null);
+        boolean notSent = request.getTransferState() == RefundQrReturnRequest.TransferState.NOT_SENT;
+        boolean anotherOperator = refund.getPayoutStartedBy() != null
+                && !Objects.equals(operator.getUsername(), refund.getPayoutStartedBy());
+        boolean reconcile = !notSent || anotherOperator || requiresBankReconciliation(refund);
+        refund.setPayoutReconciliationRequired(reconcile);
+        String message = reconcile ? "Đã về mục QR, đang đối soát lệnh chuyển. Tạm khóa mã chuyển khoản."
+                : "Đã xác nhận chưa gửi lệnh chuyển và quay lại mục QR.";
+        refund.setMessage(message);
+        refundRepository.saveAndFlush(refund);
+        auditRefund(refund, ReservationAuditAction.REFUND, message);
         return PaymentRefundResponse.from(refund);
     }
 
@@ -1107,6 +1304,9 @@ public class PaymentRefundService {
         if (fallback ? !refund.isManualFallbackOpen() : !refund.isAwaitingStaffConfirmation()) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Trạng thái khoản hoàn đã thay đổi hoặc chưa đủ điều kiện xác nhận. Vui lòng tải lại.");
+        }
+        if (request.getRefundVersion() != null && !request.getRefundVersion().equals(refund.getVersion())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi. Hãy đối chiếu lại biên lai.");
         }
         RefundRecipient recipient = requireRecipient(refund);
         if (!recipient.getId().equals(request.getRecipientId())
@@ -1368,6 +1568,7 @@ public class PaymentRefundService {
                     "Số tiền hoàn không khớp toàn bộ expected_amount của refund");
         }
         Instant completedAtUtc = Instant.now();
+        refund.setPayoutReconciliationRequired(false);
         refund.setCompletionMethod(method);
         refund.setStatus(RefundStatus.SUCCEEDED);
         refund.setActualRefundAmount(expected);
@@ -1377,7 +1578,25 @@ public class PaymentRefundService {
         refund = refundRepository.save(refund);
         financialJournalService.postRefund(refund);
         syncLegacyPaymentStateIfPresent(refund.getPaymentTransaction());
-        auditRefund(refund, ReservationAuditAction.REFUND, auditDetails);
+        if (method == RefundCompletionMethod.MANUAL_FALLBACK) {
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("refundCode", refund.getRefundCode());
+            detail.put("refundAmount", expected);
+            detail.put("fallbackReason", refund.getManualFallbackReason());
+            detail.put("fallbackOpenedBy", refund.getManualFallbackOpenedBy());
+            detail.put("fallbackOpenedAt", refund.getManualFallbackOpenedAtUtc());
+            detail.put("transferredAt", refund.getManualTransferredAtUtc());
+            detail.put("confirmedBy", refund.getManualTransferredBy());
+            detail.put("completedAt", completedAtUtc);
+            auditRefund(refund, ReservationAuditAction.REFUND, auditDetails,
+                    null, receiptSnapshot(refund.getProofAsset()), detail);
+        } else {
+            auditRefund(refund, ReservationAuditAction.REFUND, auditDetails);
+        }
+        if (refund.getCancellationId() != null) {
+            eventPublisher.publishEvent(new com.hotel.backend.event.CancellationNoticeEvent(
+                    refund.getCancellationId(), refund.getId(), "REFUND_COMPLETED"));
+        }
         finalizeReservationAfterCancellationRefund(refund);
         if (refund.getReservation() != null) {
             eventPublisher.publishEvent(new CheckoutReconciliationChangedEvent(
@@ -1476,6 +1695,11 @@ public class PaymentRefundService {
             PaymentRefund refund,
             ReservationAuditAction action,
             String details) {
+        auditRefund(refund, action, details, null, null, null);
+    }
+
+    private void auditRefund(PaymentRefund refund, ReservationAuditAction action, String details,
+                             Map<String, ?> oldValue, Map<String, ?> newValue, Map<String, ?> detail) {
         Reservation reservation = refund.getReservation() != null
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
@@ -1490,14 +1714,14 @@ public class PaymentRefundService {
                     refund.getId(),
                     action,
                     details,
-                    null,
-                    null,
-                    null,
+                    oldValue,
+                    newValue,
+                    detail,
                     null,
                     null);
         } else {
             reservationAuditService.recordTarget(
-                    "PAYMENT_REFUND", refund.getId(), action, details);
+                    "PAYMENT_REFUND", refund.getId(), action, details, oldValue, newValue, detail, null, null);
         }
     }
 }

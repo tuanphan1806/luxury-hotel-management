@@ -1,14 +1,22 @@
 "use client";
 
 import Image from "next/image";
+import { useReceiptUrl } from "@/lib/use-receipt-url";
 import { useId } from "react";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 
 export type CustomerRefund = {
+  refundId?: string;
+  refundCode?: string;
+  bankSummary?: string;
+  recipientLocked?: boolean;
+  needsPayoutReview?: boolean;
+  verifiedUnpaid?: boolean;
   channel: "MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER";
-  status: "AWAITING_CUSTOMER_INFO" | "READY_FOR_MANUAL_TRANSFER" | "REQUESTED" | "PROCESSING" | "SUCCEEDED" | "FAILED" | "MANUAL_REVIEW";
+  status: "AWAITING_CUSTOMER_INFO" | "READY_FOR_MANUAL_TRANSFER" | "REQUESTED" | "PROCESSING" | "SUCCEEDED" | "FAILED" | "MANUAL_REVIEW" | "CANCELLED";
   awaitingStaffConfirmation?: boolean;
   amount: number;
+  disbursedAmount?: number;
   requestedAt?: string;
   completedAt?: string;
   transferredAt?: string;
@@ -19,11 +27,12 @@ export type CustomerRefund = {
 
 interface RefundProgressCardProps {
   refunds?: CustomerRefund[];
+  guestToken?: string | null;
 }
 
 const formatVND = (value?: number) => `${Number(value || 0).toLocaleString("vi-VN")} đ`;
 
-export default function RefundProgressCard({ refunds = [] }: RefundProgressCardProps) {
+export default function RefundProgressCard({ refunds = [], guestToken }: RefundProgressCardProps) {
   const { localeTag, localize } = useLanguage();
   const titleId = useId();
   if (refunds.length === 0) return null;
@@ -34,9 +43,13 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
       label: localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed"),
       tone: "border-sky-200 bg-sky-50 text-sky-800",
     };
+    if (status === "CANCELLED") return { label: localize("Đã hủy yêu cầu hoàn", "Refund cancelled"), tone: "border-slate-200 bg-slate-50 text-slate-700" };
     if (status === "SUCCEEDED") return {
       label: localize("Đã hoàn tiền", "Refund completed"),
       tone: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    };
+    if (status === "REQUESTED" || status === "READY_FOR_MANUAL_TRANSFER") return {
+      label: localize("Chờ hoàn tiền", "Awaiting refund"), tone: "border-sky-200 bg-sky-50 text-sky-800",
     };
     if (status === "FAILED" || status === "MANUAL_REVIEW") return {
       label: localize("Cần khách sạn kiểm tra", "Hotel review required"),
@@ -70,13 +83,13 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
         {refunds.map((refund, index) => {
           const status = statusMeta(refund);
           const isBankTransfer = refund.channel === "MANUAL_BANK_TRANSFER";
-          const completedTime = refund.transferredAt || refund.completedAt;
+          const isFallback = refund.completionMethod === "MANUAL_FALLBACK";
           return (
-            <article key={`${refund.channel}-${refund.requestedAt || index}`} className="rounded-lg border border-[#0F2A43]/10 bg-[#F1F0EA] p-4">
+            <article key={refund.refundId || `${refund.channel}-${refund.requestedAt || index}`} className="rounded-lg border border-[#0F2A43]/10 bg-[#F1F0EA] p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-bold text-[#0F2A43]">
-                    {isBankTransfer
+                    {isFallback ? localize("Hoàn chuyển khoản dự phòng", "Manual bank refund") : isBankTransfer
                       ? localize("Hoàn qua QR", "QR refund")
                       : refund.channel === "CASH_AT_COUNTER"
                         ? localize("Tiền mặt tại quầy", "Cash at the front desk")
@@ -84,9 +97,11 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
                   </p>
                   <p className="mt-1 text-xs text-[#66727C]">
                     {refund.status === "SUCCEEDED"
-                      ? `${localize("Hoàn lúc", "Completed at")} ${formatTime(completedTime)}`
+                      ? `${localize("Xác nhận hoàn lúc", "Confirmed at")} ${formatTime(refund.completedAt || refund.transferredAt)}`
                       : `${localize("Tạo yêu cầu lúc", "Requested at")} ${formatTime(refund.requestedAt)}`}
                   </p>
+                  {isFallback && refund.transferredAt && <p className="mt-1 text-xs text-[#66727C]">{localize("Thời điểm chuyển", "Transfer time")} · {formatTime(refund.transferredAt)}</p>}
+                  {isFallback && refund.refundCode && <p className="mt-1 break-all text-xs font-semibold text-[#66727C]">{localize("Mã hoàn tiền", "Refund code")} · {refund.refundCode}</p>}
                 </div>
                 <div className="text-right">
                   <p className="font-bold tabular-nums text-[#0F2A43]">{formatVND(refund.amount)}</p>
@@ -95,21 +110,11 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
               </div>
 
               {isBankTransfer && refund.status === "SUCCEEDED" && refund.proofImageUrl && (
-                <div className="mt-4 grid gap-3 border-t border-[#0F2A43]/10 pt-4 sm:grid-cols-[7rem_minmax(0,1fr)] sm:items-center">
-                  {refund.proofContentType !== "application/pdf" && <a href={refund.proofImageUrl} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border border-[#0F2A43]/10 bg-white focus:outline-none focus:ring-2 focus:ring-[#B8944F]">
-                    <Image src={refund.proofImageUrl} alt={localize("Biên lai hoàn tiền của khách sạn", "Hotel refund receipt")} width={400} height={300} unoptimized className="aspect-[4/3] h-full w-full object-cover" />
-                  </a>}
-                  <div>
-                    <p className="text-sm font-bold text-[#0F2A43]">{localize("Biên lai chuyển khoản", "Transfer receipt")}</p>
-                    <a href={refund.proofImageUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex min-h-11 items-center text-sm font-bold text-[#0F2A43] underline decoration-[#B8944F] underline-offset-4">
-                      {localize("Xem minh chứng", "View proof")}
-                    </a>
-                  </div>
-                </div>
+                <CustomerReceipt path={refund.proofImageUrl} type={refund.proofContentType} guestToken={guestToken} />
               )}
 
               {isBankTransfer && refund.status === "SUCCEEDED" && !refund.proofImageUrl && (
-                <p className="mt-3 text-xs font-medium text-[#66727C]">
+                <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
                   {refund.completionMethod === "SEPAY_WEBHOOK"
                     ? localize("Hệ thống đã đối chiếu khoản hoàn với giao dịch tiền ra qua SePay.", "The refund was matched to the outgoing bank transfer through SePay.")
                     : localize("Hồ sơ khoản hoàn này chưa lưu ảnh biên lai.", "This refund record has no receipt image.")}
@@ -123,5 +128,24 @@ export default function RefundProgressCard({ refunds = [] }: RefundProgressCardP
         })}
       </div>
     </section>
+  );
+}
+
+function CustomerReceipt({ path, type, guestToken }: { path: string; type?: string; guestToken?: string | null }) {
+  const { localize } = useLanguage();
+  const url = useReceiptUrl(path, guestToken);
+  if (!url) return <p role="status" className="mt-2 text-sm">{url === "" ? localize("Không tải được biên lai.", "Unable to load receipt.") : localize("Đang tải biên lai…", "Loading receipt…")}</p>;
+  return (
+    <div className="mt-4 grid gap-3 border-t border-[#0F2A43]/10 pt-4 sm:grid-cols-[7rem_minmax(0,1fr)] sm:items-center">
+                  {type !== "application/pdf" && <a href={url} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg border border-[#0F2A43]/10 bg-white focus:outline-none focus:ring-2 focus:ring-[#B8944F]">
+                    <Image src={url} alt={localize("Biên lai hoàn tiền của khách sạn", "Hotel refund receipt")} width={400} height={300} unoptimized className="aspect-[4/3] h-full w-full object-cover" />
+                  </a>}
+                  <div>
+                    <p className="text-sm font-bold text-[#0F2A43]">{localize("Biên lai chuyển khoản", "Transfer receipt")}</p>
+                    <a href={url} target="_blank" rel="noreferrer" className="mt-2 inline-flex min-h-11 items-center text-sm font-bold text-[#0F2A43] underline decoration-[#B8944F] underline-offset-4">
+                      {localize("Xem minh chứng", "View proof")}
+                    </a>
+                  </div>
+                </div>
   );
 }

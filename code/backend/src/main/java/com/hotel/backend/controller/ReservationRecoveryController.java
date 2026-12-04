@@ -1,0 +1,101 @@
+package com.hotel.backend.controller;
+
+import com.hotel.backend.dto.response.ManualRefundDetailsResponse;
+import com.hotel.backend.entity.ReservationRestoration;
+import com.hotel.backend.entity.User;
+import com.hotel.backend.service.*;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.*;
+import java.util.*;
+
+@RestController
+@RequestMapping("/api/reservation-operations")
+@RequiredArgsConstructor
+@PreAuthorize("hasAnyRole('STAFF','ADMIN')")
+public class ReservationRecoveryController {
+    private final ReservationCancellationService cancellations;
+    private final BookingNoticeService notices;
+    private final PaymentRefundService refunds;
+    private final IdempotencyService idempotency;
+    private final com.hotel.backend.repository.ReservationRestorationRepository requests;
+
+    public record Reason(@NotBlank @Size(max=500) String reason) {}
+    public record Restore(@NotNull Long cancellationId, @NotBlank @Size(max=500) String reason,
+            @NotBlank @Size(max=100) String contact, boolean consent) {}
+    public record Version(@NotNull Long version) {}
+
+    @GetMapping("/{id}/cancellation")
+    public ReservationCancellationService.Details details(@PathVariable long id) { return cancellations.details(id); }
+
+    @GetMapping("/index")
+    public Map<String,List<Long>> index() { return cancellations.index(); }
+
+    @GetMapping("/pending-restorations")
+    public List<Long> pending() { return cancellations.pending(); }
+
+    @PostMapping("/{id}/finalize")
+    public void finalizeLegacy(@PathVariable long id, @Valid @RequestBody Reason body, @AuthenticationPrincipal User user) {
+        cancellations.finishLegacy(id, body.reason(), user.getUsername());
+    }
+
+    @PostMapping("/{id}/restorations")
+    public ReservationRestoration request(@PathVariable long id, @Valid @RequestBody Restore body,
+            @RequestHeader("Idempotency-Key") String key, @AuthenticationPrincipal User user) {
+        return idempotency.execute(key, "REQUEST_RESTORATION", idempotency.actorScope(user, null),
+                Map.of("bookingId",id,"request",body), "RESTORATION",
+                () -> cancellations.request(id, body.cancellationId(), body.reason(), body.contact(), body.consent(), user.getUsername()),
+                r -> r.getId().toString(), ref -> requests.findById(Long.valueOf(ref)).orElseThrow());
+    }
+
+    @PostMapping("/{id}/restorations/{requestId}/{action:approve|reject}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ReservationRestoration decision(@PathVariable long id, @PathVariable long requestId, @PathVariable String action,
+            @Valid @RequestBody Reason body, @AuthenticationPrincipal User user) {
+        return cancellations.decide(id, requestId, action, body.reason(), user.getUsername());
+    }
+
+    @PostMapping("/{id}/restorations/{requestId}/withdraw")
+    public ReservationRestoration withdraw(@PathVariable long id, @PathVariable long requestId,
+            @Valid @RequestBody Reason body, @AuthenticationPrincipal User user) {
+        return cancellations.decide(id, requestId, "withdraw", body.reason(), user.getUsername());
+    }
+
+    @PostMapping("/{id}/notices/{noticeId}/resend")
+    public void resend(@PathVariable long id, @PathVariable long noticeId, @RequestHeader("Idempotency-Key") UUID key) {
+        notices.resend(id, noticeId, key.toString());
+    }
+
+    public record Replacement(@NotNull Long cancellationId, @NotBlank @Size(max=50) String code, @NotBlank @Size(max=500) String consent) {}
+
+    @PostMapping("/{id}/replacement")
+    public void link(@PathVariable long id, @Valid @RequestBody Replacement body) {
+        cancellations.linkReplacement(id, body.cancellationId(), body.code(), body.consent());
+    }
+
+    @PostMapping("/{id}/refunds/{refundId}/verify-unpaid")
+    @PreAuthorize("hasRole('ADMIN')")
+    public void verify(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Reason body, @AuthenticationPrincipal User user) {
+        cancellations.verifyNoPayout(id, refundId, body.reason(), user.getUsername());
+    }
+
+    @PostMapping("/{id}/refunds/{refundId}/resume")
+    @PreAuthorize("hasRole('ADMIN')")
+    public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Reason body) {
+        cancellations.resumeVerifiedPayout(id, refundId, body.reason());
+    }
+
+    @PostMapping("/refunds/{refundId}/begin")
+    public ManualRefundDetailsResponse begin(@PathVariable String refundId, @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
+        return refunds.beginBankPayout(refundId, body.version(), user.getUsername());
+    }
+
+    @PostMapping("/refunds/{refundId}/begin-cash")
+    public com.hotel.backend.dto.response.PaymentRefundResponse beginCash(@PathVariable String refundId,
+            @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
+        return refunds.beginCashPayout(refundId, body.version(), user);
+    }
+}

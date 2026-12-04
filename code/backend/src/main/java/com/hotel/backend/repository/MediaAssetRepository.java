@@ -17,6 +17,9 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, Long> {
 
     Optional<MediaAsset> findByUrl(String url);
 
+    @Query("select m.id from MediaAsset m where m.url = :url and m.purpose = com.hotel.backend.constant.UploadFolder.REFUND_PROOFS")
+    Optional<Long> findReceiptIdByUrl(@Param("url") String url);
+
     Optional<MediaAsset> findByObjectKey(String objectKey);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -30,8 +33,10 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             select m from MediaAsset m
-            where (m.status = :temporaryStatus and m.createdAt < :temporaryCutoff)
-               or (m.status = :orphanedStatus and m.orphanedAt < :orphanedCutoff)
+            where ((m.status = :temporaryStatus and m.createdAt < :temporaryCutoff)
+               or (m.status = :orphanedStatus and m.orphanedAt < :orphanedCutoff))
+              and (m.purpose <> com.hotel.backend.constant.UploadFolder.REFUND_PROOFS
+                or (m.objectKey like 'private-receipt/%' and m.objectKey not like 'private-receipt/legacy-%'))
             order by m.createdAt asc
             """)
     List<MediaAsset> findExpiredForCleanup(

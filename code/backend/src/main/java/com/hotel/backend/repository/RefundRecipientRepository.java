@@ -36,5 +36,6 @@ public interface RefundRecipientRepository extends JpaRepository<RefundRecipient
             @Param("reservationIds") Collection<Long> reservationIds,
             @Param("statuses") Collection<RefundRecipientStatus> statuses);
 
-    Optional<RefundRecipient> findByPaymentRefundId(String paymentRefundId);
+    @Query("SELECT r.recipient FROM PaymentRefund r WHERE r.id = :paymentRefundId")
+    Optional<RefundRecipient> findByPaymentRefundId(@Param("paymentRefundId") String paymentRefundId);
 }

@@ -55,6 +55,11 @@ public class ReservationAuditService {
     private final com.hotel.backend.scheduled.MaintenancePollGate pollGate;
     private final UserRepository userRepository;
     private final ObjectMapper objectMapper;
+    private final com.hotel.backend.repository.MediaAssetRepository mediaAssets;
+
+    private ReservationAuditLogResponse response(ReservationAuditLog log) {
+        return ReservationAuditLogResponse.from(log, url -> mediaAssets.findReceiptIdByUrl(url).orElse(null));
+    }
 
     @Value("${app.audit-alert.recipients:}")
     private String configuredAlertRecipients;
@@ -248,7 +253,7 @@ public class ReservationAuditService {
     public List<ReservationAuditLogResponse> getByReservation(Long reservationId) {
         return repository.findByReservationIdOrderByOccurredAtUtcDescIdDesc(reservationId).stream()
                 .filter(log -> log.getAction() == null || !HIDDEN_AUDIT_ACTIONS.contains(log.getAction()))
-                .map(ReservationAuditLogResponse::from)
+                .map(this::response)
                 .toList();
     }
 
@@ -327,7 +332,7 @@ public class ReservationAuditService {
                 Math.max(0, page),
                 Math.min(Math.max(1, size), 100),
                 Sort.by(Sort.Order.desc("occurredAtUtc"), Sort.Order.desc("id")));
-        return repository.findAll(specification, pageable).map(ReservationAuditLogResponse::from);
+        return repository.findAll(specification, pageable).map(this::response);
     }
 
     @Transactional(readOnly = true)

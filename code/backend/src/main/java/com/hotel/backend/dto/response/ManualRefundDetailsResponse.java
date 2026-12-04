@@ -5,11 +5,13 @@ import lombok.Builder;
 import lombok.Data;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 
 @Data
 @Builder
 public class ManualRefundDetailsResponse {
     private String refundId;
+    private Long refundVersion;
     private Long reservationId;
     private String reservationCode;
     private Long amount;
@@ -25,6 +27,9 @@ public class ManualRefundDetailsResponse {
     private String accountNumber;
     private String accountHolderName;
     private String transferContent;
+    private boolean payoutStartRequired;
+    private boolean payoutReconciliationRequired;
+    private boolean payoutHandledByAnotherOperator;
     private String refundQrCodeUrl;
     private Long proofAssetId;
     private String proofImageUrl;
@@ -36,6 +41,10 @@ public class ManualRefundDetailsResponse {
     private boolean fallbackAvailable;
     private boolean fallbackOpened;
     private String fallbackOpenedBy;
+    private Instant fallbackOpenedAtUtc;
+    private LocalDateTime transferredAt;
+    private LocalDateTime completedAt;
+    private String confirmedBy;
     private String fallbackReason;
     private String completionMethod;
     private String bankReferenceCode;
