@@ -245,7 +245,8 @@ public class ReservationCancellationService {
                 || decision.getReplacementId() != null || decision.isLegacy() || decision.getRestoredAt() != null || !STAFF_CANCELLED.equals(decision.getKind())
                 || !(decision.getPreviousStatus() == ReservationStatus.DRAFT || decision.getPreviousStatus() == ReservationStatus.CONFIRMED))
             throw invalid("Chỉ khôi phục đơn nhân viên hủy nhầm có đủ dữ liệu trước khi hủy");
-        var now = LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh"));
+        // Stay times and hold expirations use the same local clock as check-in and no-show processing.
+        var now = LocalDateTime.now();
         if (!booking.getCheckOut().isAfter(now) || !booking.getCheckIn().plusMinutes(Math.max(0, noShowGraceMinutes)).isAfter(now))
             throw invalid("Đã hết thời hạn nhận phòng của đơn. Cần thỏa thuận đặt phòng mới.");
         checkFunds(related(booking.getId(), decision.getId()));
@@ -272,7 +273,7 @@ public class ReservationCancellationService {
         if (items.isEmpty()) throw invalid("Thiếu chi tiết hạng phòng");
         var demand = new TreeMap<Long, Integer>();
         items.forEach(item -> demand.merge(item.getRoomType().getId(), item.getQuantity(), Integer::sum));
-        var now = LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh"));
+        var now = LocalDateTime.now();
         var start = booking.getCheckIn();
         var end = booking.getInventoryProtectedUntil();
         if (end == null || end.isBefore(booking.getCheckOut())) end = booking.getCheckOut();
@@ -358,7 +359,8 @@ public class ReservationCancellationService {
         if (Objects.equals(d.getReplacementId(), other)) return;
         if (booking.getStatus() != ReservationStatus.CANCELLED || d.getReplacementId() != null
                 || !booking.getCustomerProfile().getId().equals(replacement.getCustomerProfile().getId())
-                || !replacement.getCreatedAt().atZone(ZoneId.of("Asia/Ho_Chi_Minh")).toInstant().isAfter(d.getDecidedAt())
+                // Hibernate writes @CreationTimestamp LocalDateTime values with the application's JVM clock.
+                || !replacement.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().isAfter(d.getDecidedAt())
                 || !EnumSet.of(ReservationStatus.PAYMENT_PENDING, ReservationStatus.DRAFT, ReservationStatus.CONFIRMED).contains(replacement.getStatus())
                 || related(id, decisionId).stream().noneMatch(r -> r.disbursedAmount() > 0))
             throw invalid("Cần đơn mới còn hiệu lực của cùng khách và khoản hoàn đã chi ở đơn cũ");
