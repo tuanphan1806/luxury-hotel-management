@@ -4,6 +4,7 @@ import com.hotel.backend.dto.request.PaymentRequest;
 import com.hotel.backend.dto.request.BankRefundConfirmationRequest;
 import com.hotel.backend.dto.request.ManualRefundCompleteRequest;
 import com.hotel.backend.dto.request.ManualRefundFallbackOpenRequest;
+import com.hotel.backend.dto.request.RefundQrReturnRequest;
 import com.hotel.backend.dto.request.CashRefundCompleteRequest;
 import com.hotel.backend.dto.response.PaymentResponse;
 import com.hotel.backend.dto.response.ManualRefundDetailsResponse;
@@ -454,6 +455,20 @@ public class PaymentController {
                 () -> paymentRefundService.openManualFallback(refundId, request, currentUser),
                 PaymentRefundResponse::getRefundId,
                 paymentRefundService::getById));
+    }
+
+    @PatchMapping("/refund/{refundId}/manual-fallback/return-to-qr")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<PaymentRefundResponse> returnRefundToQr(
+            @PathVariable String refundId,
+            @Valid @RequestBody RefundQrReturnRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @AuthenticationPrincipal User currentUser) {
+        return ResponseEntity.ok(idempotencyService.execute(
+                idempotencyKey, "REFUND_RETURN_TO_QR", idempotencyService.actorScope(currentUser, null),
+                Map.of("refundId", refundId, "request", request), "PAYMENT_REFUND",
+                () -> paymentRefundService.returnToQr(refundId, request, currentUser),
+                PaymentRefundResponse::getRefundId, paymentRefundService::getById));
     }
 
     @PatchMapping("/refund/{refundId}/cash-complete")

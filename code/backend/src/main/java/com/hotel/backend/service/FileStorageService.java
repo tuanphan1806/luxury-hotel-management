@@ -1,5 +1,7 @@
 package com.hotel.backend.service;
 
+import com.hotel.backend.entity.RefundProofContent;
+import com.hotel.backend.repository.RefundProofContentRepository;
 import com.hotel.backend.constant.UploadFolder;
 import com.hotel.backend.exception.ValidationException;
 import com.hotel.backend.storage.UploadStorage;
@@ -23,6 +25,8 @@ public class FileStorageService {
     private static final Set<String> JPEG_SOF_MARKERS = Set.of(
             "c0", "c1", "c2", "c3", "c5", "c6", "c7", "c9", "ca", "cb", "cd", "ce", "cf");
 
+    private static final String PRIVATE_PROOF_PREFIX = "private-receipt/";
+    private final RefundProofContentRepository proofContent;
     private final UploadStorage uploadStorage;
     private final long maxBytes;
     private final int maxWidth;
@@ -30,11 +34,12 @@ public class FileStorageService {
     private final long maxPixels;
 
     public FileStorageService(
-            UploadStorage uploadStorage,
+            UploadStorage uploadStorage, RefundProofContentRepository proofContent,
             @Value("${app.upload.max-bytes:5242880}") long maxBytes,
             @Value("${app.upload.max-width:6000}") int maxWidth,
             @Value("${app.upload.max-height:6000}") int maxHeight,
             @Value("${app.upload.max-pixels:24000000}") long maxPixels) {
+        this.proofContent = proofContent;
         this.uploadStorage = uploadStorage;
         this.maxBytes = maxBytes;
         this.maxWidth = maxWidth;
@@ -60,6 +65,11 @@ public class FileStorageService {
         validateDimensions(metadata);
         validateDecodableRaster(content, metadata);
 
+        if (subFolder == UploadFolder.REFUND_PROOFS) {
+            String key = PRIVATE_PROOF_PREFIX + UUID.randomUUID();
+            proofContent.save(new RefundProofContent(key, content));
+            return new StoredImage(key, key, metadata.contentType(), content.length, metadata.width(), metadata.height());
+        }
         String relativeKey = subFolder.getPath() + "/" + UUID.randomUUID() + "." + metadata.extension();
         UploadStorage.StoredObject stored = uploadStorage.store(relativeKey, content, metadata.contentType());
 
@@ -75,7 +85,14 @@ public class FileStorageService {
     }
 
     public void delete(String objectKey) throws IOException {
-        uploadStorage.delete(objectKey);
+        if (objectKey.startsWith(PRIVATE_PROOF_PREFIX)) proofContent.deleteById(objectKey);
+        else uploadStorage.delete(objectKey);
+    }
+
+    public byte[] readReceipt(String key) throws IOException {
+        if (key.startsWith(PRIVATE_PROOF_PREFIX)) return proofContent.findById(key)
+                .orElseThrow(() -> new IOException("Receipt content unavailable")).getContent();
+        return uploadStorage.readLegacyReceipt(key);
     }
 
     private ImageMetadata inspectImage(byte[] content) {

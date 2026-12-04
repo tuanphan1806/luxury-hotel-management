@@ -57,7 +57,7 @@ Quy uoc:
 - `POST /auth/refresh-token`
 - Cac endpoint khac duoi `/auth/**`, tru `/auth/logout`
 - `POST /api/chat`
-- `GET /api/room-types/**`
+- `GET /api/room-types`, `GET /api/room-types/{id}` (ID so)
 - `GET /api/facilities/**`
 - `GET /api/galleries/**`
 - `GET /api/reviews/**`
@@ -139,6 +139,7 @@ Base path: `/api/room-types`
 | --- | --- | --- | --- |
 | GET | `/api/room-types` | Query `minPrice?`, `maxPrice?` | Lay danh sach loai phong, co the loc theo khoang gia |
 | GET | `/api/room-types/{id}` | Path `id` | Lay chi tiet loai phong |
+| GET | `/api/room-types/admin` | Quyen `ADMIN` | Lay tat ca loai phong, bao gom loai da ngung hoat dong |
 | POST | `/api/room-types` | Body `RoomTypeRequest` | Tao loai phong |
 | PUT | `/api/room-types/{id}` | Body `RoomTypeRequest` | Cap nhat loai phong |
 | DELETE | `/api/room-types/{id}` | Path `id` | Xoa loai phong |
@@ -224,6 +225,7 @@ Base path: `/api/payments`
 | GET | `/api/payments/refunds/payout-config` | Khong co | Staff/Admin lay metadata tai khoan nguon da che; khong tra credential chuyen tien |
 | GET | `/api/payments/refund/{refundId}/manual-details` | Path `refundId` | Staff/Admin lay ba thong tin nguoi nhan, noi dung hoan duy nhat va URL VietQR de chuyen khoan |
 | PATCH | `/api/payments/refund/{refundId}/manual-fallback/open` | Body `{ "reason": "..." }`, header `Idempotency-Key` | Chi Admin mo khi doi soat tu dong gap su co, bat buoc ghi ly do |
+| PATCH | `/api/payments/refund/{refundId}/manual-fallback/return-to-qr` | Body `{ "refundVersion": 2 }`, header `Idempotency-Key` | Admin quay lại cùng QR khi dự phòng đang mở và khoản hoàn còn chờ. Ảnh đã tải được giữ lại |
 | PATCH | `/api/payments/refund/{refundId}/confirm` | Body `BankRefundConfirmationRequest`, header `Idempotency-Key` | Tuong thich voi ho so cu dang cho xac nhan tai quay. Giao dich SePay moi khop ma va so tien tu hoan tat |
 | PATCH | `/api/payments/refund/{refundId}/manual-complete` | Body `ManualRefundCompleteRequest`, header `Idempotency-Key` | Staff/Admin sau khi Admin mo du phong. Bat buoc ly do, thoi diem chuyen va anh bien lai |
 | PATCH | `/api/payments/refund/{refundId}/retry` | Header `Idempotency-Key` | Reactivate nghia vu hoan QR/tien mat da `CANCELLED`; khong go bo nghia vu hoan |
@@ -532,6 +534,8 @@ UI chi hien ba truong. `bankCode` la metadata noi bo cua muc ngan hang da chon.
 ```
 
 `proofAssetId` bat buoc tro den anh JPEG, PNG hoac WebP da gan voi dung khoan hoan. Luong `confirm` dung cung cac truong, tru `fallbackReason`. `transferredAt` la gio tren bien lai theo mui gio Viet Nam.
+
+Khi thay biên lai qua `POST /files/upload`, admin gửi `refundId`, `folder=REFUND_PROOFS`, `file` và `previousProofAssetId` của chứng từ đang hiển thị. Trước xác nhận có thể thay ảnh nháp. Sau xác nhận, trường `changeReason` bắt buộc (tối đa 500 ký tự). Lịch sử hoạt động của đơn lưu từng lần thay cùng ảnh cũ và ảnh mới. Khi giá trị `previousProofAssetId` đã cũ, API trả 409.
 
 ### CreateReviewRequest
 

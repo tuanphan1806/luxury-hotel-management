@@ -14,16 +14,29 @@ public class ChatIntentClassifier {
                     + "\\bmake\\s+(?:a\\s+)?reservation\\b"
     );
 
+    private static final Pattern VIEW_BOOKING_ORDERS = Pattern.compile(
+            "\\b(?:xem|mo|kiem tra)(?: lai)? (?:tat ca )?(?:(?:cac|nhung) )?"
+                    + "(?:don dat phong|phong (?:toi|minh) da dat)\\b|"
+                    + "^don dat phong cua (?:toi|minh)\\b"
+    );
+
+    private static final Pattern ROOM_AVAILABILITY = Pattern.compile(
+            "\\b(?:con phong|phong (?:con )?trong)(?:\\s+(?:trong|khong|nao|chua|cho)\\b|[\\s?!.]*$)"
+                    + "|\\b(?:co phong khong|phong (?:[\\p{L}\\p{N}]+ ){0,3}con trong)\\b"
+                    + "|\\b(?:kiem tra|tra cuu|tim|xem) (?:cac )?phong (?:con )?trong\\b"
+                    + "|\\b(?:rooms? available|available rooms?|room availability|check availability|any vacancies)\\b"
+    );
+
     private static final List<String> LOOKUP_PHRASES = List.of(
-            "tra cuu", "ma dat phong", "booking code", "reservation code",
+            "ma dat phong", "booking code", "reservation code",
             "don cua toi", "my booking", "my reservation", "toi da dat phong",
-            "kiem tra don", "trang thai don"
+            "kiem tra don", "trang thai don", "lich su dat phong", "danh sach don dat phong"
     );
 
     private static final List<String> CANCEL_OR_CHANGE_PHRASES = List.of(
-            "huy dat phong", "huy phong", "cancel booking", "cancel reservation",
+            "huy dat phong", "huy don dat phong", "huy phong", "cancel booking", "cancel reservation",
             "cancel my booking", "cancel my reservation",
-            "doi dat phong", "doi lich", "doi ngay", "change booking", "modify booking",
+            "doi dat phong", "doi don dat phong", "doi lich", "doi ngay", "change booking", "modify booking",
             "change my booking", "change my reservation", "modify my booking", "modify my reservation"
     );
 
@@ -40,16 +53,14 @@ public class ChatIntentClassifier {
 
     public ChatIntent classify(String question) {
         String normalized = inputPolicy.normalizeForMatching(question == null ? "" : question);
-        if (inputPolicy.isGreeting(question)) {
-            return ChatIntent.GREETING;
-        }
         // A change/cancellation sentence commonly contains "my booking".
         // The requested mutation is more specific than a generic lookup, so
         // it must win before the overlapping lookup vocabulary is evaluated.
         if (containsAny(normalized, CANCEL_OR_CHANGE_PHRASES)) {
             return ChatIntent.RESERVATION_CANCEL_OR_CHANGE;
         }
-        if (containsAny(normalized, LOOKUP_PHRASES)) {
+        if (VIEW_BOOKING_ORDERS.matcher(normalized).find() || containsAny(normalized, LOOKUP_PHRASES)
+                || (normalized.contains("tra cuu") && !ROOM_AVAILABILITY.matcher(normalized).find())) {
             return ChatIntent.PRIVATE_BOOKING_LOOKUP;
         }
         if (!containsAny(normalized, INFORMATIONAL_BOOKING_PHRASES)
@@ -58,6 +69,9 @@ public class ChatIntentClassifier {
         }
         if (isAvailabilityQuestion(normalized)) {
             return ChatIntent.AVAILABILITY;
+        }
+        if (inputPolicy.isGreeting(question)) {
+            return ChatIntent.GREETING;
         }
         return inputPolicy.isHotelRelated(question) ? ChatIntent.HOTEL_FAQ : ChatIntent.OUT_OF_SCOPE;
     }
@@ -68,6 +82,9 @@ public class ChatIntentClassifier {
 
     public boolean isAvailabilityQuestion(String question) {
         String normalized = inputPolicy.normalizeForMatching(question == null ? "" : question);
+        if (ROOM_AVAILABILITY.matcher(normalized).find()) {
+            return true;
+        }
         boolean availabilityPhrase = normalized.contains("con phong")
                 || normalized.contains("phong trong")
                 || normalized.contains("con trong")

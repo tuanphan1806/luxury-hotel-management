@@ -1,5 +1,9 @@
 package com.hotel.backend.config;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import org.springframework.core.io.Resource;
+import org.springframework.web.servlet.resource.PathResourceResolver;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -28,6 +32,21 @@ public class UploadResourceConfig implements WebMvcConfigurer {
         registry.addResourceHandler("/uploads/**")
                 .addResourceLocations(resourceLocation)
                 // UUID filenames never change. A new image gets a new URL.
-                .setCacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable());
+                .setCacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable())
+                .resourceChain(false)
+                .addResolver(new PathResourceResolver() {
+                    @Override
+                    protected Resource getResource(String path, Resource location)
+                            throws IOException {
+                        var resource = super.getResource(path, location);
+                        if (resource == null) return null;
+                        var file = resource.getFile().toPath().toRealPath();
+                        if (!file.startsWith(storagePath.toRealPath())) return null;
+                        var privateFiles = storagePath.resolve("refund_proofs");
+                        if (Files.exists(privateFiles)
+                                && file.startsWith(privateFiles.toRealPath())) return null;
+                        return resource;
+                    }
+                });
     }
 }

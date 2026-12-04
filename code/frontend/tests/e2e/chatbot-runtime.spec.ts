@@ -18,6 +18,59 @@ test.describe('chatbot customer journey', () => {
     context: 'Đặt 1 phòng Deluxe cho 2 người', roomTypes: [{ roomTypeId: 2, quantity: 1 }],
   };
 
+  test('sends a quick question once, keeps the draft, and restores the suggestions when cleared', async ({ page }) => {
+    const lookup = 'Tôi muốn xem các đơn đặt phòng của tôi';
+    const draft = 'Tôi đến khách sạn lúc 18 giờ.';
+    const requests: string[] = [];
+    await page.route('**/backend_proxy/api/chat', (route) => {
+      const { question } = route.request().postDataJSON();
+      requests.push(question);
+      return route.fulfill({ json: question === lookup
+        ? { answer: 'Bạn có thể xem lại các đơn trong lịch sử đặt phòng.', action: 'OPEN_MY_BOOKINGS' }
+        : { answer: 'Lễ tân đã ghi nhận câu hỏi của bạn.' } });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Mở chat hỗ trợ' }).click();
+    const panel = page.getByRole('dialog');
+    const suggestions = panel.getByRole('group', { name: 'Hỏi nhanh' });
+    const toggle = panel.getByRole('button', { name: 'Hỏi nhanh', exact: true });
+    const chevron = toggle.locator('svg');
+    const input = panel.getByRole('textbox');
+    await expect(suggestions.getByRole('button')).toHaveText([
+      lookup, 'Khách sạn còn phòng trống không?', 'Khách sạn có những loại phòng nào?',
+      'Tôi muốn đặt 1 phòng cho 2 người', 'Mấy giờ nhận phòng và trả phòng?', 'Tôi cần đặt cọc bao nhiêu?',
+    ]);
+    await input.fill(draft);
+    await suggestions.getByRole('button', { name: lookup, exact: true }).click();
+    await expect(panel.getByRole('link', { name: 'Mở lịch sử đặt phòng' })).toHaveAttribute('href', '/my-bookings');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(chevron).toHaveCSS('rotate', '180deg');
+    await expect(input).toHaveValue(draft);
+
+    await toggle.press('Enter');
+    await expect(suggestions.getByRole('button', { name: lookup })).toBeVisible();
+    await expect(chevron).toHaveCSS('rotate', 'none');
+    await input.press('Enter');
+    await expect(panel.getByText('Lễ tân đã ghi nhận câu hỏi của bạn.')).toBeVisible();
+    expect(requests).toEqual([lookup, draft]);
+    await panel.getByRole('button', { name: 'Xóa cuộc trò chuyện' }).click();
+    await expect(suggestions).toBeVisible();
+  });
+
+  test('sends the selected English quick question in English', async ({ page, context, baseURL }) => {
+    await context.addCookies([{ name: 'hotel_locale', value: 'en', url: baseURL! }]);
+    await page.route('**/backend_proxy/api/chat', (route) => route.fulfill({ json: { answer: 'You can review the deposit terms when booking.' } }));
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Open support chat' }).click();
+    const panel = page.getByRole('dialog');
+    const question = 'How much is the deposit?';
+    const request = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/chat'));
+    await panel.getByRole('group', { name: 'Quick questions' }).getByRole('button', { name: question, exact: true }).press('Enter');
+    expect((await request).postDataJSON()).toMatchObject({ question, locale: 'en' });
+    await expect(panel.getByText('You can review the deposit terms when booking.')).toBeVisible();
+  });
+
   test('invalidates old confirmation after a correction even if the pending state still looks complete', async ({ page }) => {
     let requests = 0;
     await page.route('**/backend_proxy/api/chat', (route) => {
@@ -183,7 +236,7 @@ test.describe('chatbot customer journey', () => {
     await page.getByRole('button', { name: 'Xóa cuộc trò chuyện' }).click();
     await expect(page.getByText(privateMessage)).toHaveCount(0);
     await expect(page.getByText('Tôi đã nhận câu hỏi nhưng sẽ không lưu thông tin nhạy cảm trong trình duyệt.')).toHaveCount(0);
-    await expect(page.getByText(/Xin chào! Tôi là trợ lý AI của Luxury Hotel/)).toBeVisible();
+    await expect(page.getByRole('dialog').getByRole('log')).toContainText('Xin chào!');
     await expect.poll(async () => page.evaluate((key) => sessionStorage.getItem(key) ?? '', CHAT_STORAGE_KEY))
       .not.toContain('[email]');
   });

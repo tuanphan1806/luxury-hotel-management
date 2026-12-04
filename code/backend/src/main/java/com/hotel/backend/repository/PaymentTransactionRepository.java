@@ -154,6 +154,12 @@ public interface PaymentTransactionRepository extends JpaRepository<PaymentTrans
     """)
     Long sumSuccessAmountByReservationId(@Param("reservationId") Long reservationId);
 
+    @Query("""
+        SELECT COALESCE(SUM(COALESCE(p.acceptedAmount, p.amount)), 0) FROM PaymentTransaction p
+        WHERE p.reservation.id = :reservationId AND p.status IN ('SUCCESS', 'REFUND_PENDING', 'REFUNDED')
+    """)
+    long totalAcceptedForBooking(@Param("reservationId") long reservationId);
+
 
      @Query("""
         SELECT CASE

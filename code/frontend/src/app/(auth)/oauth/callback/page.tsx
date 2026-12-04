@@ -1,5 +1,7 @@
 "use client";
 
+import { takeNoticeDestination } from "@/lib/booking-notice";
+
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -118,7 +120,7 @@ function OAuthCallbackContent() {
           role,
         }));
 
-        router.replace(role === "ADMIN" || role === "STAFF" ? "/dashboard" : "/");
+        router.replace(role === "ADMIN" || role === "STAFF" ? "/dashboard" : takeNoticeDestination());
         router.refresh();
       } catch {
         authSession.clear();

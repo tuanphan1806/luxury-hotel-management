@@ -28,6 +28,17 @@ import java.time.Instant;
 @Builder
 public class PaymentRefund {
 
+    private Long cancellationId;
+
+    @Column(nullable = false)
+    private boolean voidedByRestoration;
+
+    private Instant payoutStartedAt;
+    private String payoutStartedBy;
+    private Instant noPayoutVerifiedAt;
+    @Column(nullable = false)
+    private boolean payoutReconciliationRequired;
+
     @Version
     @Column(nullable = false)
     private Long version;
@@ -49,7 +60,7 @@ public class PaymentRefund {
     @JoinColumn(name = "provider_event_id")
     private PaymentProviderEvent providerEvent;
 
-    /** Giao dịch tiền ra đã được đối chiếu với khoản hoàn này. */
+    /** Giao dịch tiền ra đã đối chiếu. Nhân viên hoàn tất hồ sơ ở bước riêng. */
     @OneToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "completion_provider_event_id", unique = true)
     private PaymentProviderEvent completionProviderEvent;
@@ -191,6 +202,16 @@ public class PaymentRefund {
 
     public boolean isManualFallbackOpen() {
         return isAwaitingBankConfirmation() && manualFallbackOpenedAtUtc != null;
+    }
+
+    public long disbursedAmount() {
+        if (actualRefundAmount != null) return actualRefundAmount;
+        return status == RefundStatus.SUCCEEDED && amount != null ? amount : 0L;
+    }
+
+    public boolean isRecipientLocked() {
+        return status == RefundStatus.SUCCEEDED || payoutReconciliationRequired || payoutStartedAt != null || manualFallbackOpenedAtUtc != null
+                || completionProviderEvent != null || proofAsset != null;
     }
 
     @PrePersist

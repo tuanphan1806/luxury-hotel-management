@@ -10,6 +10,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+import org.springframework.http.HttpMethod;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContext;
@@ -17,6 +18,9 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -35,6 +39,11 @@ import io.jsonwebtoken.ExpiredJwtException;
 @Slf4j(topic = "CUSTOMIZE-REQUEST-FILTER")
 @RequiredArgsConstructor
 public class CustomizeRequestFilter extends OncePerRequestFilter {
+    static final RequestMatcher PUBLIC_ROOM_TYPE_READS = new OrRequestMatcher(
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.GET, "/api/room-types"),
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.GET, "/api/room-types/"),
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.GET, "/api/room-types/{id:[0-9]+}"));
+
     private final JwtService jwtService;
     private final UserServiceDetail userServiceDetail;
     private final InvalidatedTokenRepository invalidatedTokenRepository;
@@ -55,7 +64,6 @@ public class CustomizeRequestFilter extends OncePerRequestFilter {
             String username ="";
             try {
                 username = jwtService.extractUsername(authHeader, TokenType.ACCESS_TOKEN);
-                log.info("username: {}",username);
             } catch (ExpiredJwtException e) {
                 // Access token hết hạn → báo FE dùng refresh token
                 log.warn("Access token expired for request: {}", request.getRequestURI());
@@ -65,14 +73,14 @@ public class CustomizeRequestFilter extends OncePerRequestFilter {
                 response.getWriter().write("{\"status\": 401, \"message\": \"Access token expired\"}");
                 return;
             } catch (AccessDeniedException e) {
-                log.error("Access denied: {}", e.getMessage());
+                log.warn("Access token rejected");
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
                 response.setContentType("application/json");
                 response.setCharacterEncoding("UTF-8");
                 response.getWriter().write("{\"status\": 401, \"message\": \"Invalid token\"}");
                 return;
             } catch (Exception e) {
-                log.error("Token error: {}", e.getMessage());
+                log.warn("Unable to validate access token");
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
                 response.setContentType("application/json");
                 response.setCharacterEncoding("UTF-8");
@@ -186,7 +194,7 @@ public class CustomizeRequestFilter extends OncePerRequestFilter {
         // Public GET endpoints
         if (method.equals("GET")) {
             return uri.startsWith("/uploads/") ||
-                   uri.startsWith("/api/room-types") ||
+                   PUBLIC_ROOM_TYPE_READS.matches(request) ||
                    uri.startsWith("/api/facilities") ||
                    uri.startsWith("/api/galleries") ||
                    uri.equals("/api/add-on-services") ||

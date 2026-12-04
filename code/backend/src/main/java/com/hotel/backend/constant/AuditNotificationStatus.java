@@ -6,5 +6,6 @@ public enum AuditNotificationStatus {
     SENT,
     FAILED,
     PERMANENT_FAILURE,
-    REVIEW_REQUIRED
+    REVIEW_REQUIRED,
+    SUPERSEDED
 }

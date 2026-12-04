@@ -18,6 +18,7 @@ import com.hotel.backend.service.CashierShiftService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -59,12 +60,14 @@ class ReservationLifecycleIntegrationTest {
     @Autowired ReservationRepository reservationRepository;
     @Autowired PaymentTransactionRepository paymentTransactionRepository;
     @Autowired PaymentRefundRepository paymentRefundRepository;
-    @Autowired ReservationInvoiceRepository reservationInvoiceRepository;
+    @Autowired JdbcTemplate jdbc;
     @Autowired ReservationRoomRepository reservationRoomRepository;
     @Autowired RoomHoldRepository roomHoldRepository;
     @Autowired ReservationAuditLogRepository auditLogRepository;
     @Autowired UserRepository userRepository;
     @Autowired CashierShiftService cashierShiftService;
+    @Autowired com.hotel.backend.service.ReservationCancellationService recovery;
+    @Autowired com.hotel.backend.service.RefundRecipientService recipients;
 
     @AfterEach
     void clearSecurityContext() {
@@ -315,6 +318,37 @@ class ReservationLifecycleIntegrationTest {
     }
 
     @Test
+    void disjointBookingAndHoldLeaveOneRoomForALongerStay() {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Time windows " + suffix)
+                .description("Disjoint occupancy windows").maxGuests(2).build());
+        roomRepository.save(readyRoom("W1-" + suffix, type));
+        roomRepository.save(readyRoom("W2-" + suffix, type));
+        LocalDateTime firstStart = LocalDateTime.now().plusDays(2).toLocalDate().atTime(8, 0);
+        Reservation first = pendingReservation(type, "win-a-" + suffix, firstStart, firstStart.plusHours(2));
+        reservationService.activatePaymentHolds(first.getId(), LocalDateTime.now().plusMinutes(5));
+        successfulPayment(first.getId(), first.getRequiredInitialPayment().longValueExact(),
+                PaymentPurpose.DEPOSIT, "WINDOW-" + suffix);
+        reservationService.convertHoldsAfterPayment(first.getId());
+        reservationService.confirmReservation(first.getId());
+        LocalDateTime secondStart = first.getInventoryProtectedUntil().plusHours(2);
+        Reservation second = pendingReservation(type, "win-b-" + suffix, secondStart, secondStart.plusHours(2));
+        reservationService.activatePaymentHolds(second.getId(), LocalDateTime.now().plusMinutes(5));
+
+        LocalDateTime from = firstStart.minusHours(1);
+        LocalDateTime to = second.getInventoryProtectedUntil().plusHours(1);
+        var availability = reservationService.checkAvailability(from, to).stream()
+                .filter(row -> type.getId().equals(row.getRoomTypeId())).findFirst().orElseThrow();
+        assertEquals(1, availability.getAvailableRooms());
+        assertEquals(1, availability.getBookedRooms() + availability.getHeldRooms());
+        Reservation longStay = pendingReservation(type, "win-long-" + suffix, from, to);
+        reservationService.activatePaymentHolds(longStay.getId(), LocalDateTime.now().plusMinutes(5));
+        assertEquals(0, reservationService.checkAvailability(from, to).stream()
+                .filter(row -> type.getId().equals(row.getRoomTypeId()))
+                .findFirst().orElseThrow().getAvailableRooms());
+    }
+
+    @Test
     void concurrentLastRoomDepositQrCreatesOnlyOneActiveHold() throws Exception {
         String suffix = shortSuffix();
         RoomType roomType = pricedRoomType(RoomType.builder()
@@ -449,6 +483,97 @@ class ReservationLifecycleIntegrationTest {
     }
 
     @Test
+    void startingBankPayoutAndApprovingRestorationCannotBothWin() throws Exception {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Recovery " + suffix).maxGuests(2).build());
+        roomRepository.save(readyRoom("RESTORE-" + suffix, type));
+        var booking = confirmedReservation(type, "restore-" + suffix);
+        long id = booking.getId();
+        var request = requestMistakenCancellation(id);
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        var operator = userRepository.save(staff("refund-" + suffix));
+        var account = new RefundRecipientRequest();
+        account.setBankCode("VCB");
+        account.setBankName("Vietcombank");
+        account.setAccountNumber("000000001230");
+        account.setAccountHolderName("QA HOTEL");
+        recipients.submitForRefund(refund.getId(), account, operator, null);
+        var version = paymentRefundService.getManualDetails(refund.getId()).getRefundVersion();
+        var result = runConcurrently(() -> paymentRefundService.beginBankPayout(refund.getId(), version, operator.getUsername()),
+                () -> recovery.decide(id, request.getId(), "approve", "Đã kiểm tra chưa chi", "admin"));
+        assertEquals(1, result.successes(), () -> result.failures().toString());
+        var stored = paymentRefundRepository.findById(refund.getId()).orElseThrow();
+        boolean restored = reservationRepository.findById(id).orElseThrow().getStatus() == ReservationStatus.CONFIRMED;
+        assertEquals(restored, stored.isVoidedByRestoration());
+        assertEquals(!restored, stored.getPayoutStartedAt() != null);
+    }
+
+    @Test
+    void approvingRestorationAndAnotherGuestsPaymentHoldCompeteForLastRoom() throws Exception {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Restored stock " + suffix).maxGuests(2).build());
+        roomRepository.save(readyRoom("STOCK-" + suffix, type));
+        var booking = confirmedReservation(type, "old-" + suffix);
+        long id = booking.getId();
+        var request = requestMistakenCancellation(id);
+        var other = pendingReservation(type, "new-" + suffix, booking.getCheckIn(), booking.getCheckOut());
+        var result = runConcurrently(() -> recovery.decide(id, request.getId(), "approve", "Đã xác minh", "admin"),
+                () -> reservationService.activatePaymentHolds(other.getId(), LocalDateTime.now().plusMinutes(5)));
+        assertEquals(1, result.successes(), () -> result.failures().toString());
+        boolean restored = reservationRepository.findById(id).orElseThrow().getStatus() == ReservationStatus.CONFIRMED;
+        assertEquals(restored, paymentRefundRepository.findByReservationId(id).get(0).isVoidedByRestoration());
+        assertEquals(restored ? 0 : 1, roomHoldRepository.findByReservationId(other.getId()).stream()
+                .filter(h -> h.getStatus() == HoldStatus.ACTIVE).count());
+    }
+
+    @Test
+    void concurrentStaffCancellationsKeepOneDecisionObligationAndNotice() throws Exception {
+        var suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Cancellation " + suffix).maxGuests(2).build());
+        roomRepository.save(readyRoom("CANCEL-" + suffix, type));
+        var booking = confirmedReservation(type, "double-" + suffix);
+        var body = CancelReservationRequest.builder().cancellationReason("Chọn nhầm đơn")
+                .refundPayment(true).refundChannel(RefundChannel.MANUAL_BANK_TRANSFER).build();
+        var result = runConcurrently(() -> reservationService.cancelByStaff(booking.getId(), body),
+                () -> reservationService.cancelByStaff(booking.getId(), body));
+        assertEquals(1, result.successes(), () -> result.failures().toString());
+        var details = recovery.details(booking.getId());
+        assertNotNull(details.cancellationId());
+        assertEquals(1, details.notices().size());
+        assertEquals(1, paymentRefundRepository.findByReservationId(booking.getId()).size());
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(booking.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void concurrentRecipientSubmissionAndTwoApprovalsKeepOneRestoration() throws Exception {
+        var suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Approval " + suffix).maxGuests(2).build());
+        roomRepository.save(readyRoom("APPROVE-" + suffix, type));
+        var booking = confirmedReservation(type, "consent-" + suffix);
+        long id = booking.getId();
+        var request = requestMistakenCancellation(id);
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        var operator = userRepository.save(staff("review-" + suffix));
+        var account = new RefundRecipientRequest();
+        account.setBankCode("VCB"); account.setBankName("Vietcombank");
+        account.setAccountNumber("000000001230"); account.setAccountHolderName("QA HOTEL");
+        runConcurrently(() -> recipients.submitForRefund(refund.getId(), account, operator, null),
+                () -> recovery.decide(id, request.getId(), "approve", "Đã kiểm tra sao kê", "admin"));
+        var result = runConcurrently(() -> recovery.decide(id, request.getId(), "approve", "Đã xác minh", "admin"),
+                () -> recovery.decide(id, request.getId(), "approve", "Đã xác minh", "admin"));
+        assertEquals(2, result.successes(), () -> result.failures().toString());
+        assertEquals(1, recovery.details(id).notices().stream().filter(n -> n.type().equals("BOOKING_RESTORED")).count());
+        assertEquals(RefundStatus.CANCELLED, paymentRefundRepository.findById(refund.getId()).orElseThrow().getStatus());
+        assertThrows(com.hotel.backend.exception.AppException.class, () -> recipients.submitForRefund(refund.getId(), account, operator, null));
+    }
+
+    private com.hotel.backend.entity.ReservationRestoration requestMistakenCancellation(long id) {
+        reservationService.cancelByStaff(id, CancelReservationRequest.builder().cancellationReason("Chọn nhầm đặt phòng")
+                .refundPayment(true).refundChannel(RefundChannel.MANUAL_BANK_TRANSFER).build());
+        return recovery.request(id, recovery.details(id).cancellationId(), "Khách muốn giữ phòng", "Điện thoại", true, "staff");
+    }
+
+    @Test
     void concurrentCheckoutCreatesOneInvoiceAndOneTerminalTransition() throws Exception {
         String suffix = shortSuffix();
         RoomType roomType = pricedRoomType(RoomType.builder()
@@ -476,8 +601,9 @@ class ReservationLifecycleIntegrationTest {
         assertEquals(1, result.failures().size());
         assertEquals(ReservationStatus.CHECKED_OUT,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
-        assertTrue(reservationInvoiceRepository.findByReservationId(
-                reservation.getId()).isPresent());
+        assertEquals(1L, jdbc.queryForObject(
+                "select count(*) from reservation_invoices where reservation_id = ?",
+                Long.class, reservation.getId()));
         long checkoutAudits = auditLogRepository
                 .findByReservationIdOrderByCreatedAtDesc(reservation.getId()).stream()
                 .filter(log -> log.getAction() == ReservationAuditAction.CHECK_OUT)

@@ -106,6 +106,7 @@ public class ReservationServiceImpl implements ReservationService {
     private final ReservationAuditService        auditService;
     private final CustomerProfileClaimService    customerProfileClaimService;
     private final PaymentRefundService           paymentRefundService;
+    private final com.hotel.backend.service.ReservationCancellationService cancellationService;
     private final RefundRecipientService         refundRecipientService;
     private final ReservationResponseAssembler   responseAssembler;
     private final ReservationInvoiceSnapshotService invoiceSnapshotService;
@@ -1131,11 +1132,6 @@ public class ReservationServiceImpl implements ReservationService {
             throw new AppException(ErrorCode.RESERVATION_CANNOT_CANCEL);
         }
 
-        if (getNetPaidAmount(reservationId) > 0L && request.getRefundRecipient() == null) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Vui lòng cung cấp tài khoản ngân hàng nhận hoàn tiền khi gửi yêu cầu hủy");
-        }
-
         reservation.setStatusBeforeCancellation(reservation.getStatus());
         reservation.setStatus(ReservationStatus.CANCELLATION_PENDING);
         reservation.setCancellationReason(request.getCancellationReason());
@@ -1176,6 +1172,8 @@ public class ReservationServiceImpl implements ReservationService {
                 ? requireOnlineCancellationRefundChannel(request.getRefundChannel()) : null;
         long refundableAmount = amounts.refundAmount() + alreadyPendingRefund;
 
+        var decision = cancellationService.capture(reservation, ReservationCancellationReasonCode.CANCELLATION_APPROVED,
+                reservation.getCancellationReason(), currentOperator(), false);
         if (amounts.refundAmount() > 0L) {
             paymentRefundService.requestCancellationRefund(
                     reservationId,
@@ -1186,36 +1184,16 @@ public class ReservationServiceImpl implements ReservationService {
                     amounts.originalAmount(),
                     amounts.penaltyAmount(),
                     amounts.policyApplied(),
-                    amounts.policyNote());
+                    amounts.policyNote(), decision.getId());
         }
 
         reservation.setCancellationFee(BigDecimal.valueOf(amounts.penaltyAmount()));
         reservation.setRefundableAmount(BigDecimal.valueOf(refundableAmount));
-        boolean deferFinalStatus = amounts.refundAmount() > 0L;
-        if (deferFinalStatus) {
-            reservation.setCancellationReasonCode(ReservationCancellationReasonCode.pending(
-                    ReservationCancellationReasonCode.CANCELLATION_APPROVED));
-        } else {
-            releaseReservationHolds(reservation);
-            reservation.setStatusBeforeCancellation(null);
-            reservation.setStatus(ReservationStatus.CANCELLED);
-        }
-        reservationRepository.save(reservation);
-        auditService.record(
-                reservation,
-                "RESERVATION",
-                String.valueOf(reservationId),
-                ReservationAuditAction.CANCEL,
-                deferFinalStatus
-                        ? "Đã duyệt hủy, phí phạt " + amounts.penaltyAmount()
-                        + " VND, tạo refund " + amounts.refundAmount() + " VND qua "
-                        + refundChannel + "; reservation giữ nguyên đến khi refund hoàn tất"
-                        : "Đã duyệt hủy, phí phạt " + amounts.penaltyAmount()
-                        + " VND, không còn số tiền phải hoàn",
+        cancellationService.finish(reservation, decision);
+        auditService.record(reservation, "RESERVATION", String.valueOf(reservationId), ReservationAuditAction.CANCEL,
+                "Đã duyệt hủy và giải phóng phòng. Số tiền cần hoàn " + amounts.refundAmount() + " VND",
                 Map.of("status", ReservationStatus.CANCELLATION_PENDING.name()),
-                Map.of("status", deferFinalStatus
-                        ? ReservationStatus.CANCELLATION_PENDING.name()
-                        : ReservationStatus.CANCELLED.name()),
+                Map.of("status", ReservationStatus.CANCELLED.name()),
                 cancellationAuditDetail(amounts, refundChannel),
                 UUID.randomUUID().toString(),
                 null);
@@ -1276,6 +1254,11 @@ public class ReservationServiceImpl implements ReservationService {
         RefundChannel refundChannel = amounts.refundAmount() > 0L
                 ? requireStaffRefundChannel(request.getRefundChannel()) : null;
         long refundableAmount = amounts.refundAmount() + alreadyPendingRefund;
+        if (!hasText(request.getCancellationReason())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần ghi lý do hủy đặt phòng");
+        }
+        var decision = cancellationService.capture(reservation, ReservationCancellationReasonCode.STAFF_CANCELLED,
+                request.getCancellationReason().trim(), currentOperator(), false);
         if (amounts.refundAmount() > 0L) {
             paymentRefundService.requestCancellationRefund(
                     reservationId,
@@ -1286,7 +1269,7 @@ public class ReservationServiceImpl implements ReservationService {
                     amounts.originalAmount(),
                     amounts.penaltyAmount(),
                     amounts.policyApplied(),
-                    amounts.policyNote());
+                    amounts.policyNote(), decision.getId());
         }
 
         reservation.setCancellationReason(hasText(request.getCancellationReason())
@@ -1294,34 +1277,10 @@ public class ReservationServiceImpl implements ReservationService {
                 : "Staff/Admin chủ động hủy đơn");
         reservation.setCancellationFee(BigDecimal.valueOf(amounts.penaltyAmount()));
         reservation.setRefundableAmount(BigDecimal.valueOf(refundableAmount));
-        boolean deferFinalStatus = amounts.refundAmount() > 0L;
-        if (deferFinalStatus) {
-            if (reservation.getStatusBeforeCancellation() == null) {
-                reservation.setStatusBeforeCancellation(reservation.getStatus());
-            }
-            reservation.setCancellationReasonCode(ReservationCancellationReasonCode.pending(
-                    ReservationCancellationReasonCode.STAFF_CANCELLED));
-        } else {
-            releaseReservationHolds(reservation);
-            reservation.setStatusBeforeCancellation(null);
-            reservation.setStatus(ReservationStatus.CANCELLED);
-        }
-        reservationRepository.save(reservation);
-        auditService.record(
-                reservation,
-                "RESERVATION",
-                String.valueOf(reservationId),
-                ReservationAuditAction.CANCEL,
-                deferFinalStatus
-                        ? "Đã ghi phí phạt " + amounts.penaltyAmount() + " VND và tạo refund "
-                        + amounts.refundAmount() + " VND qua " + refundChannel
-                        + "; chưa chốt hủy reservation khi refund chưa hoàn tất"
-                        : "Nhân viên hủy, phí phạt " + amounts.penaltyAmount()
-                        + " VND, không còn số tiền phải hoàn",
-                Map.of("status", oldStatus.name()),
-                Map.of("status", deferFinalStatus
-                        ? reservation.getStatus().name()
-                        : ReservationStatus.CANCELLED.name()),
+        cancellationService.finish(reservation, decision);
+        auditService.record(reservation, "RESERVATION", String.valueOf(reservationId), ReservationAuditAction.CANCEL,
+                "Nhân viên đã hủy và giải phóng phòng. Số tiền cần hoàn " + amounts.refundAmount() + " VND",
+                Map.of("status", oldStatus.name()), Map.of("status", ReservationStatus.CANCELLED.name()),
                 cancellationAuditDetail(amounts, refundChannel),
                 UUID.randomUUID().toString(),
                 null);
@@ -2486,6 +2445,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .getOutstandingReservedRefundAmount(reservationId);
         RefundChannel refundChannel = acceptedPaid > 0L
                 ? requireStaffRefundChannel(request.getRefundChannel()) : null;
+        var decision = cancellationService.capture(reservation, ReservationCancellationReasonCode.STAFF_REJECTED,
+                reason, currentOperator(), false);
         if (acceptedPaid > 0L) {
             paymentRefundService.requestCancellationRefund(
                     reservationId,
@@ -2493,29 +2454,16 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     refundChannel,
                     "Staff/Admin từ chối booking " + reservation.getReservationCode()
                             + ": " + reason,
-                    currentOperator());
+                    currentOperator(), acceptedPaid, 0L, "NO_PENALTY", null, decision.getId());
         }
         reservation.setCancellationReason(reason);
         reservation.setCancellationReasonCode("STAFF_REJECTED");
         reservation.setCancellationFee(BigDecimal.ZERO);
         reservation.setRefundableAmount(BigDecimal.valueOf(acceptedPaid + existingRequiredRefund));
-        boolean deferFinalStatus = acceptedPaid > 0L;
-        if (deferFinalStatus) {
-            reservation.setStatusBeforeCancellation(reservation.getStatus());
-            reservation.setCancellationReasonCode(ReservationCancellationReasonCode.pending(
-                    ReservationCancellationReasonCode.STAFF_REJECTED));
-        } else {
-            releaseReservationHolds(reservation);
-            reservation.setStatusBeforeCancellation(null);
-            reservation.setStatus(ReservationStatus.CANCELLED);
-        }
-        reservationRepository.save(reservation);
+        cancellationService.finish(reservation, decision);
         auditService.record(reservation, ReservationAuditAction.CANCEL,
-                deferFinalStatus
-                        ? "Staff/Admin từ chối booking: " + reason
-                        + "; refund " + refundChannel + " đang chờ hoàn tất, chưa chốt trạng thái reservation"
-                        : "Staff/Admin từ chối booking: " + reason
-                        + "; hoàn " + (acceptedPaid + existingRequiredRefund) + " VND");
+                "Đã từ chối đặt phòng và giải phóng phòng. Lý do " + reason
+                        + ". Số tiền cần hoàn " + (acceptedPaid + existingRequiredRefund) + " VND");
         return responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
     }

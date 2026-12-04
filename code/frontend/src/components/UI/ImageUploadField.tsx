@@ -2,6 +2,7 @@
 
 import React, { useEffect, useId, useRef, useState } from "react";
 import Image from "next/image";
+import { useReceiptUrl } from "@/lib/use-receipt-url";
 import { getApiErrorMessage } from "@/lib/api";
 import {
   formatUploadFileSize,
@@ -29,6 +30,8 @@ interface ImageUploadFieldProps {
   onUploaded: (image: UploadedImage) => void;
   onUploadingChange?: (uploading: boolean) => void;
   refundId?: string;
+  previousProofAssetId?: number;
+  changeReason?: string;
 }
 
 type UploadStatus = "idle" | "uploading" | "success" | "error";
@@ -60,6 +63,8 @@ export default function ImageUploadField({
   onUploaded,
   onUploadingChange,
   refundId,
+  previousProofAssetId,
+  changeReason,
 }: ImageUploadFieldProps) {
   const { localize } = useLanguage();
   const generatedId = useId().replace(/:/g, "");
@@ -78,6 +83,7 @@ export default function ImageUploadField({
   const [message, setMessage] = useState("");
   const [progress, setProgress] = useState(0);
   const [previewUrl, setPreviewUrl] = useState(value);
+  const displayUrl = useReceiptUrl(previewUrl);
   const [fileSummary, setFileSummary] = useState("");
 
   useEffect(() => {
@@ -148,6 +154,8 @@ export default function ImageUploadField({
       const uploaded = await uploadImage(file, folder, {
         signal: controller.signal,
         refundId,
+        previousProofAssetId,
+        changeReason,
         onProgress: (nextProgress) => {
           if (operationRef.current === operation) setProgress(nextProgress);
         },
@@ -193,10 +201,10 @@ export default function ImageUploadField({
     <div className={`${className}`}>
       <div className={`grid items-center gap-4 ${aspect === "square" ? "grid-cols-[5rem_minmax(0,1fr)]" : "grid-cols-[7rem_minmax(0,1fr)]"}`}>
         <div className={`relative overflow-hidden border ${aspect === "square" ? "aspect-square rounded-xl" : "aspect-[16/10] rounded-xl"} ${isDark ? "border-white/20 bg-white/10" : "border-[#0F2A43]/10 bg-[#EAE2D2]"}`}>
-          {previewUrl ? (
+          {displayUrl ? (
             <Image
               key={previewUrl}
-              src={previewUrl}
+              src={displayUrl}
               alt={alt}
               fill
               unoptimized

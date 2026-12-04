@@ -70,6 +70,9 @@ class ReservationScenarioIntegrationTest {
     @Autowired PaymentRefundService paymentRefundService;
     @Autowired PaymentService paymentService;
     @Autowired RefundRecipientService refundRecipientService;
+    @Autowired com.hotel.backend.service.ReservationCancellationService recovery;
+    @Autowired com.hotel.backend.service.BookingNoticeService bookingNotices;
+    @Autowired AuditNotificationOutboxRepository outbox;
     @Autowired EntityManager entityManager;
     @Autowired CashierShiftService cashierShiftService;
 
@@ -258,14 +261,17 @@ class ReservationScenarioIntegrationTest {
                 reservation.getId(), cancellation("Chấp nhận hoàn tiền", true));
         reloadPersistenceContext();
 
-        assertEquals(ReservationStatus.CANCELLATION_PENDING, refundPending.getStatus());
-        assertTrue(Boolean.TRUE.equals(refundPending.getCancellationRefundPending()));
+        assertEquals(ReservationStatus.CANCELLED, refundPending.getStatus());
+        assertFalse(Boolean.TRUE.equals(refundPending.getCancellationRefundPending()));
         PaymentRefund refund = paymentRefundRepository.findByReservationId(reservation.getId())
                 .stream().findFirst().orElseThrow();
         assertEquals(RefundChannel.MANUAL_BANK_TRANSFER, refund.getChannel());
         assertEquals(RefundStatus.REQUESTED, refund.getStatus());
         assertEquals(paid, refund.getAmount());
-        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertNotNull(refund.getRecipient());
+        assertTrue(outbox.findByReservationIdOrderByIdDesc(reservation.getId()).stream()
+                .noneMatch(n -> n.getNotificationType().equals("REFUND_ACCOUNT")));
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
 
         User admin = userRepository.save(admin());
         var fallback = new ManualRefundFallbackOpenRequest();
@@ -276,7 +282,7 @@ class ReservationScenarioIntegrationTest {
         MediaAsset proof = refundReceipt(admin);
         paymentRefundService.attachManualTransferProof(refundId, proof.getId(), admin);
         reloadPersistenceContext();
-        assertEquals(ReservationStatus.CANCELLATION_PENDING,
+        assertEquals(ReservationStatus.CANCELLED,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
 
         ManualRefundCompleteRequest completion = new ManualRefundCompleteRequest();
@@ -304,9 +310,9 @@ class ReservationScenarioIntegrationTest {
                 reservation.getId(), cancellation("Staff hủy và hoàn QR", true));
         reloadPersistenceContext();
 
-        assertEquals(ReservationStatus.CONFIRMED, pending.getStatus());
-        assertTrue(Boolean.TRUE.equals(pending.getCancellationRefundPending()));
-        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertEquals(ReservationStatus.CANCELLED, pending.getStatus());
+        assertFalse(Boolean.TRUE.equals(pending.getCancellationRefundPending()));
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
 
         PaymentRefund awaitingCustomer = paymentRefundRepository.findByReservationId(reservation.getId()).stream()
                 .filter(row -> row.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO)
@@ -332,7 +338,7 @@ class ReservationScenarioIntegrationTest {
                 .filter(row -> row.getStatus() == RefundStatus.REQUESTED)
                 .findFirst().orElseThrow();
 
-        assertEquals(ReservationStatus.CONFIRMED,
+        assertEquals(ReservationStatus.CANCELLED,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
 
         PaymentProviderEvent outgoing = outgoingFor(refund);
@@ -356,8 +362,8 @@ class ReservationScenarioIntegrationTest {
         assertEquals(outgoing.getBankReferenceCode(), bankDetails.getBankReferenceCode());
         assertNull(bankDetails.getRefundQrCodeUrl());
         assertFalse(bankDetails.isFallbackAvailable());
-        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
-        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
         assertTrue(reservationService.getReservation(reservation.getId(), customer, null).getRefunds().get(0).isAwaitingStaffConfirmation());
 
         request.setTransferredAt(LocalDateTime.now().minusMinutes(1));
@@ -387,6 +393,366 @@ class ReservationScenarioIntegrationTest {
         assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
     }
 
+    @Test
+    void restoreKeepsDepositAndOldMailCannotWriteToNextCancellation() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long id = booking.getId();
+        long paid = depositAmount(booking);
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        reloadPersistenceContext();
+        var first = paymentRefundRepository.findByReservationId(id).get(0);
+        assertEquals(paid, recovery.details(id).totalPaid());
+        assertFalse(recovery.details(id).canLinkReplacement());
+        var notice = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(o -> "REFUND_ACCOUNT".equals(o.getNotificationType())).findFirst().orElseThrow();
+        assertTrue(bookingNotices.view(notice.getId(), owner, null).canEdit());
+        var account = cancellation("Kiểm thử", true).getRefundRecipient();
+        bookingNotices.submit(notice.getId(), owner, null, account);
+        account.setAccountNumber("123456787654");
+        bookingNotices.submit(notice.getId(), owner, null, account);
+        reloadPersistenceContext();
+        assertTrue(bookingNotices.view(notice.getId(), owner, null).recipient().getAccountNumberMasked().endsWith("7654"));
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        var req = recovery.request(id, first.getCancellationId(), "Hủy nhầm", "Điện thoại", true, "reception");
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(ReservationRestoration.Status.APPROVED, recovery.decide(id, req.getId(), "approve",
+                "Đã đối chiếu sổ quỹ và sao kê", "admin").getStatus());
+        recovery.decide(id, req.getId(), "approve", "Đã đối chiếu", "admin");
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(HoldStatus.CONVERTED, holdOf(id).getStatus());
+        assertEquals(paid, paymentRefundService.getNetPaidAmount(id));
+        var history = entityManager.createQuery("select a from ReservationAuditLog a where a.reservationId = :id",
+                ReservationAuditLog.class).setParameter("id", id).getResultList();
+        for (var label : List.of("Yêu cầu khôi phục", "Đã khôi phục đặt phòng", "Dừng khoản hoàn", "Đã xếp hàng email")) {
+            assertTrue(history.stream().anyMatch(a -> a.getDetails().contains(label)
+                    && a.getActorName() != null && a.getOccurredAtUtc() != null), label);
+        }
+        assertEquals("admin", recovery.details(id).restoration().getDecidedBy());
+        assertTrue(paymentRefundRepository.findById(first.getId()).orElseThrow().isVoidedByRestoration());
+        assertFalse(bookingNotices.view(notice.getId(), owner, null).canEdit());
+        assertEquals(1, outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(o -> "BOOKING_RESTORED".equals(o.getNotificationType())).count());
+        reservationService.cancelByStaff(id, cancellation("Lần hủy mới", true));
+        reloadPersistenceContext();
+        var second = paymentRefundRepository.findByReservationId(id).stream()
+                .filter(r -> !r.getId().equals(first.getId())).findFirst().orElseThrow();
+        assertNotEquals(first.getCancellationId(), second.getCancellationId());
+        assertNotEquals(first.getRefundCode(), second.getRefundCode());
+        assertEquals(paid, second.getAmount());
+        assertThrows(AppException.class, () -> paymentRefundService.retry(first.getId()));
+        assertThrows(AppException.class, () -> bookingNotices.submit(notice.getId(), owner, null, account));
+        assertThrows(AppException.class, () -> bookingNotices.view(notice.getId(), customer(), null));
+    }
+
+    @Test
+    void restoreKeepsSeparateExcessRefundAndItsAccountLinkOpen() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long id = booking.getId();
+        long paid = depositAmount(booking);
+        var payment = paymentTransactionRepository.findByReservationId(id).get(0);
+        payment.setAcceptedAmount(paid);
+        payment.setReceivedAmount(paid + 14000);
+        payment.setRefundRequiredAmount(14000L);
+        var excess = paymentRefundService.requestCapturedPaymentRefund(payment, 14000, RefundSourceType.CHECKOUT_OVERPAYMENT,
+                "overpayment:" + payment.getId(), null, "Chuyển thừa tiền", "SYSTEM");
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        var excessNotice = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(n -> excess.getRefundId().equals(n.getRefundId())).findFirst().orElseThrow();
+        var req = recovery.request(id, excessNotice.getCancellationId(), "Hủy nhầm", "Điện thoại", true, "reception");
+        recovery.decide(id, req.getId(), "approve", "Đã kiểm tra sổ quỹ", "admin");
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(paid, paymentRefundService.getNetPaidAmount(id));
+        assertTrue(bookingNotices.isRelevant(excessNotice));
+        assertTrue(bookingNotices.view(excessNotice.getId(), owner, null).canEdit());
+        bookingNotices.submit(excessNotice.getId(), owner, null, cancellation("Kiểm thử", true).getRefundRecipient());
+        assertEquals(RefundStatus.REQUESTED, paymentRefundRepository.findById(excess.getRefundId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void lateUnderpaymentCreatesOneScopedNoticeOnSystemCancelledBooking() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        long id = createOnline(owner, type, 1, 1).getId();
+        reservationService.cancelForPaymentFailure(id, "UNDERPAYMENT", "Thiếu tiền cọc");
+        var booking = reservationRepository.findById(id).orElseThrow();
+        var payment = successfulPayment(booking, 10000, PaymentPurpose.DEPOSIT);
+        payment.setAcceptedAmount(0L);
+        payment.setReceivedAmount(10000L);
+        payment.setRefundRequiredAmount(10000L);
+        String source = "unaccepted:" + payment.getId();
+        for (int i = 0; i < 2; i++)
+            paymentRefundService.requestCapturedPaymentRefund(payment, 10000, RefundSourceType.UNACCEPTED_PAYMENT,
+                    source, null, "Khoản đến sau khi hủy", "SYSTEM");
+        reloadPersistenceContext();
+        var accountNotices = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(row -> "REFUND_ACCOUNT".equals(row.getNotificationType())).toList();
+        assertEquals(1, accountNotices.size());
+        assertTrue(bookingNotices.view(accountNotices.get(0).getId(), owner, null).canEdit());
+        assertNotNull(recovery.details(id).blocker());
+    }
+
+    @Test
+    void restorationApprovalRechecksStockAfterAnotherGuestTakesTheLastRoom() {
+        var type = roomType(2);
+        room(type);
+        room(roomType(3)); // Another category has stock during the entire stay.
+        var cancelled = confirmedReservation(customer(), type, 1, 1);
+        long id = cancelled.getId();
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        var req = recovery.request(id, recovery.details(id).cancellationId(), "Khách đồng ý", "Điện thoại", true, "staff");
+        var replacement = reservationService.createReservation(customer(), onlineRequest(type, 1, 1,
+                cancelled.getCheckIn().plusHours(1), cancelled.getCheckOut().plusHours(1)));
+        reservationService.activatePaymentHolds(replacement.getId(), LocalDateTime.now().plusMinutes(10));
+        reloadPersistenceContext();
+        assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra sao kê", "admin"));
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        assertEquals(RefundStatus.AWAITING_CUSTOMER_INFO, paymentRefundRepository.findByReservationId(id).get(0).getStatus());
+    }
+
+    @Test
+    void startingPayoutAfterRecoveryRequestBlocksApprovalAndDebitMayStillSettle() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long id = booking.getId();
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        var req = recovery.request(id, refund.getCancellationId(), "Khách đồng ý", "Tại quầy", true, "staff");
+        refundRecipientService.submitForRefund(refund.getId(), cancellation("test", true).getRefundRecipient(), owner, null);
+        reloadPersistenceContext();
+        var details = paymentRefundService.getManualDetails(refund.getId());
+        assertTrue(details.isPayoutStartRequired());
+        assertNull(details.getRefundQrCodeUrl());
+        assertNotNull(paymentRefundService.beginBankPayout(refund.getId(), details.getRefundVersion(), "staff").getRefundQrCodeUrl());
+        assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra", "admin"));
+        var debit = outgoingFor(refund);
+        assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount()).getStatus());
+        assertTrue(recovery.details(id).canLinkReplacement());
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(ReservationRestoration.Status.REJECTED, recovery.decide(id, req.getId(), "reject", "Đã chi tiền", "admin").getStatus());
+        var newBooking = createOnline(owner, type, 1, 1);
+        recovery.linkReplacement(id, req.getCancellationId(), newBooking.getReservationCode(), "Khách đồng ý đơn mới");
+        recovery.linkReplacement(id, req.getCancellationId(), newBooking.getReservationCode(), "Khách đồng ý đơn mới");
+        assertEquals(newBooking.getId(), recovery.details(id).replacementId());
+        assertEquals(0, paymentRefundService.getNetPaidAmount(newBooking.getId()));
+        assertEquals(RefundStatus.SUCCEEDED, paymentRefundRepository.findById(refund.getId()).orElseThrow().getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"STAFF_CANCELLED", "STAFF_REJECTED", "CANCELLATION_APPROVED"})
+    void finalizeLegacyKeepsOneRefundAndReleasesOnce(String kind) {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        long amount = depositAmount(booking);
+        paymentRefundService.requestCancellationRefund(id, amount, RefundChannel.MANUAL_BANK_TRANSFER, "Lịch sử", "staff");
+        booking.setCancellationReasonCode(ReservationCancellationReasonCode.pending(kind));
+        booking.setCancellationReason("Lý do ban đầu");
+        booking.setRefundableAmount(BigDecimal.valueOf(amount));
+        reloadPersistenceContext();
+        assertTrue(recovery.details(id).legacyPending());
+        recovery.finishLegacy(id, "Đã kiểm tra sổ cũ", "staff");
+        recovery.finishLegacy(id, "Đã kiểm tra sổ cũ", "staff");
+        reloadPersistenceContext();
+        assertEquals(1, paymentRefundRepository.findByReservationId(id).size());
+        assertEquals(RefundStatus.AWAITING_CUSTOMER_INFO, paymentRefundRepository.findByReservationId(id).get(0).getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        assertNotNull(recovery.details(id).blocker());
+    }
+
+    @Test
+    void cancellingUnpaidDraftAndRestoringItDoesNotInventADepositOrAHold() {
+        var type = roomType(2);
+        room(type);
+        long id = createOnline(customer(), type, 1, 1).getId();
+        var booking = reservationRepository.findById(id).orElseThrow();
+        booking.setStatus(ReservationStatus.DRAFT);
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm đơn chưa thu tiền", false));
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+        assertTrue(paymentRefundRepository.findByReservationId(id).isEmpty());
+        var info = recovery.details(id);
+        var req = recovery.request(id, info.cancellationId(), "Khách vẫn giữ phòng", "Tại quầy", true, "staff");
+        recovery.decide(id, req.getId(), "approve", "Đã kiểm tra sổ", "admin");
+        assertEquals(ReservationStatus.DRAFT, booking.getStatus());
+        assertEquals(0, paymentRefundService.getNetPaidAmount(id));
+        assertTrue(roomHoldRepository.findByReservationIdForUpdate(id).isEmpty());
+    }
+
+    @Test
+    void rejectingPaidDraftRefundsExactlyItsAcceptedDeposit() {
+        var type = roomType(2);
+        room(type);
+        var b = confirmedReservation(customer(), type, 1, 1);
+        b.setStatus(ReservationStatus.DRAFT);
+        var reject = new com.hotel.backend.dto.request.RejectReservationRequest();
+        reject.setReason("Không thể nhận đặt phòng");
+        reject.setRefundChannel(RefundChannel.MANUAL_BANK_TRANSFER);
+        reservationService.rejectConfirmation(b.getId(), reject);
+        assertEquals(ReservationStatus.CANCELLED, b.getStatus());
+        assertEquals(ReservationCancellationReasonCode.STAFF_REJECTED, b.getCancellationReasonCode());
+        assertEquals(depositAmount(b), paymentRefundRepository.findByReservationId(b.getId()).get(0).getAmount());
+        assertEquals(HoldStatus.RELEASED, holdOf(b.getId()).getStatus());
+    }
+
+    @Test
+    void restorationCannotApproveAfterOriginalStayEnded() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        reservationService.cancelByStaff(id, cancellation("Nhầm đặt phòng", true));
+        var request = recovery.request(id, recovery.details(id).cancellationId(), "Khách xác nhận", "Tại quầy", true, "staff");
+        booking.setCheckIn(LocalDateTime.now().minusDays(3));
+        booking.setCheckOut(LocalDateTime.now().minusDays(2));
+        assertThrows(AppException.class, () -> recovery.decide(id, request.getId(), "approve", "Kiểm tra lại thời gian", "admin"));
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+    }
+
+    @Test
+    void noConsentOrPartialDisbursementKeepsBookingCancelled() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        reservationService.cancelByStaff(booking.getId(), cancellation("Nhầm đặt phòng", true));
+        var r = paymentRefundRepository.findByReservationId(booking.getId()).get(0);
+        assertThrows(AppException.class, () -> recovery.request(booking.getId(), r.getCancellationId(), "Hủy nhầm", "Gọi điện", false, "staff"));
+        assertNull(recovery.details(booking.getId()).restoration());
+        r.setActualRefundAmount(r.getAmount() / 2);
+        assertNotNull(recovery.details(booking.getId()).blocker());
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(booking.getId()).getStatus());
+    }
+
+    @Test
+    void unavailableMailboxDoesNotRollBackCancellationOrRestoration() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        booking.getCustomerProfile().setLinkedUser(null);
+        booking.getCustomerProfile().setEmail(null);
+        reservationService.cancelByStaff(booking.getId(), cancellation("Hủy nhầm", true));
+        var r = paymentRefundRepository.findByReservationId(booking.getId()).get(0);
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+        var req = recovery.request(booking.getId(), r.getCancellationId(), "Khách đồng ý", "Tại quầy", true, "staff");
+        recovery.decide(booking.getId(), req.getId(), "approve", "Đã kiểm tra sao kê", "admin");
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(booking.getId()).orElseThrow().getStatus());
+        var messages = outbox.findByReservationIdOrderByIdDesc(booking.getId()).stream()
+                .filter(n -> n.getCancellationId() != null).toList();
+        assertEquals(2, messages.size());
+        assertTrue(messages.stream().allMatch(n -> n.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE));
+    }
+
+    @Test
+    void expiredRestorationCannotReserveOrVoidAndCanBeRequestedAgain() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        var req = recovery.request(id, refund.getCancellationId(), "Khách đồng ý", "Điện thoại", true, "staff");
+        req.setExpiresAt(Instant.now().minusSeconds(1));
+        var expired = recovery.decide(id, req.getId(), "approve", "Đã kiểm tra", "admin");
+        assertEquals(ReservationRestoration.Status.EXPIRED, expired.getStatus());
+        recovery.expireDueRequest(id);
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+        assertEquals(RefundStatus.AWAITING_CUSTOMER_INFO, refund.getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        assertNotEquals(req.getId(), recovery.request(id, refund.getCancellationId(), "Khách xác nhận lại", "Điện thoại", true, "staff").getId());
+    }
+
+    @Test
+    void failedPayoutNeedsAffirmativeVerificationBeforeRestoration() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        reservationService.cancelByStaff(id, cancellation("Hủy nhầm", true));
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        refund.setStatus(RefundStatus.FAILED);
+        assertNotNull(recovery.details(id).blocker());
+        recovery.verifyNoPayout(id, refund.getId(), "Đã đối chiếu sao kê cuối ngày", "admin");
+        var req = recovery.request(id, refund.getCancellationId(), "Khách đồng ý", "Điện thoại", true, "staff");
+        assertEquals(ReservationRestoration.Status.APPROVED, recovery.decide(id, req.getId(), "approve", "Đã kiểm tra chứng từ", "admin").getStatus());
+    }
+
+    @Test
+    void remindersDeduplicateAndStopAfterAccountWasSupplied() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        reservationService.cancelByStaff(booking.getId(), cancellation("Kiểm thử nhắc email", true));
+        var refund = paymentRefundRepository.findByReservationId(booking.getId()).get(0);
+        refund.setRequestedAtUtc(Instant.now().minus(java.time.Duration.ofDays(4)));
+        bookingNotices.remind(refund.getId());
+        bookingNotices.remind(refund.getId());
+        refund.setRequestedAtUtc(Instant.now().minus(java.time.Duration.ofDays(8)));
+        bookingNotices.remind(refund.getId());
+        var all = outbox.findByReservationIdOrderByIdDesc(booking.getId());
+        assertEquals(2, all.stream().filter(n -> n.getNotificationType().equals("REFUND_REMINDER")).count());
+        var initial = all.stream().filter(n -> n.getNotificationType().equals("REFUND_ACCOUNT")).findFirst().orElseThrow();
+        assertThrows(AppException.class, () -> bookingNotices.resend(booking.getId(), initial.getId(), UUID.randomUUID().toString()));
+        bookingNotices.submit(initial.getId(), owner, null, cancellation("test",true).getRefundRecipient());
+        bookingNotices.remind(refund.getId());
+        assertTrue(all.stream().filter(n -> n.getRefundId() != null).noneMatch(bookingNotices::isRelevant));
+    }
+
+    @Test
+    void guestNoticeExpiresCanBeReissuedAndOnlyWritesItsOwnRefund() {
+        var type = roomType(2);
+        room(type);
+        var historic = confirmedReservation(customer(), type, 1, 1);
+        var profile = historic.getCustomerProfile();
+        profile.setLinkedUser(null);
+        profile.setEmail("guest-notice@example.test");
+        String guestCapability = UUID.randomUUID().toString();
+        historic.setGuestToken(guestCapability);
+        reservationService.cancelByStaff(historic.getId(), cancellation("Kiểm tra thư", true));
+        var row = outbox.findByReservationIdOrderByIdDesc(historic.getId()).stream()
+                .filter(n -> n.getNotificationType().equals("REFUND_ACCOUNT")).findFirst().orElseThrow();
+        String text = emailCodec.decode(row.getEncryptedMessage()).plainText();
+        var link = java.util.regex.Pattern.compile("#token=([A-Za-z0-9_-]+)").matcher(text);
+        assertTrue(link.find());
+        String token = link.group(1);
+        assertFalse(text.contains(guestCapability));
+        assertTrue(bookingNotices.view(row.getId(), null, token).canEdit());
+        row.setLinkExpiresAt(Instant.now().minusSeconds(1));
+        assertThrows(AppException.class, () -> bookingNotices.view(row.getId(), null, token));
+        row.setCreatedAtUtc(Instant.now().minus(java.time.Duration.ofDays(60)));
+        var key = UUID.randomUUID().toString();
+        bookingNotices.resend(historic.getId(), row.getId(), key);
+        bookingNotices.resend(historic.getId(), row.getId(), key);
+        var newRow = outbox.findByReservationIdOrderByIdDesc(historic.getId()).get(0);
+        assertNotEquals(row.getLinkDigest(),newRow.getLinkDigest());
+        assertEquals(row.getRefundId(),newRow.getRefundId());
+        String newText = emailCodec.decode(newRow.getEncryptedMessage()).plainText();
+        var newLink = java.util.regex.Pattern.compile("#token=([A-Za-z0-9_-]+)").matcher(newText);
+        assertTrue(newLink.find());
+        bookingNotices.submit(newRow.getId(), null, newLink.group(1), cancellation("test",true).getRefundRecipient());
+        newRow.setCreatedAtUtc(Instant.now().minus(java.time.Duration.ofDays(31)));
+        bookingNotices.resend(historic.getId(), newRow.getId(), UUID.randomUUID().toString());
+        var access = outbox.findByReservationIdOrderByIdDesc(historic.getId()).get(0);
+        assertEquals("REFUND_ACCOUNT_ACCESS", access.getNotificationType());
+        assertTrue(bookingNotices.isRelevant(access));
+        assertEquals(2,outbox.findByReservationIdOrderByIdDesc(historic.getId()).stream()
+                .filter(n -> n.getNotificationType().equals("REFUND_ACCOUNT")).count());
+    }
+
+    @Autowired com.hotel.backend.service.EmailOutboxCodec emailCodec;
+
     private PaymentProviderEvent outgoingFor(PaymentRefund refund) {
         String eventSuffix = suffix();
         return paymentProviderEventRepository.save(
@@ -408,7 +774,7 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
-    void matchedDebitSettlesCancellationAndReleasesItsHoldAutomatically() {
+    void matchedDebitSettlesRefundAfterRoomHasAlreadyBeenReleased() {
         RoomType type = roomType(2);
         room(type);
         User guest = customer();
@@ -417,7 +783,7 @@ class ReservationScenarioIntegrationTest {
         reservationService.approveCancellation(reservation.getId(), cancellation("Hoàn tiền đặt phòng", true));
         reloadPersistenceContext();
         PaymentRefund refund = paymentRefundRepository.findByReservationId(reservation.getId()).get(0);
-        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
         var debit = outgoingFor(refund);
         var completed = paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount());
         assertEquals(RefundStatus.SUCCEEDED, completed.getStatus());
@@ -442,15 +808,26 @@ class ReservationScenarioIntegrationTest {
         account.setBankName("Vietcombank");
         account.setAccountNumber("000000001234");
         account.setAccountHolderName("KHACH THU");
+        var initial = refundRecipientService.submit(reservation.getId(), account, admin, null);
+        account.setAccountNumber("000000000987");
+        var changed = refundRecipientService.submit(reservation.getId(), account, admin, null);
+        reloadPersistenceContext();
+        assertNotEquals(initial.getRecipientId(), changed.getRecipientId());
+        assertEquals(RefundRecipientStatus.SUPERSEDED, entityManager.find(RefundRecipient.class, initial.getRecipientId()).getStatus());
+        assertEquals(first.getId(), entityManager.find(RefundRecipient.class, initial.getRecipientId()).getPaymentRefund().getId());
+        assertEquals("000000000987", paymentRefundService.getManualDetails(first.getId()).getAccountNumber());
+        account.setAccountNumber("000000001234");
         refundRecipientService.submitForRefund(first.getId(), account, admin, null);
         var reason = new ManualRefundFallbackOpenRequest();
         reason.setReason("Đang kiểm tra chứng từ thử");
         paymentRefundService.openManualFallback(first.getId(), reason, admin);
+        assertTrue(refundRecipientService.getMasked(reservation.getId(), admin, null).isLocked());
         var second = paymentRefundRepository.saveAndFlush(PaymentRefund.builder()
                 .reservation(reservation).channel(RefundChannel.MANUAL_BANK_TRANSFER).provider(PaymentProvider.SEPAY)
                 .status(RefundStatus.AWAITING_CUSTOMER_INFO).requestId("qa-" + suffix()).amount(5_000L).build());
         account.setAccountNumber("000000005678");
         refundRecipientService.submit(reservation.getId(), account, admin, null);
+        assertFalse(refundRecipientService.getMasked(reservation.getId(), admin, null).isLocked());
         reloadPersistenceContext();
         assertEquals("000000001234", paymentRefundService.getManualDetails(first.getId()).getAccountNumber());
         assertEquals(RefundRecipientStatus.SUBMITTED, paymentRefundService.getManualDetails(first.getId()).getRecipientStatus());
@@ -458,7 +835,7 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
-    void staffCashCancellationKeepsPreviousStatusUntilCashHandoverIsConfirmed() {
+    void staffCashCancellationReleasesRoomBeforeCashHandover() {
         RoomType roomType = roomType(2);
         room(roomType);
         User customer = customer();
@@ -473,12 +850,12 @@ class ReservationScenarioIntegrationTest {
                 reservation.getId(), cashCancellation);
         reloadPersistenceContext();
 
-        assertEquals(ReservationStatus.CONFIRMED, pending.getStatus());
-        assertTrue(Boolean.TRUE.equals(pending.getCancellationRefundPending()));
-        assertEquals(ReservationStatus.CONFIRMED,
+        assertEquals(ReservationStatus.CANCELLED, pending.getStatus());
+        assertFalse(Boolean.TRUE.equals(pending.getCancellationRefundPending()));
+        assertEquals(ReservationStatus.CANCELLED,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus(),
                 "Closing the cash confirmation modal must leave the reservation unchanged");
-        assertEquals(HoldStatus.CONVERTED, holdOf(reservation.getId()).getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
 
         PaymentRefund cashRefund = paymentRefundRepository.findByReservationId(reservation.getId()).stream()
                 .filter(row -> row.getChannel() == RefundChannel.CASH_AT_COUNTER)
@@ -492,6 +869,7 @@ class ReservationScenarioIntegrationTest {
         openCashierShift(operator);
         CashRefundCompleteRequest completion = new CashRefundCompleteRequest();
         completion.setConfirmed(true);
+        paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), operator);
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), completion, operator);
         reloadPersistenceContext();
 
@@ -529,7 +907,7 @@ class ReservationScenarioIntegrationTest {
                 reservation.getId(), request);
         reloadPersistenceContext();
 
-        assertEquals(ReservationStatus.CONFIRMED, pending.getStatus());
+        assertEquals(ReservationStatus.CANCELLED, pending.getStatus());
         assertEquals(BigDecimal.valueOf(penaltyAmount), pending.getCancellationFee());
         assertEquals(BigDecimal.valueOf(expectedRefund), pending.getRefundableAmount());
         PaymentRefund refund = paymentRefundRepository.findByReservationId(reservation.getId())
@@ -1202,7 +1580,10 @@ class ReservationScenarioIntegrationTest {
         PaymentRefund ready = paymentRefundRepository.findById(pending.getId()).orElseThrow();
         assertEquals(RefundStatus.REQUESTED, ready.getStatus());
         assertNotNull(ready.getRecipient());
-        var manualDetails = paymentRefundService.getManualDetails(ready.getId());
+        var beforePayout = paymentRefundService.getManualDetails(ready.getId());
+        assertTrue(beforePayout.isPayoutStartRequired());
+        assertNull(beforePayout.getRefundQrCodeUrl());
+        var manualDetails = paymentRefundService.beginBankPayout(ready.getId(), beforePayout.getRefundVersion(), "staff");
         assertEquals("012345678901", manualDetails.getAccountNumber());
         assertEquals("CUSTOMER TEST", manualDetails.getAccountHolderName());
         assertEquals("ICB", manualDetails.getBankCode());
@@ -1257,7 +1638,7 @@ class ReservationScenarioIntegrationTest {
         // minh chứng; không đưa số tài khoản hoặc mã giao dịch ngân hàng ra ngoài.
         ReservationResponse customerView = reservationService.getReservation(reservationId, customer, null);
         assertEquals(1, customerView.getRefunds().size());
-        assertEquals(proof.getUrl(), customerView.getRefunds().get(0).getProofImageUrl());
+        assertEquals(proof.receiptPath(), customerView.getRefunds().get(0).getProofImageUrl());
         assertEquals(RefundStatus.SUCCEEDED, customerView.getRefunds().get(0).getStatus());
         PaymentTransaction refundedCash = paymentTransactionRepository.findById(cashPaymentId).orElseThrow();
         assertEquals(PaymentProvider.CASH, refundedCash.getRefundProvider());

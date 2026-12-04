@@ -17,6 +17,9 @@ import java.time.LocalDateTime;
 @Builder
 public class PaymentRefundResponse {
     private String refundId;
+    private Long refundVersion;
+    private boolean cashStartRequired;
+    private java.time.Instant payoutStartedAt;
     private String transactionId;
     private String transactionReference;
     private String providerTransactionId;
@@ -77,6 +80,10 @@ public class PaymentRefundResponse {
                 : payment != null ? payment.getReservation() : null;
         return PaymentRefundResponse.builder()
                 .refundId(refund.getId())
+                .refundVersion(refund.getVersion())
+                .cashStartRequired(refund.getCancellationId() != null && refund.getChannel() == RefundChannel.CASH_AT_COUNTER
+                        && refund.getStatus() == RefundStatus.REQUESTED && refund.getPayoutStartedAt() == null)
+                .payoutStartedAt(refund.getPayoutStartedAt())
                 .transactionId(payment != null ? payment.getId() : null)
                 .transactionReference(payment != null ? payment.getTxnRef() : null)
                 .providerTransactionId(payment != null ? payment.getProviderTxnId() : null)
@@ -128,13 +135,13 @@ public class PaymentRefundResponse {
                 .manualFallbackOpenedAtUtc(refund.getManualFallbackOpenedAtUtc())
                 .manualFallbackOpenedBy(refund.getManualFallbackOpenedBy())
                 .manualFallbackReason(refund.getManualFallbackReason())
-                .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().getUrl() : null)
+                .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().receiptPath() : null)
                 .requestedAt(refund.getRequestedAt())
                 .requestedAtUtc(refund.getRequestedAtUtc())
                 .completedAt(refund.getCompletedAt())
                 .completedAtUtc(refund.getCompletedAtUtc())
                 .updatedAt(refund.getUpdatedAt())
-                .canRetry(refund.getStatus() == RefundStatus.CANCELLED)
+                .canRetry(refund.getStatus() == RefundStatus.CANCELLED && !refund.isVoidedByRestoration())
                 .canCompleteManually(refund.isManualFallbackOpen())
                 .canCompleteCash(refund.getChannel() == RefundChannel.CASH_AT_COUNTER
                         && refund.getStatus() == RefundStatus.REQUESTED)

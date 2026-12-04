@@ -42,6 +42,7 @@ public class RefundRecipientService {
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
     private final RefundDataCipher cipher;
+    private final ReservationAuditService audit;
     private final SePayConfig sePayConfig;
 
     @Transactional
@@ -55,19 +56,22 @@ public class RefundRecipientService {
         ensureCanAccess(currentUser, reservation, guestToken);
         var bankRefunds = refundRepository.findByReservationId(reservationId).stream()
                 .filter(refund -> refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER).toList();
-        if (bankRefunds.stream().anyMatch(refund -> refund.getStatus() == RefundStatus.SUCCEEDED)) {
+        var lockedRecipientIds = bankRefunds.stream()
+                .filter(refund -> refund.getRecipient() != null && refund.isRecipientLocked())
+                .map(refund -> refund.getRecipient().getId()).collect(java.util.stream.Collectors.toSet());
+        var manualRefunds = bankRefunds.stream().filter(this::canEditRecipient).toList();
+        if (manualRefunds.size() > 1) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đơn có nhiều khoản hoàn, vui lòng chọn khoản cần cập nhật tài khoản");
+        if (manualRefunds.size() == 1) {
+            return saveForAuthorizedRefund(manualRefunds.get(0), reservation, request, currentUser);
+        }
+        if (bankRefunds.stream().anyMatch(r -> r.getStatus() == RefundStatus.SUCCEEDED)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Không thể đổi tài khoản sau khi đã hoàn tiền");
         }
-        var lockedRecipientIds = bankRefunds.stream()
-                .filter(refund -> refund.isAwaitingStaffConfirmation() || refund.isManualFallbackOpen())
-                .map(refund -> refund.getRecipient().getId()).collect(java.util.stream.Collectors.toSet());
-        var manualRefunds = bankRefunds.stream()
-                .filter(refund -> EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) && !refund.isManualFallbackOpen())
-                .toList();
-        if (manualRefunds.isEmpty() && !lockedRecipientIds.isEmpty()) {
+        if (!lockedRecipientIds.isEmpty()) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Thông tin tài khoản nhận đã được khóa để đối chiếu khoản hoàn");
         }
-        if (manualRefunds.isEmpty() && !canPreSubmitRecipient(reservation)) {
+        if (!canPreSubmitRecipient(reservation)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Reservation chưa ở giai đoạn có thể tiếp nhận thông tin hoàn tiền");
         }
@@ -79,13 +83,12 @@ public class RefundRecipientService {
 
         List<RefundRecipient> previous = recipientRepository
                 .findByReservationIdAndStatusInForUpdate(reservationId, EDITABLE_RECIPIENT_STATUSES)
-                .stream().filter(item -> !lockedRecipientIds.contains(item.getId())).toList();
+                .stream().filter(item -> item.getPaymentRefund() == null && !lockedRecipientIds.contains(item.getId())).toList();
         RefundRecipient unchanged = previous.stream()
                 .filter(item -> sameRecipient(item, bankCode, bankName, accountNumber, accountHolderName))
                 .findFirst()
                 .orElse(null);
         if (unchanged != null) {
-            attachRecipient(manualRefunds, unchanged);
             return masked(unchanged, false);
         }
         previous.forEach(item -> item.setStatus(RefundRecipientStatus.SUPERSEDED));
@@ -93,7 +96,6 @@ public class RefundRecipientService {
 
         RefundRecipient recipient = recipientRepository.save(RefundRecipient.builder()
                 .reservation(reservation)
-                .paymentRefund(manualRefunds.size() == 1 ? manualRefunds.get(0) : null)
                 .method(RefundRecipientMethod.BANK_ACCOUNT)
                 .bankCode(bankCode)
                 .bankName(bankName)
@@ -106,7 +108,7 @@ public class RefundRecipientService {
                 .providedAt(LocalDateTime.now())
                 .build());
 
-        attachRecipient(manualRefunds, recipient);
+        audit.record(reservation, ReservationAuditAction.REFUND, "Khách đã cập nhật tài khoản nhận hoàn");
         return masked(recipient, false);
     }
 
@@ -116,6 +118,8 @@ public class RefundRecipientService {
             RefundRecipientRequest request,
             User currentUser,
             String guestToken) {
+        // Match the reservation-first lock order used by fallback and the bank webhook.
+        refundRepository.findAggregateReservationId(refundId).ifPresent(reservationRepository::findByIdForUpdate);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy yêu cầu hoàn tiền"));
@@ -126,8 +130,15 @@ public class RefundRecipientService {
             throw new AppException(ErrorCode.RESERVATION_NOT_OWNER,
                     "Refund unmatched chỉ Staff/Admin được cập nhật người nhận");
         }
+        return saveForAuthorizedRefund(refund, reservation, request, currentUser);
+    }
+
+    // Caller authenticates the owner or a capability scoped to this exact refund and holds the reservation lock.
+    RefundRecipientResponse saveForAuthorizedRefund(PaymentRefund refund, Reservation reservation,
+            RefundRecipientRequest request, User currentUser) {
+        String refundId = refund.getId();
         if (refund.getChannel() != RefundChannel.MANUAL_BANK_TRANSFER
-                || refund.isManualFallbackOpen() || !EDITABLE_REFUND_STATUSES.contains(refund.getStatus())) {
+                || !canEditRecipient(refund)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Yêu cầu hoàn không ở trạng thái nhận thông tin ngân hàng");
         }
@@ -147,7 +158,8 @@ public class RefundRecipientService {
             return masked(current, false);
         }
         if (current != null && current.getPaymentRefund() != null
-                && java.util.Objects.equals(current.getPaymentRefund().getId(), refund.getId())) {
+                && java.util.Objects.equals(current.getPaymentRefund().getId(), refund.getId())
+                && !refundRepository.existsByRecipientIdAndIdNot(current.getId(), refundId)) {
             current.setStatus(RefundRecipientStatus.SUPERSEDED);
             recipientRepository.save(current);
         }
@@ -173,6 +185,8 @@ public class RefundRecipientService {
         }
         refund.setMessage("Đã nhận thông tin ngân hàng; chờ SePay xác nhận tự động giao dịch tiền ra");
         refundRepository.save(refund);
+        if (reservation != null) audit.record(reservation, ReservationAuditAction.REFUND,
+                "Đã cập nhật tài khoản nhận tiền cho khoản " + refund.getRefundCode());
         return masked(recipient, false);
     }
 
@@ -200,7 +214,13 @@ public class RefundRecipientService {
                     .required(true)
                     .build();
         }
-        return masked(recipient, false);
+        var response = masked(recipient, false);
+        response.setLocked(!canEditRecipient(refund));
+        return response;
+    }
+
+    private boolean canEditRecipient(PaymentRefund refund) {
+        return EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) && !refund.isRecipientLocked();
     }
 
     @Transactional(readOnly = true)
@@ -218,7 +238,7 @@ public class RefundRecipientService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Reservation chưa ở giai đoạn có thể tiếp nhận thông tin hoàn tiền");
         }
-        return recipientRepository
+        var response = recipientRepository
                 .findFirstByReservationIdAndStatusInOrderByCreatedAtDesc(
                         reservationId, CURRENT_RECIPIENT_STATUSES)
                 .map(recipient -> masked(recipient, false))
@@ -227,22 +247,9 @@ public class RefundRecipientService {
                         .method(RefundRecipientMethod.BANK_ACCOUNT)
                         .required(true)
                         .build());
-    }
-
-    private void attachRecipient(List<PaymentRefund> refunds, RefundRecipient recipient) {
-        for (PaymentRefund refund : refunds) {
-            refund.setRecipient(recipient);
-            refund.setStatus(RefundStatus.REQUESTED);
-            if (refund.getManualFallbackAvailableAtUtc() == null) {
-                refund.setManualFallbackAvailableAtUtc(newManualFallbackAvailableAt());
-            }
-            refund.setMessage("Đã nhận thông tin ngân hàng; chờ SePay xác nhận tự động giao dịch tiền ra");
-        }
-        if (refunds.size() == 1 && recipient.getPaymentRefund() == null) {
-            recipient.setPaymentRefund(refunds.get(0));
-            recipientRepository.save(recipient);
-        }
-        refundRepository.saveAll(refunds);
+        response.setLocked(!manualRefunds.isEmpty() && manualRefunds.stream().noneMatch(this::canEditRecipient)
+                && (manualRefunds.stream().anyMatch(PaymentRefund::isRecipientLocked) || !canPreSubmitRecipient(reservation)));
+        return response;
     }
 
     private Instant newManualFallbackAvailableAt() {
@@ -274,7 +281,7 @@ public class RefundRecipientService {
                         .contains(payment.getStatus()));
     }
 
-    private RefundRecipientResponse masked(RefundRecipient recipient, boolean required) {
+    RefundRecipientResponse masked(RefundRecipient recipient, boolean required) {
         return RefundRecipientResponse.builder()
                 .recipientId(recipient.getId())
                 .refundId(recipient.getPaymentRefund() != null
@@ -311,7 +318,7 @@ public class RefundRecipientService {
         return null;
     }
 
-    private void ensureCanAccess(User currentUser, Reservation reservation, String guestToken) {
+    void ensureCanAccess(User currentUser, Reservation reservation, String guestToken) {
         if (currentUser == null) {
             if (hasText(guestToken) && guestToken.equals(reservation.getGuestToken())) return;
             throw new AppException(ErrorCode.RESERVATION_NOT_OWNER);

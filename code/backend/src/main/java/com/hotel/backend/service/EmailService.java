@@ -1,6 +1,7 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.dto.response.ReservationRoomTypeResponse;
+import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.exception.AppException;
 import com.hotel.backend.exception.ErrorCode;
@@ -201,6 +202,22 @@ public class EmailService {
     public QueuedEmail prepareGuestBooking(String to, Long reservationId, String guestToken) {
         BookingContent content = bookingContent(reservationId, guestToken);
         return queued(to, content.subject(), content.rendered(), "booking_confirmation");
+    }
+
+    public QueuedEmail bookingNotice(String to, Reservation reservation, String subject, String body,
+            String button, String path, Long amount, String status) {
+        var details = new ArrayList<HotelEmailTemplateRenderer.DetailRow>();
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Mã đặt phòng", reservation.getReservationCode()));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Trạng thái đặt phòng", status));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Nhận phòng", formatStayTime(reservation.getCheckIn())));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Trả phòng", formatStayTime(reservation.getCheckOut())));
+        reservation.getRoomTypes().forEach(line -> details.add(new HotelEmailTemplateRenderer.DetailRow(
+                "Hạng phòng", line.getRoomType().getTypeName() + " × " + line.getQuantity())));
+        if (amount != null) details.add(new HotelEmailTemplateRenderer.DetailRow("Số tiền",
+                NumberFormat.getCurrencyInstance(Locale.forLanguageTag("vi-VN")).format(amount)));
+        return queued(to, subject + " · " + reservation.getReservationCode(), templateRenderer.bookingNotice(
+                subject, reservation.getCustomerProfile().getFullName(), body, details, button,
+                normalizedFrontendBaseUrl() + path), "booking_notice");
     }
 
     public QueuedEmail prepareAuditAlert(String to, String subject, String body) {

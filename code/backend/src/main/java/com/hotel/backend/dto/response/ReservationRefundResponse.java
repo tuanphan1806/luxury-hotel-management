@@ -1,8 +1,8 @@
 package com.hotel.backend.dto.response;
 
 import com.hotel.backend.constant.RefundChannel;
-import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.constant.RefundCompletionMethod;
+import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.entity.PaymentRefund;
 import lombok.Builder;
 import lombok.Data;
@@ -13,11 +13,18 @@ import java.time.LocalDateTime;
 @Data
 @Builder
 public class ReservationRefundResponse {
-    private RefundChannel channel;
-    private RefundStatus status;
+    private String refundId;
+    private String refundCode;
     private RefundCompletionMethod completionMethod;
+    private RefundChannel channel;
+    private String bankSummary;
+    private boolean recipientLocked;
+    private boolean needsPayoutReview;
+    private boolean verifiedUnpaid;
+    private RefundStatus status;
     private boolean awaitingStaffConfirmation;
     private Long amount;
+    private long disbursedAmount;
     private LocalDateTime requestedAt;
     private LocalDateTime completedAt;
     private LocalDateTime transferredAt;
@@ -25,17 +32,28 @@ public class ReservationRefundResponse {
     private String proofContentType;
 
     public static ReservationRefundResponse from(PaymentRefund refund) {
-        var receipt = refund.getStatus() == RefundStatus.SUCCEEDED ? refund.getProofAsset() : null;
+        boolean completed = refund.getStatus() == RefundStatus.SUCCEEDED;
+        var receipt = completed ? refund.getProofAsset() : null;
         return ReservationRefundResponse.builder()
+                .refundId(refund.getId())
+                .refundCode(refund.getRefundCode())
+                .recipientLocked(refund.isRecipientLocked())
+                .needsPayoutReview((refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
+                        && refund.getNoPayoutVerifiedAt() == null && (refund.isPayoutReconciliationRequired() || refund.getPayoutStartedAt() != null || refund.isManualFallbackOpen()
+                        || refund.getProofAsset() != null || refund.getStatus() == RefundStatus.FAILED || refund.getStatus() == RefundStatus.PROCESSING || refund.getStatus() == RefundStatus.MANUAL_REVIEW))
+                .verifiedUnpaid(refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
+                .bankSummary(refund.getRecipient() == null ? null
+                        : refund.getRecipient().getBankName() + " ****" + refund.getRecipient().getAccountNumberLast4())
+                .completionMethod(refund.getCompletionMethod())
                 .channel(refund.getChannel())
                 .status(refund.getStatus())
-                .completionMethod(refund.getCompletionMethod())
                 .awaitingStaffConfirmation(refund.isAwaitingStaffConfirmation())
                 .amount(refund.getAmount())
+                .disbursedAmount(refund.disbursedAmount())
                 .requestedAt(refund.getRequestedAt())
                 .completedAt(refund.getCompletedAt())
                 .transferredAt(refund.getManualTransferredAt())
-                .proofImageUrl(receipt != null ? receipt.getUrl() : null)
+                .proofImageUrl(receipt != null ? receipt.receiptPath() : null)
                 .proofContentType(receipt != null ? receipt.getContentType() : null)
                 .build();
     }

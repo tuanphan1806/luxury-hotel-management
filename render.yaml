@@ -150,6 +150,8 @@ services:
         sync: false
       - key: BREVO_API_KEY
         sync: false
+      - key: BREVO_WEBHOOK_SECRET
+        sync: false
       - key: VERIFICATION_SENDGRID_FROM_EMAIL
         sync: false
       - key: VERIFICATION_SENDGRID_TEMPLATE_ID

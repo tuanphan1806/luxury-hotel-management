@@ -18,6 +18,11 @@ public interface AuditNotificationOutboxRepository
         extends JpaRepository<AuditNotificationOutbox, Long> {
 
     boolean existsByReservationId(Long reservationId);
+    boolean existsByReservationIdAndNotificationType(Long reservationId, String notificationType);
+    boolean existsByBusinessKey(String businessKey);
+    @Query("SELECT o.reservationId FROM AuditNotificationOutbox o WHERE o.id = :id AND o.cancellationId IS NOT NULL")
+    Optional<Long> findCancellationBookingId(@Param("id") Long id);
+    List<AuditNotificationOutbox> findByReservationIdOrderByIdDesc(Long reservationId);
     boolean existsByStatusIn(Collection<AuditNotificationStatus> statuses);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)

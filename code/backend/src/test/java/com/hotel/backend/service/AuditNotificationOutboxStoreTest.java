@@ -26,7 +26,7 @@ class AuditNotificationOutboxStoreTest {
 
     @BeforeEach void setup() {
         store = new AuditNotificationOutboxStore(repository, emails, codec,
-                new com.hotel.backend.scheduled.MaintenancePollGate(true, 900000));
+                new com.hotel.backend.scheduled.MaintenancePollGate(true, 900000), mock(BookingNoticeService.class));
         row = AuditNotificationOutbox.builder().id(1L).attempts(0).recipientEmail("guest@example.com")
                 .reservationId(7L).encryptedMessage("encrypted").nextAttemptAtUtc(Instant.now().minusSeconds(1)).build();
         when(repository.findByIdForUpdate(1L)).thenReturn(Optional.of(row));

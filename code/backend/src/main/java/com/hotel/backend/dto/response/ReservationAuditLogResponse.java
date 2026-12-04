@@ -10,6 +10,8 @@ import lombok.Builder;
 import lombok.Data;
 
 import java.time.Instant;
+import java.util.function.Function;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 @Data
 @Builder
@@ -34,6 +36,10 @@ public class ReservationAuditLogResponse {
     private Instant occurredAtUtc;
 
     public static ReservationAuditLogResponse from(ReservationAuditLog log) {
+        return from(log, url -> null);
+    }
+
+    public static ReservationAuditLogResponse from(ReservationAuditLog log, Function<String, Long> legacyReceiptId) {
         ReservationAuditAction action = log.getAction();
         return ReservationAuditLogResponse.builder()
                 .id(log.getId())
@@ -45,9 +51,9 @@ public class ReservationAuditLogResponse {
                 .actionCode(log.getActionCode())
                 .actorName(log.getActorName()).actorRole(log.getActorRole())
                 .details(log.getDetails())
-                .oldValue(log.getOldValueJson())
-                .newValue(log.getNewValueJson())
-                .detail(log.getDetailJson())
+                .oldValue(protectedReceipt(log.getOldValueJson(), legacyReceiptId))
+                .newValue(protectedReceipt(log.getNewValueJson(), legacyReceiptId))
+                .detail(protectedReceipt(log.getDetailJson(), legacyReceiptId))
                 // Old append-only rows may contain the broad category/risk
                 // assigned by an earlier release. The action is canonical, so
                 // derive presentation metadata without mutating audit history.
@@ -57,6 +63,24 @@ public class ReservationAuditLogResponse {
                 .correlationId(log.getCorrelationId())
                 .occurredAtUtc(log.getOccurredAtUtc())
                 .build();
+    }
+
+    private static JsonNode protectedReceipt(JsonNode value, Function<String, Long> legacyReceiptId) {
+        if (!(value instanceof ObjectNode object) || (!object.has("proofUrl") && !object.has("proofImageUrl"))) return value;
+        var safe = object.deepCopy();
+        String url = safe.path("proofUrl").asText(safe.path("proofImageUrl").asText(""));
+        safe.remove("proofUrl");
+        safe.remove("proofImageUrl");
+        long id = safe.path("proofAssetId").asLong(0);
+        if (id <= 0 && !url.isBlank()) {
+            Long resolved = legacyReceiptId.apply(url);
+            if (resolved != null) id = resolved;
+        }
+        if (id > 0) {
+            safe.put("proofAssetId", id);
+            safe.put("proofUrl", "/api/refund-proofs/" + id);
+        }
+        return safe;
     }
 
     private static AuditScope scopeFromCategory(AuditCategory category) {

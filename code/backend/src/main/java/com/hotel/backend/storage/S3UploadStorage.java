@@ -113,6 +113,16 @@ public class S3UploadStorage implements UploadStorage {
         }
     }
 
+    @Override
+    public byte[] readLegacyReceipt(String key) throws IOException {
+        if (!validateRelativeKey(key).startsWith(keyPrefix + "refund_proofs/")) throw new IOException("Invalid receipt reference");
+        try {
+            return client.getObjectAsBytes(b -> b.bucket(bucket).key(key)).asByteArray();
+        } catch (S3Exception e) {
+            throw new IOException("Legacy receipt unavailable");
+        }
+    }
+
     @PreDestroy
     public void close() {
         client.close();

@@ -4,9 +4,9 @@
 
 - Kênh thanh toán online hiện hành là SePay/VietQR. Giao diện khách và nhân viên
   chỉ hiển thị tên phương thức là **QR** hoặc **chuyển khoản ngân hàng**.
-- Reservation chỉ được chuyển sang trạng thái cuối sau khi mọi nghĩa vụ hoàn tiền
-  liên quan đã có `PaymentRefund.status = SUCCEEDED`. Đóng modal hoặc tạo refund
-  `PENDING` không được chốt reservation.
+- Đơn đang chờ hủy chuyển sang **Đã hủy** sau khi hoàn xong khoản hủy và
+  giải quyết hết các khoản hoàn còn chờ trên đơn. Khi khách chỉ nhận lại tiền
+  chuyển thừa, đặt phòng tiếp tục ở trạng thái hiện tại.
 - Mọi phương thức hoàn tiền đi qua một điểm hoàn tất duy nhất trong
   `PaymentRefundService`; không endpoint nào được cập nhật thẳng reservation.
 - Refund phải đúng toàn bộ `expected_amount`. Không chấp nhận hoàn thiếu, hoàn
@@ -35,13 +35,19 @@ chuyển các hàng QR đang ở trạng thái đó sang `REQUESTED`.
 
 ## Fallback khi thiếu webhook
 
-- Sau `SEPAY_REFUND_WEBHOOK_TIMEOUT_MINUTES` (mặc định 45 phút), staff/admin có
-  thể xác nhận thủ công. Admin có thể mở fallback sớm bằng endpoint riêng nhưng
-  thao tác mở không hoàn tất refund.
-- Xác nhận thủ công bắt buộc chọn lý do. Ảnh minh chứng là tùy chọn; không có
-  trường nhập mã giao dịch ngân hàng bằng tay.
-- Fallback vẫn gọi đúng điểm hoàn tất chung: refund sang `SUCCEEDED`, ledger được
-  cập nhật và reservation chỉ được finalize trong cùng transaction đó.
+- Admin ghi lý do để mở xử lý dự phòng. **Quay lại QR** mở đúng mã của khoản
+  hoàn còn chờ, kể cả khi đã điền thời điểm chuyển hoặc tải ảnh. Biên lai nháp
+  được giữ để dùng tiếp khi mở lại dự phòng.
+- Để xác nhận thủ công, người xử lý đối chiếu tài khoản, số tiền và mã hoàn,
+  nhập thời điểm chuyển và gắn ảnh biên lai. Admin có thể thay ảnh nháp.
+- Xác nhận ghi chi một lần và lưu ảnh tại thời điểm xác nhận trong lịch sử
+  hoạt động của đơn. Mỗi lần sửa biên lai sau đó yêu cầu quyền admin và lý do.
+  Lịch sử giữ ảnh cũ, ảnh mới, người thao tác và thời điểm. Đổi ảnh chỉ cập nhật chứng từ.
+- Webhook khớp mã hoàn và số tiền trong lúc đang mở dự phòng sẽ chốt khoản hoàn
+  qua SePay. Nếu admin đã xác nhận thủ công, giao dịch khớp đầu tiên bổ sung
+  tham chiếu ngân hàng vào hồ sơ và lịch sử. Cả hai luồng dùng chung khóa của
+  khoản hoàn và chỉ ghi một bút toán chi. Giao dịch khác dùng lại mã sau khi
+  đã đối chiếu được đưa vào hàng chờ kiểm tra.
 
 ## Hoàn tiền mặt
 

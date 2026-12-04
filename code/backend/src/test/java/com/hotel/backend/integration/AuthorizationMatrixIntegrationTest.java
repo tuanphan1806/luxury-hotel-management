@@ -26,6 +26,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -55,6 +56,22 @@ class AuthorizationMatrixIntegrationTest {
         adminToken = tokenFor(createUser(UserType.ADMIN), UserType.ADMIN);
         staffToken = tokenFor(createUser(UserType.STAFF), UserType.STAFF);
         customerToken = tokenFor(createUser(UserType.CUSTOMER), UserType.CUSTOMER);
+    }
+
+    @Test
+    void fullRoomTypeCatalogRequiresAnAuthenticatedAdmin() throws Exception {
+        String catalog = "/api/room-types/admin";
+        mockMvc.perform(get(catalog).header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray());
+        for (String token : List.of(staffToken, customerToken)) {
+            mockMvc.perform(get(catalog).header("Authorization", bearer(token)))
+                    .andExpect(status().isForbidden());
+        }
+        mockMvc.perform(get(catalog)).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/room-types"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray());
     }
 
     /** STAFF chỉ xem cấu hình phòng, không được xóa phòng thuộc management. */

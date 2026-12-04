@@ -24,7 +24,7 @@ class FileStorageServiceTest {
 
     private final CapturingStorage storage = new CapturingStorage();
     private final FileStorageService service = new FileStorageService(
-            storage,
+            storage, org.mockito.Mockito.mock(com.hotel.backend.repository.RefundProofContentRepository.class),
             5 * 1024 * 1024,
             6000,
             6000,
@@ -110,7 +110,7 @@ class FileStorageServiceTest {
     @Test
     void rejectsDecodedImageAbovePixelPolicy() throws IOException {
         byte[] png = createImage("png", 20, 20);
-        FileStorageService strict = new FileStorageService(storage, 5 * 1024 * 1024, 100, 100, 300);
+        FileStorageService strict = new FileStorageService(storage, org.mockito.Mockito.mock(com.hotel.backend.repository.RefundProofContentRepository.class), 5 * 1024 * 1024, 100, 100, 300);
 
         ValidationException error = assertThrows(ValidationException.class, () -> strict.store(
                 new MockMultipartFile("file", "large-pixels.png", "image/png", png),

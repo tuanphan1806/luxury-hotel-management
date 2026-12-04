@@ -9,6 +9,7 @@ import { apiClient, authSession } from "@/lib/api";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import RefundRecipientForm, {
+  savedRecipientFields,
   type RefundDestinationStatus,
   type RefundRoute,
 } from "@/components/refunds/RefundRecipientForm";
@@ -51,6 +52,7 @@ interface Booking {
   inHouseGuestCount: number;
   createdAt: string;
   cancellationReason?: string;
+  rejectedByStaff?: boolean;
   cancellationRefundPending?: boolean;
   refundableAmount?: number;
   refundRoute?: RefundRoute;
@@ -136,6 +138,7 @@ interface ApiReservation {
   inHouseGuestCount?: number;
   createdAt: string;
   cancellationReason?: string;
+  rejectedByStaff?: boolean;
   cancellationRefundPending?: boolean;
   refundableAmount?: number;
   refundRoute?: RefundRoute;
@@ -279,6 +282,7 @@ export default function MyBookingsPage() {
             inHouseGuestCount: r.inHouseGuestCount ?? r.guestCount ?? 1,
             createdAt: r.createdAt,
             cancellationReason: r.cancellationReason,
+            rejectedByStaff: r.rejectedByStaff,
             cancellationRefundPending: Boolean(r.cancellationRefundPending),
             refundableAmount: Number(r.refundableAmount || 0),
             refundRoute,
@@ -356,10 +360,11 @@ export default function MyBookingsPage() {
       setCancelError(localize("Vui lòng nhập chi tiết lý do hủy.", "Please provide cancellation details."));
       return;
     }
-    if (!/^[A-Z0-9]{2,20}$/.test(cancelBankCode.trim().toUpperCase())
+    const hasBank = Boolean(cancelBankCode || cancelAccountNumber || cancelAccountHolder);
+    if (hasBank && (!/^[A-Z0-9]{2,20}$/.test(cancelBankCode.trim().toUpperCase())
       || cancelBankName.trim().length < 2
       || !/^\d{6,24}$/.test(cancelAccountNumber)
-      || cancelAccountHolder.trim().length < 2) {
+      || cancelAccountHolder.trim().length < 2)) {
       setCancelError(localize("Vui lòng nhập đầy đủ và đúng thông tin tài khoản nhận hoàn tiền.", "Please enter valid refund bank-account details."));
       return;
     }
@@ -370,12 +375,12 @@ export default function MyBookingsPage() {
     try {
       await apiClient.patch(`/api/reservations/cancel/${selectedBookingForCancel.id}`, {
         cancellationReason: `${cancelReasonCategory}${cancelReasonText.trim() ? `: ${cancelReasonText.trim()}` : ""}`,
-        refundRecipient: {
+        refundRecipient: hasBank ? {
           bankCode: cancelBankCode.trim().toUpperCase(),
           bankName: cancelBankName.trim(),
           accountNumber: cancelAccountNumber,
           accountHolderName: cancelAccountHolder.trim().toLocaleUpperCase("vi-VN"),
-        },
+        } : undefined,
       }, {
         headers: { "Idempotency-Key": getOrCreateIdempotencyKey(operationScope) },
       });
@@ -727,13 +732,15 @@ export default function MyBookingsPage() {
                         {booking.roomName}
                       </h3>
                       <span className={`text-[10px] font-bold px-3 py-1 rounded-full ${getStatusBadgeStyle(booking.status)}`}>
-                        {getStatusLabel(booking.status)}
+                        {booking.rejectedByStaff ? localize("Đã từ chối", "Declined") : getStatusLabel(booking.status)}
                       </span>
                       {isCancellationRefundPending && (
                         <span className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-900">
                           {booking.refundRoute === "CASH_AT_COUNTER"
                             ? localize("Chờ giao tiền hoàn", "Awaiting cash handover")
-                            : localize("Chờ thông tin hoàn QR", "Awaiting QR refund details")}
+                            : booking.refundDestinationStatus === "REQUIRED"
+                              ? localize("Chờ tài khoản nhận hoàn", "Awaiting refund account")
+                              : localize("Đã nhận tài khoản hoàn tiền", "Refund account received")}
                         </span>
                       )}
                     </div>
@@ -777,13 +784,15 @@ export default function MyBookingsPage() {
                           <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" role="status">
                             <p className="font-bold">{booking.refundRoute === "CASH_AT_COUNTER"
                               ? localize("Khách sạn đang xử lý hoàn tiền mặt", "The hotel is processing a cash refund")
-                              : localize("Khách sạn đang chờ thông tin tài khoản nhận hoàn tiền", "The hotel is waiting for your refund bank details")}</p>
+                              : booking.refundDestinationStatus === "REQUIRED"
+                                ? localize("Khách sạn đang chờ thông tin tài khoản nhận hoàn tiền", "The hotel is waiting for your refund bank details")
+                                : localize("Khách sạn đã nhận thông tin tài khoản", "The hotel has received your refund account details")}</p>
                             <p className="mt-1 leading-6">
                               {booking.refundRoute === "CASH_AT_COUNTER"
-                                ? localize("Đơn giữ nguyên trạng thái cho đến khi nhân viên giao tiền và xác nhận hoàn tất.", "The reservation keeps its status until staff hands over the cash and confirms completion.")
+                                ? localize("Nhân viên sẽ xác nhận khoản hoàn sau khi giao tiền cho bạn.", "Staff will confirm the refund after handing you the cash.")
                                 : booking.refundDestinationStatus === "REQUIRED"
                                 ? localize("Vui lòng cung cấp ngân hàng, số tài khoản và họ tên chủ tài khoản để khách sạn tiếp tục hoàn qua QR.", "Provide the bank, account number, and account holder name so the hotel can continue the QR refund.")
-                                : localize("Thông tin nhận tiền đã được gửi; khách sạn đang chuyển khoản và chờ ngân hàng xác nhận.", "Your payout details were submitted; the hotel is transferring the refund and awaiting bank confirmation.")}
+                                : localize("Bạn có thể theo dõi tình trạng từng khoản hoàn bên dưới.", "You can follow each refund below.")}
                             </p>
                           </div>
                         )}
@@ -921,15 +930,12 @@ export default function MyBookingsPage() {
                         {(booking.refundRoute === "MANUAL_BANK_TRANSFER" || booking.refundRoute === "MIXED") && (
                           <RefundRecipientForm
                             reservationId={booking.id}
+                            refunds={booking.refunds}
                             route={booking.refundRoute}
                             status={booking.refundDestinationStatus}
                             bankSummary={booking.refundBankSummary}
                             onSaved={(recipient) => setBookings((current) => current.map((item) => item.id === booking.id
-                              ? {
-                                  ...item,
-                                  refundDestinationStatus: recipient.refundDestinationStatus || "SUBMITTED",
-                                  refundBankSummary: recipient.refundBankSummary,
-                                }
+                              ? { ...item, ...savedRecipientFields(item.refunds, recipient) }
                               : item))}
                           />
                         )}
@@ -1133,9 +1139,10 @@ export default function MyBookingsPage() {
               </div>
 
               <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4" aria-labelledby="cancel-refund-account-title">
-                <h4 id="cancel-refund-account-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">{localize("Tài khoản nhận hoàn tiền", "Refund bank account")} *</h4>
+                <h4 id="cancel-refund-account-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">{localize("Tài khoản nhận hoàn tiền (có thể bổ sung sau)", "Refund bank account (optional now)")}</h4>
                 <p className="mb-3 mt-1 text-xs leading-5 text-amber-900">{localize("Khách sạn sẽ dùng thông tin này nếu nhân viên duyệt hoàn qua QR. Không cung cấp OTP, PIN hoặc mật khẩu.", "The hotel uses these details only if staff approves a QR refund. Never provide an OTP, PIN, or password.")}</p>
                 <BankAccountFields
+                  required={false}
                   disabled={isCancelling}
                   bankCode={cancelBankCode}
                   bankName={cancelBankName}

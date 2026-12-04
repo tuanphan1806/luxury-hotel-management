@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { publicApiClient } from "@/lib/api";
 import { getGuestReservationToken, saveGuestReservationToken } from "@/lib/guest-reservation-token";
 import RefundRecipientForm, {
+  savedRecipientFields,
   type RefundDestinationStatus,
   type RefundRoute,
 } from "@/components/refunds/RefundRecipientForm";
@@ -34,6 +35,7 @@ type Reservation = {
   guestCount?: number;
   status: "PAYMENT_PENDING" | "DRAFT" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
   cancellationReason?: string;
+  rejectedByStaff?: boolean;
   refundableAmount?: number;
   refundRoute?: RefundRoute;
   refundDestinationStatus?: RefundDestinationStatus;
@@ -170,10 +172,11 @@ function GuestBookingLookupContent() {
 
   const handleCancel = async () => {
     if (!reservation || !token || !canCancel) return;
-    if (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
+    const hasBank = Boolean(bankCode || accountNumber || accountHolderName);
+    if (hasBank && (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
       || bankName.trim().length < 2
       || !/^\d{6,24}$/.test(accountNumber)
-      || accountHolderName.trim().length < 2) {
+      || accountHolderName.trim().length < 2)) {
       setCancelError("Vui lòng nhập đầy đủ và đúng thông tin tài khoản nhận hoàn tiền.");
       return;
     }
@@ -185,12 +188,12 @@ function GuestBookingLookupContent() {
         `/api/reservations/cancel/${reservation.id}`,
         {
           cancellationReason: cancelReason,
-          refundRecipient: {
+          refundRecipient: hasBank ? {
             bankCode: bankCode.trim().toUpperCase(),
             bankName: bankName.trim(),
             accountNumber,
             accountHolderName: accountHolderName.trim().toLocaleUpperCase("vi-VN"),
-          },
+          } : undefined,
         },
         {
           headers: {
@@ -211,10 +214,11 @@ function GuestBookingLookupContent() {
   };
 
   const requestCancelConfirmation = () => {
-    if (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
+    const hasBank = Boolean(bankCode || accountNumber || accountHolderName);
+    if (hasBank && (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
       || bankName.trim().length < 2
       || !/^\d{6,24}$/.test(accountNumber)
-      || accountHolderName.trim().length < 2) {
+      || accountHolderName.trim().length < 2)) {
       setCancelError("Vui lòng nhập đầy đủ và đúng thông tin tài khoản nhận hoàn tiền.");
       return;
     }
@@ -251,7 +255,7 @@ function GuestBookingLookupContent() {
                   <h2 className="mt-2 font-serif text-3xl font-bold">{reservation.reservationCode}</h2>
                 </div>
                 <span className="w-fit border border-white/20 px-3 py-1 text-xs font-bold uppercase tracking-widest">
-                  {reservationStatusLabel[reservation.status]}
+                  {reservation.rejectedByStaff ? "Đã từ chối" : reservationStatusLabel[reservation.status]}
                 </span>
               </div>
 
@@ -297,7 +301,7 @@ function GuestBookingLookupContent() {
               <p className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm font-medium text-violet-800">Yêu cầu hủy đang chờ khách sạn duyệt.</p>
             ) : reservation.status === "CANCELLED" ? (
               <div className="border border-rose-200 bg-rose-50 p-5 text-sm font-semibold text-rose-800">
-                Đặt phòng đã hủy. {reservation.cancellationReason || ""}
+                {reservation.rejectedByStaff ? "Khách sạn đã từ chối đặt phòng." : "Đặt phòng đã hủy."} {reservation.cancellationReason || ""}
               </div>
             ) : canCancel ? (
               <div className="space-y-4 border border-[#0F2A43]/10 bg-white p-6 shadow-sm">
@@ -312,9 +316,10 @@ function GuestBookingLookupContent() {
                   />
                 </label>
                 <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4" aria-labelledby="guest-cancel-refund-title">
-                  <h3 id="guest-cancel-refund-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">Tài khoản nhận hoàn tiền *</h3>
+                  <h3 id="guest-cancel-refund-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">Tài khoản nhận hoàn tiền (có thể bổ sung sau)</h3>
                   <p className="mb-3 mt-1 text-xs leading-5 text-amber-900">Thông tin được dùng nếu khách sạn duyệt hoàn qua QR. Không cung cấp OTP, PIN hoặc mật khẩu.</p>
                   <BankAccountFields
+                    required={false}
                     disabled={isCancelling}
                     bankCode={bankCode}
                     bankName={bankName}
@@ -346,7 +351,7 @@ function GuestBookingLookupContent() {
               </div>
             )}
 
-            <RefundProgressCard refunds={reservation.refunds} />
+            <RefundProgressCard refunds={reservation.refunds} guestToken={token} />
 
             {reservation.refundRoute === "MIXED" && (
               <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-900">
@@ -358,14 +363,14 @@ function GuestBookingLookupContent() {
             {(reservation.refundRoute === "MANUAL_BANK_TRANSFER" || reservation.refundRoute === "MIXED") && (
               <RefundRecipientForm
                 reservationId={reservation.id}
+                refunds={reservation.refunds}
                 route={reservation.refundRoute}
                 status={reservation.refundDestinationStatus}
                 bankSummary={reservation.refundBankSummary}
                 guestToken={token}
                 onSaved={(recipient) => setReservation((current) => current ? {
                   ...current,
-                  refundDestinationStatus: recipient.refundDestinationStatus || "SUBMITTED",
-                  refundBankSummary: recipient.refundBankSummary,
+                  ...savedRecipientFields(current.refunds, recipient),
                 } : current)}
               />
             )}

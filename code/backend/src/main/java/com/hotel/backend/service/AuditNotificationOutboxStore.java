@@ -29,13 +29,16 @@ public class AuditNotificationOutboxStore {
     private final EmailOutboxCodec codec;
     private final com.hotel.backend.scheduled.MaintenancePollGate pollGate;
 
+    private final BookingNoticeService bookingNotices;
+
     @Transactional(propagation = Propagation.MANDATORY)
     public void enqueueBooking(GuestBookingCreatedEvent event) {
         // The reservation aggregate is locked by the publisher; DB uniqueness is the final guard.
-        if (repository.existsByReservationId(event.reservationId())) return;
+        String key = "booking:" + event.reservationId();
+        if (repository.existsByReservationIdAndNotificationType(event.reservationId(), "BOOKING_CONFIRMATION")) return;
         Instant now = Instant.now();
         repository.save(AuditNotificationOutbox.builder()
-                .reservationId(event.reservationId()).notificationType("BOOKING_CONFIRMATION")
+                .reservationId(event.reservationId()).businessKey(key).notificationType("BOOKING_CONFIRMATION")
                 .recipientEmail(event.email()).payloadJson(JsonNodeFactory.instance.objectNode())
                 .encryptedMessage(codec.encode(emailService.prepareGuestBooking(
                         event.email(), event.reservationId(), event.guestToken())))
@@ -66,10 +69,15 @@ public class AuditNotificationOutboxStore {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public Delivery claim(Long id) {
-        AuditNotificationOutbox row = repository.findByIdForUpdate(id).orElse(null);
+        AuditNotificationOutbox row = lockDelivery(id);
         Instant now = Instant.now();
         if (row == null || !EnumSet.of(AuditNotificationStatus.PENDING, AuditNotificationStatus.FAILED)
                 .contains(row.getStatus()) || row.getNextAttemptAtUtc().isAfter(now)) return null;
+        if (row.getCancellationId() != null && !bookingNotices.isRelevant(row)) {
+            row.setStatus(AuditNotificationStatus.SUPERSEDED);
+            row.setUpdatedAtUtc(now);
+            return null;
+        }
         if (row.getAttempts() >= MAX_ATTEMPTS) {
             stop(row, row.isAcceptanceUncertain(), "Email attempt limit reached", now);
             return null;
@@ -122,6 +130,7 @@ public class AuditNotificationOutboxStore {
         row.setLastError(receipt.deduplicated() ? "Provider confirmed duplicate key; original message id unavailable" : null);
         row.setUpdatedAtUtc(now);
         repository.save(row);
+        if (row.getCancellationId() != null) bookingNotices.recordDelivery(row);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -149,7 +158,7 @@ public class AuditNotificationOutboxStore {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void requeueStuck(Long id, long stuckMinutes) {
-        AuditNotificationOutbox row = repository.findByIdForUpdate(id).orElse(null);
+        AuditNotificationOutbox row = lockDelivery(id);
         Instant now = Instant.now();
         if (row == null || row.getStatus() != AuditNotificationStatus.PROCESSING
                 || row.getLastAttemptAtUtc() == null
@@ -166,8 +175,13 @@ public class AuditNotificationOutboxStore {
         repository.save(row);
     }
 
+    private AuditNotificationOutbox lockDelivery(Long id) {
+        bookingNotices.lockBookingForDelivery(id);
+        return repository.findByIdForUpdate(id).orElse(null);
+    }
+
     private AuditNotificationOutbox processing(Delivery delivery) {
-        AuditNotificationOutbox row = repository.findByIdForUpdate(delivery.id()).orElse(null);
+        AuditNotificationOutbox row = lockDelivery(delivery.id());
         return row != null && row.getStatus() == AuditNotificationStatus.PROCESSING
                 && row.getAttempts() == delivery.attempt() ? row : null;
     }
@@ -186,6 +200,7 @@ public class AuditNotificationOutboxStore {
         row.setLastError(reason);
         row.setUpdatedAtUtc(now);
         repository.save(row);
+        if (row.getCancellationId() != null) bookingNotices.recordDelivery(row);
     }
 
     public record Delivery(Long id, int attempt, String key, boolean previouslyUncertain,

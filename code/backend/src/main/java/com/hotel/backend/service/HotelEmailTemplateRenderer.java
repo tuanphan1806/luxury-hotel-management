@@ -127,6 +127,12 @@ public class HotelEmailTemplateRenderer {
                 Tone.SUCCESS));
     }
 
+    public RenderedEmail bookingNotice(String subject, String guestName, String body, List<DetailRow> details,
+            String button, String url) {
+        return render(new EmailView(subject, "THÔNG TIN ĐẶT PHÒNG", subject, greeting(guestName), paragraphs(body),
+                details, button, url, "Vui lòng giữ riêng liên kết này. Khách sạn không yêu cầu cung cấp OTP hoặc gửi số tài khoản qua email.", Tone.GOLD));
+    }
+
     public RenderedEmail auditAlert(String body) {
         return render(new EmailView(
                 "Hệ thống vừa ghi nhận một thao tác cần kiểm tra",

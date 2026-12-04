@@ -19,7 +19,9 @@ type Braces = {
 const braces = micromatch('braces') as Braces;
 const depthError = 'Nesting depth exceeds safety limit (100)';
 
-describe('braces depth guard regression', () => {
+// GHSA-vfj7-8cjw-p6xm was withdrawn on 2026-10-23. The audit exception
+// and its review deadline are retired; retain the behavioral depth guards.
+describe('braces nesting-depth hardening', () => {
   const nested = '{'.repeat(4096) + 'a,b' + '}'.repeat(4096);
 
   it.each(['parse', 'compile', 'expand', 'stringify'] as const)(
