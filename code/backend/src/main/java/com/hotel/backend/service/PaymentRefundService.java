@@ -111,6 +111,7 @@ public class PaymentRefundService {
             RefundSourceType.CHECKOUT_OVERPAYMENT);
 
     private final PaymentRefundRepository refundRepository;
+    private final BookingNoticeResends noticeResends;
     private final PaymentProviderEventRepository bankEvents;
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
@@ -876,6 +877,7 @@ public class PaymentRefundService {
                 ? refund.getPaymentTransaction().getReservation() : null;
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund);
         boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit;
+        boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
                 .refundVersion(refund.getVersion())
@@ -890,7 +892,10 @@ public class PaymentRefundService {
                         ? refund.getStatus().canonicalName() : null)
                 .payoutReconciliationRequired(reconcile)
                 .payoutStartedAt(refund.getPayoutStartedAt())
-                .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection() && !bankReportedDebit)
+                .bankDebitReported(bankReportedDebit)
+                .waitingForRecipientCorrection(waitingForCorrection)
+                .correctionEmail(waitingForCorrection && refundReservation != null
+                        ? noticeResends.currentCorrection(refundReservation.getId(), refund) : null)
                 .canRequestRecipientCorrection(refundReservation != null && refund.canRequestRecipientCorrection() && !bankReportedDebit)
                 .recipientCorrectionUnderReview((refund.getRecipientCorrectionRequestedAt() != null && reconcile)
                         || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && bankReportedDebit))

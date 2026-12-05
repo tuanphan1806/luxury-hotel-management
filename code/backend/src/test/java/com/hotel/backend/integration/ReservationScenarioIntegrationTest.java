@@ -788,6 +788,9 @@ class ReservationScenarioIntegrationTest {
         var original = paymentRefundService.getManualDetails(refundId);
         var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), "staff");
         assertNotNull(started.getRefundQrCodeUrl());
+        var caseFile = recovery.details(id);
+        assertTrue(caseFile.payoutStatuses().get(refundId).contains("Đang chờ ngân hàng xác nhận."));
+        assertNotNull(caseFile.blocker());
         assertThrows(AppException.class, () -> bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), false, null));
         var result = bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), true, "Đã kiểm tra ngân hàng.");
         bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), true, "Đã kiểm tra ngân hàng.");
@@ -797,12 +800,15 @@ class ReservationScenarioIntegrationTest {
         assertFalse(result.mailNeedsAttention());
         assertNotNull(rows.get(0).getEncryptedMessage());
         long notice = rows.get(0).getId();
+        assertEquals(notice, result.correctionEmail().noticeId());
+        assertFalse(result.correctionEmail().canResendNow());
         assertTrue(emailCodec.decode(rows.get(0).getEncryptedMessage()).plainText().contains("/booking/notice?id=" + notice));
         assertTrue(bookingNotices.view(notice, owner, null).correctionRequested());
         assertTrue(bookingNotices.view(notice, owner, null).canEdit());
         assertThrows(AppException.class, () -> bookingNotices.view(notice, customer(), null));
         var waiting = paymentRefundService.getManualDetails(refundId);
         assertTrue(waiting.isWaitingForRecipientCorrection());
+        assertEquals(notice, waiting.getCorrectionEmail().noticeId());
         assertNull(waiting.getRefundQrCodeUrl());
         assertFalse(waiting.isPayoutStartRequired());
         assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, waiting.getRefundVersion(), "staff"));
@@ -817,6 +823,7 @@ class ReservationScenarioIntegrationTest {
         assertFalse(bookingNotices.isRelevant(rows.get(0)));
         assertTrue(bookingNotices.view(notice, owner, null).recipient().getAccountNumberMasked().endsWith("0321"));
         var updated = paymentRefundService.getManualDetails(refundId);
+        assertNull(updated.getCorrectionEmail());
         assertThrows(AppException.class, () -> bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), true, ""));
         assertFalse(updated.isWaitingForRecipientCorrection());
         assertTrue(updated.isPayoutStartRequired());
@@ -889,6 +896,8 @@ class ReservationScenarioIntegrationTest {
         var review = paymentRefundService.getManualDetails(refund.getId());
         assertTrue(review.isRecipientCorrectionUnderReview());
         assertFalse(review.isWaitingForRecipientCorrection());
+        assertNull(review.getCorrectionEmail());
+        assertTrue(review.isBankDebitReported());
         assertFalse(review.isCanRequestRecipientCorrection());
         assertTrue(review.isPayoutReconciliationRequired());
         assertNull(review.getRefundQrCodeUrl());
@@ -900,6 +909,56 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class, () -> refundRecipientService.submitForRefund(refund.getId(), account, owner, null));
         assertNull(paymentRefundService.recordSePayOutgoing(refund.getId(), outgoingFor(refund), refund.getAmount()));
         assertEquals(0L, paymentRefundRepository.findById(refund.getId()).orElseThrow().disbursedAmount());
+    }
+
+    @Test
+    void qrShowsTheActualEmailOutcomeAndEnforcesTheSameResendTimeAsTheCommand() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long bookingId = booking.getId();
+        reservationService.cancelByStaff(bookingId, cancellation("Kiểm tra email", true));
+        var refund = paymentRefundRepository.findByReservationId(bookingId).get(0);
+        String refundId = refund.getId();
+        refundRecipientService.submitForRefund(refundId, cancellation("Tài khoản thử", true).getRefundRecipient(), owner, null);
+        reloadPersistenceContext();
+        var start = paymentRefundService.getManualDetails(refundId);
+        var email = bookingNotices.requestCorrection(bookingId, refundId, start.getRefundVersion(), true, null).correctionEmail();
+        var row = outbox.findById(email.noticeId()).orElseThrow();
+        assertEquals(AuditNotificationStatus.PENDING, email.status());
+        assertFalse(email.canResendNow());
+        assertTrue(email.resendAvailableAt().isAfter(Instant.now()));
+        String key = UUID.randomUUID().toString();
+        assertThrows(AppException.class, () -> bookingNotices.resend(bookingId, row.getId(), key));
+        var earlier = Instant.now().minusSeconds(3600);
+        paymentRefundRepository.findById(refundId).orElseThrow().setRecipientCorrectionRequestedAt(earlier.minusSeconds(1));
+        row.setCreatedAtUtc(earlier);
+        row.setStatus(AuditNotificationStatus.REVIEW_REQUIRED);
+        row.setAcceptanceUncertain(true);
+        assertNull(paymentRefundService.getManualDetails(refundId).getCorrectionEmail().resendAvailableAt());
+        assertThrows(AppException.class, () -> bookingNotices.resend(bookingId, row.getId(), key));
+        row.setStatus(AuditNotificationStatus.SENT);
+        row.setAcceptanceUncertain(false);
+        row.setDeliveryStatus("HARD_BOUNCE");
+        row.setSentAtUtc(earlier);
+        var bounced = paymentRefundService.getManualDetails(refundId).getCorrectionEmail();
+        assertEquals("HARD_BOUNCE", bounced.deliveryStatus());
+        assertTrue(bounced.canResendNow());
+        var pastStay = reservationRepository.findById(bookingId).orElseThrow();
+        pastStay.setCheckIn(LocalDateTime.now().minusDays(1));
+        pastStay.setCheckOut(LocalDateTime.now().minusHours(2));
+        var pastCase = recovery.details(bookingId);
+        assertTrue(pastCase.blocker().contains("Đã hết thời hạn"));
+        assertTrue(pastCase.payoutStatuses().get(refundId).contains("chờ khách sửa tài khoản"));
+        bookingNotices.resend(bookingId, row.getId(), key);
+        bookingNotices.resend(bookingId, row.getId(), key);
+        var newest = paymentRefundService.getManualDetails(refundId).getCorrectionEmail();
+        assertNotEquals(email.noticeId(), newest.noticeId());
+        assertEquals(AuditNotificationStatus.PENDING, newest.status());
+        assertFalse(newest.canResendNow());
+        assertEquals(2, outbox.findByReservationIdOrderByIdDesc(bookingId).stream()
+                .filter(n -> "REFUND_ACCOUNT_CORRECTION".equals(n.getNotificationType())).count());
     }
 
     @org.junit.jupiter.params.ParameterizedTest
