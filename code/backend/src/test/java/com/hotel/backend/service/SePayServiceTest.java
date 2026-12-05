@@ -413,8 +413,9 @@ class SePayServiceTest {
                 rawBody, null, sign(rawBody, timestamp), timestamp));
     }
 
-    @Test
-    void outgoingWebhookRecordsExactlyMatchedBankDebitOnlyOnce() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", " TK41", "TK41"})
+    void outgoingWebhookRecordsExactlyMatchedBankDebitOnlyOnce(String qrTag) {
         String refundCode = "RF0123456789ABCDEF";
         BankRefundMatch refund = mock(BankRefundMatch.class);
         when(refund.getRefundId()).thenReturn("refund-out-1");
@@ -433,7 +434,7 @@ class SePayServiceTest {
                 eq(refundCode), eq(RefundChannel.MANUAL_BANK_TRANSFER), any()))
                 .thenReturn(Optional.of(refund));
         when(paymentRefundService.recordSePayOutgoing(
-                eq("refund-out-1"), any(PaymentProviderEvent.class), eq(125_000L)))
+                eq("refund-out-1"), any(PaymentProviderEvent.class), eq(125_000L), eq("HOAN " + refundCode + qrTag)))
                 .thenReturn(PaymentRefundResponse.builder()
                         .refundId("refund-out-1")
                         .status(RefundStatus.SUCCEEDED)
@@ -441,16 +442,16 @@ class SePayServiceTest {
                         .build());
 
         Map<String, Object> first = sePayService.handleWebhook(
-                outgoingWebhookPayload(99001L, refundCode, 125_000L));
+                outgoingWebhookPayload(99001L, refundCode + qrTag, 125_000L));
         Map<String, Object> replay = sePayService.handleWebhook(
-                outgoingWebhookPayload(99001L, refundCode, 125_000L));
+                outgoingWebhookPayload(99001L, refundCode + qrTag, 125_000L));
 
         assertEquals("outgoing_refund_bank_confirmed", first.get("message"));
         assertEquals("already_processed", replay.get("message"));
         assertEquals(PaymentProviderEventStatus.PROCESSED, recordedEvent.get().getStatus());
         assertEquals(refundCode, recordedEvent.get().getPaymentCode());
         verify(paymentRefundService, times(1)).recordSePayOutgoing(
-                eq("refund-out-1"), any(PaymentProviderEvent.class), eq(125_000L));
+                eq("refund-out-1"), any(PaymentProviderEvent.class), eq(125_000L), eq("HOAN " + refundCode + qrTag));
     }
 
     @Test
@@ -461,7 +462,7 @@ class SePayServiceTest {
         var outcome = sePayService.handleWebhook(outgoingWebhookPayload(99124L, memo, 35_000L));
         assertEquals("outgoing_refund_review_required", outcome.get("message"));
         verify(refundRepository, never()).findBankRefundForDebit(any(), any(), any());
-        verify(paymentRefundService, never()).recordSePayOutgoing(any(), any(), anyLong());
+        verify(paymentRefundService, never()).recordSePayOutgoing(any(), any(), anyLong(), any());
     }
 
     @Test
@@ -469,6 +470,7 @@ class SePayServiceTest {
         String refundCode = "RFABCDEF0123456789";
         BankRefundMatch refund = mock(BankRefundMatch.class);
         when(refund.getExpectedAmount()).thenReturn(200_000L);
+        when(refund.getRefundId()).thenReturn("mismatched-refund");
         AtomicReference<PaymentProviderEvent> recordedEvent = new AtomicReference<>();
         when(providerEventRepository.save(any(PaymentProviderEvent.class)))
                 .thenAnswer(invocation -> {
@@ -485,8 +487,9 @@ class SePayServiceTest {
 
         assertEquals("outgoing_refund_amount_mismatch_review_required", result.get("message"));
         assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, recordedEvent.get().getStatus());
+        verify(paymentRefundService).holdRecipientCorrectionForMismatchedDebit("mismatched-refund");
         verify(paymentRefundService, never()).recordSePayOutgoing(
-                any(String.class), any(PaymentProviderEvent.class), anyLong());
+                any(String.class), any(PaymentProviderEvent.class), anyLong(), any());
     }
 
     @Test

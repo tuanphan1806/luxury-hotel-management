@@ -8,6 +8,10 @@ import { useLanguage } from "@/components/i18n/LanguageProvider";
 export type CustomerRefund = {
   refundId?: string;
   refundCode?: string;
+  refundVersion?: number;
+  canRequestRecipientCorrection?: boolean;
+  waitingForRecipientCorrection?: boolean;
+  payoutReconciliationRequired?: boolean;
   bankSummary?: string;
   recipientLocked?: boolean;
   needsPayoutReview?: boolean;
@@ -47,6 +51,10 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
     if (status === "SUCCEEDED") return {
       label: localize("Đã hoàn tiền", "Refund completed"),
       tone: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    };
+    if (refund.waitingForRecipientCorrection) return {
+      label: localize("Chờ bạn sửa tài khoản", "Waiting for you to correct the account"),
+      tone: "border-amber-200 bg-amber-50 text-amber-900",
     };
     if (status === "REQUESTED" || status === "READY_FOR_MANUAL_TRANSFER") return {
       label: localize("Chờ hoàn tiền", "Awaiting refund"), tone: "border-sky-200 bg-sky-50 text-sky-800",

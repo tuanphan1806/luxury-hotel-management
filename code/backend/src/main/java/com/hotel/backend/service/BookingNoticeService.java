@@ -26,6 +26,7 @@ import java.util.*;
 @RequiredArgsConstructor
 @Transactional
 public class BookingNoticeService {
+    private static final String CORRECTION = "REFUND_ACCOUNT_CORRECTION";
     private static final SecureRandom RANDOM = new SecureRandom();
     private final AuditNotificationOutboxRepository outbox;
     private final ReservationRepository bookings;
@@ -47,7 +48,54 @@ public class BookingNoticeService {
             Instant sent, String error, boolean canResend) {}
     public record GuestView(long reservationId, String reservationCode, String status, String type, String refundId,
             Long amount, String refundStatus, boolean canEdit, RefundRecipientResponse recipient,
-            java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut) {}
+            java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut, boolean correctionRequested, Instant payoutStartedAt) {}
+
+    public record CorrectionResult(boolean mailNeedsAttention, Long refundVersion) {}
+
+    public CorrectionResult requestCorrection(long bookingId, String refundId, long version, boolean confirmedUnpaid, String note) {
+        var booking = bookings.findByIdForUpdate(bookingId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        var refund = refunds.findByIdForUpdate(refundId)
+                .filter(r -> refunds.findAggregateReservationId(refundId).filter(booking.getId()::equals).isPresent())
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        if (!confirmedUnpaid) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Hãy kiểm tra ngân hàng và xác nhận chưa chuyển tiền.");
+        if (refund.isWaitingForRecipientCorrection()) {
+            return new CorrectionResult(outbox.findByReservationIdOrderByIdDesc(bookingId).stream()
+                    .filter(n -> refundId.equals(n.getRefundId()) && CORRECTION.equals(n.getNotificationType()))
+                    .findFirst().map(n -> n.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE).orElse(true), refund.getVersion());
+        }
+        if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                "Thông tin đã thay đổi. Hãy mở lại khoản hoàn và kiểm tra.");
+        if (!refund.canRequestRecipientCorrection() || ledger.hasOutgoingEvidence(refund))
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn cần kiểm tra lại. Chưa thể cho khách đổi tài khoản.");
+        boolean needsEvidence = refund.isPayoutReconciliationRequired() || (refund.getPayoutStartedAt() != null && !ledger.ownsPayout(refund));
+        if (needsEvidence && (note == null || note.isBlank()))
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy ghi kết quả kiểm tra giao dịch tại ngân hàng.");
+        refund.setRecipientCorrectionRequestedAt(Instant.now());
+        refund.setPayoutStartedAt(null);
+        refund.setPayoutStartedBy(null);
+        refund.setPayoutReconciliationRequired(false);
+        refund.setStatus(RefundStatus.REQUESTED);
+        refund.setMessage("Đang chờ khách sửa tài khoản. Mã QR tạm khóa.");
+        refunds.saveAndFlush(refund);
+        audit.record(booking, "PAYMENT_REFUND", refundId, ReservationAuditAction.REFUND,
+                "Đã xác nhận chưa chuyển tiền và yêu cầu khách sửa tài khoản.", null, null,
+                Map.of("refundCode", refund.getRefundCode(), "note", note == null ? "" : note.trim()), null, null);
+        var decision = refund.getCancellationId() == null ? null : decisions.findById(refund.getCancellationId()).orElseThrow();
+        for (var old : outbox.findByReservationIdOrderByIdDesc(bookingId)) {
+            if (refundId.equals(old.getRefundId()) && accountNotice(old)
+                    && (old.getStatus() == AuditNotificationStatus.PENDING || old.getStatus() == AuditNotificationStatus.FAILED)) {
+                old.setStatus(AuditNotificationStatus.SUPERSEDED);
+                old.setUpdatedAtUtc(Instant.now());
+            }
+        }
+        var mailRow = enqueue(booking, decision, refundId, CORRECTION, "v" + version);
+        return new CorrectionResult(mailRow != null && mailRow.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE, refund.getVersion());
+    }
+
+    static boolean isBookingNotice(AuditNotificationOutbox row) {
+        return row.getCancellationId() != null || CORRECTION.equals(row.getNotificationType());
+    }
 
     @EventListener
     public void onDecision(CancellationNoticeEvent event) {
@@ -59,7 +107,7 @@ public class BookingNoticeService {
 
     void supersede(long bookingId) {
         for (var row : outbox.findByReservationIdOrderByIdDesc(bookingId)) {
-            if (row.getCancellationId() != null && (row.getStatus() == AuditNotificationStatus.PENDING
+            if (isBookingNotice(row) && (row.getStatus() == AuditNotificationStatus.PENDING
                     || row.getStatus() == AuditNotificationStatus.FAILED) && !isRelevant(row)) {
                 row.setStatus(AuditNotificationStatus.SUPERSEDED);
                 row.setUpdatedAtUtc(Instant.now());
@@ -68,6 +116,10 @@ public class BookingNoticeService {
     }
 
     public boolean isRelevant(AuditNotificationOutbox row) {
+        if (CORRECTION.equals(row.getNotificationType())) return refunds.findById(row.getRefundId())
+                .filter(r -> r.isWaitingForRecipientCorrection() && recipients.canEditRecipient(r)
+                        && !row.getCreatedAtUtc().isBefore(r.getRecipientCorrectionRequestedAt())
+                        && Objects.equals(r.getCancellationId(), row.getCancellationId())).isPresent();
         if (row.getCancellationId() == null) return false;
         var d = decisions.findById(row.getCancellationId()).orElse(null);
         if (d == null) return false;
@@ -81,39 +133,39 @@ public class BookingNoticeService {
     }
 
     private static boolean accountNotice(AuditNotificationOutbox row) {
-        return Set.of("REFUND_ACCOUNT", "REFUND_REMINDER", "REFUND_ACCOUNT_ACCESS").contains(row.getNotificationType());
+        return Set.of("REFUND_ACCOUNT", "REFUND_REMINDER", "REFUND_ACCOUNT_ACCESS", CORRECTION).contains(row.getNotificationType());
     }
 
     private boolean editableRefund(AuditNotificationOutbox row) {
         return row.getRefundId() != null && refunds.findById(row.getRefundId()).filter(r ->
-                Objects.equals(r.getCancellationId(), row.getCancellationId()) && !r.isRecipientLocked()
-                && (r.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO || r.getStatus() == RefundStatus.REQUESTED
-                    || r.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER)).isPresent();
+                Objects.equals(r.getCancellationId(), row.getCancellationId()) && recipients.canEditRecipient(r)).isPresent();
     }
 
     private String resendType(AuditNotificationOutbox row) {
         if (row.getStatus() == AuditNotificationStatus.PROCESSING || row.getStatus() == AuditNotificationStatus.REVIEW_REQUIRED
                 || row.isAcceptanceUncertain()) return null;
         if (isRelevant(row)) return row.getNotificationType();
+        if (CORRECTION.equals(row.getNotificationType())) return null;
         if (accountNotice(row) && editableRefund(row)) return "REFUND_ACCOUNT_ACCESS";
         return null;
     }
 
-    private void enqueue(Reservation booking, ReservationCancellation d, String refundId, String type, String occurrence) {
-        String key = type + ":" + d.getId() + ":" + Objects.toString(refundId, "-") + ":" + occurrence;
-        if (outbox.existsByBusinessKey(key)) return;
+    private AuditNotificationOutbox enqueue(Reservation booking, ReservationCancellation d, String refundId, String type, String occurrence) {
+        Long decisionId = d == null ? null : d.getId();
+        String key = type + ":" + Objects.toString(decisionId, "-") + ":" + Objects.toString(refundId, "-") + ":" + occurrence;
+        if (outbox.existsByBusinessKey(key)) return null;
         var profile = booking.getCustomerProfile();
         var owner = profile.getLinkedUser();
         String email = owner != null && owner.getEmail() != null ? owner.getEmail() : profile.getEmail();
         var now = Instant.now();
-        var row = outbox.save(AuditNotificationOutbox.builder().reservationId(booking.getId()).cancellationId(d.getId())
+        var row = outbox.save(AuditNotificationOutbox.builder().reservationId(booking.getId()).cancellationId(decisionId)
                 .refundId(refundId).businessKey(key).notificationType(type).recipientEmail(email == null ? "" : email)
                 .payloadJson(JsonNodeFactory.instance.objectNode()).nextAttemptAtUtc(now).createdAtUtc(now).updatedAtUtc(now).build());
         if (email == null || email.isBlank()) {
             row.setStatus(AuditNotificationStatus.PERMANENT_FAILURE);
             row.setLastError("Chưa có địa chỉ email của khách");
             recordDelivery(row);
-            return;
+            return row;
         }
         String path = "/booking/notice?id=" + row.getId();
         if (owner == null) {
@@ -127,13 +179,19 @@ public class BookingNoticeService {
         var refund = refundId == null ? null : refunds.findById(refundId).orElseThrow();
         Long amount = refund == null ? null : refund.getAmount();
         String status = switch (booking.getStatus()) {
-            case CANCELLED -> "STAFF_REJECTED".equals(d.getKind()) ? "Đã từ chối" : "Đã hủy";
+            case CANCELLED -> d != null && "STAFF_REJECTED".equals(d.getKind()) ? "Đã từ chối" : "Đã hủy";
             case CONFIRMED -> "Đã xác nhận";
             case DRAFT -> "Chờ xác nhận";
             default -> booking.getStatus().name();
         };
         String subject, body, button = "Xem chi tiết đặt phòng";
         switch (type) {
+            case CORRECTION -> {
+                subject = "Vui lòng sửa tài khoản nhận tiền hoàn";
+                body = "Khách sạn đang chờ bạn kiểm tra và sửa tài khoản cho khoản " + refund.getRefundCode()
+                        + ". Hãy bấm nút bên dưới, nhập thông tin đúng rồi chọn Lưu thông tin nhận tiền.";
+                button = "Sửa tài khoản nhận tiền";
+            }
             case "REFUND_ACCOUNT", "REFUND_REMINDER" -> {
                 subject = "Bổ sung tài khoản nhận hoàn tiền";
                 body = "Khoản "
@@ -166,14 +224,15 @@ public class BookingNoticeService {
             row.setStatus(AuditNotificationStatus.PERMANENT_FAILURE);
             row.setLastError("Không thể chuẩn bị email. Kiểm tra cấu hình rồi gửi lại.");
             recordDelivery(row);
-            return;
+            return row;
         }
         audit.record(booking, ReservationAuditAction.CANCEL, "Đã xếp hàng email " + subject + " (#" + row.getId() + ")");
         poll.wakeAfterCommit();
+        return row;
     }
 
     private AuditNotificationOutbox notice(long id) {
-        return outbox.findById(id).filter(n -> n.getCancellationId() != null)
+        return outbox.findById(id).filter(BookingNoticeService::isBookingNotice)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_OWNER));
     }
 
@@ -194,14 +253,14 @@ public class BookingNoticeService {
         authorize(row, booking, user, token);
         var r = row.getRefundId() == null ? null : refunds.findById(row.getRefundId()).orElseThrow();
         boolean editable = r != null && accountNotice(row) && Objects.equals(r.getCancellationId(), row.getCancellationId())
-                && !r.isRecipientLocked() && (r.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO || r.getStatus() == RefundStatus.REQUESTED
-                || r.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER);
+                && recipients.canEditRecipient(r);
         String visibleStatus = booking.getStatus() == ReservationStatus.CANCELLED && "STAFF_REJECTED".equals(booking.getCancellationReasonCode())
                 ? "STAFF_REJECTED" : booking.getStatus().name();
         return new GuestView(booking.getId(), booking.getReservationCode(), visibleStatus, row.getNotificationType(),
                 row.getRefundId(), r == null ? null : r.getAmount(), r == null ? null : r.getStatus().name(), editable,
                 r == null || r.getRecipient() == null ? null : recipients.masked(r.getRecipient(), false),
-                booking.getCheckIn(), booking.getCheckOut());
+                booking.getCheckIn(), booking.getCheckOut(), r != null && r.isWaitingForRecipientCorrection(),
+                r == null ? null : r.getPayoutStartedAt());
     }
 
     public RefundRecipientResponse submit(long id, User user, String token, RefundRecipientRequest request) {
@@ -210,7 +269,8 @@ public class BookingNoticeService {
         authorize(row, booking, user, token);
         if (!accountNotice(row)) throw new AppException(ErrorCode.INVALID_REQUEST);
         var refund = refunds.findByIdForUpdate(row.getRefundId()).filter(r -> Objects.equals(r.getCancellationId(), row.getCancellationId())
-                && r.getReservation().getId().equals(booking.getId())).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_OWNER));
+                && refunds.findAggregateReservationId(r.getId()).filter(booking.getId()::equals).isPresent())
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_OWNER));
         var result = recipients.saveForAuthorizedRefund(refund, booking, request, user);
         supersede(booking.getId());
         return result;
@@ -221,7 +281,7 @@ public class BookingNoticeService {
     }
 
     void recordDelivery(AuditNotificationOutbox row) {
-        if (row.getCancellationId() == null) return;
+        if (!isBookingNotice(row)) return;
         var booking = bookings.getReferenceById(row.getReservationId());
         audit.recordSystem(booking, "BOOKING_EMAIL", row.getId().toString(), ReservationAuditAction.CANCEL,
                 "Email " + row.getNotificationType() + " · " + row.getStatus().name(), null, null,
@@ -248,7 +308,8 @@ public class BookingNoticeService {
                 old.setUpdatedAtUtc(Instant.now());
             }
         }
-        enqueue(booking, decisions.findById(row.getCancellationId()).orElseThrow(), row.getRefundId(), type, "resend-" + key);
+        var decision = row.getCancellationId() == null ? null : decisions.findById(row.getCancellationId()).orElseThrow();
+        enqueue(booking, decision, row.getRefundId(), type, "resend-" + key);
     }
 
     @Transactional(readOnly = true)
@@ -272,7 +333,7 @@ public class BookingNoticeService {
 
     @Transactional(readOnly = true)
     public List<DeliveryView> deliveries(long booking) {
-        return outbox.findByReservationIdOrderByIdDesc(booking).stream().filter(r -> r.getCancellationId() != null)
+        return outbox.findByReservationIdOrderByIdDesc(booking).stream().filter(BookingNoticeService::isBookingNotice)
                 .map(r -> new DeliveryView(r.getId(), r.getNotificationType(), r.getRefundId(), r.getStatus().name(), r.getAttempts(),
                         r.getCreatedAtUtc(), r.getSentAtUtc(), r.getLastError(), resendType(r) != null)).toList();
     }

@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "45";
+    private static final String LATEST_VERSION = "46";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -55,6 +55,8 @@ class FlywayPostgresMigrationIT {
 
         try (Connection connection = POSTGRES.createConnection("")) {
             assertTableExists(connection, "reservation_cancellations");
+            assertColumn(connection, "payment_refunds", "recipient_correction_requested_at");
+            assertColumn(connection, "payment_refunds", "recipient_qr_version");
             assertTableExists(connection, "reservation_restorations");
             assertIndex(connection, "uq_current_reservation_cancellation");
             assertIndex(connection, "uq_pending_restoration");
@@ -2042,12 +2044,14 @@ class FlywayPostgresMigrationIT {
             assertScalar(c, "select count(*) from reservation_cancellations", "0");
             assertScalar(c, "select business_key from audit_notification_outbox where reservation_id=9071", "booking:9071");
         }
+        flyway("45").migrate();
         flyway().migrate();
         flyway().validate();
         try (var c = POSTGRES.createConnection("")) {
             assertScalar(c, "select count(*) from refund_recipients where payment_refund_id='qa-ref'", "2");
             assertScalar(c, "select count(*) from payment_refunds where reservation_id=9071", "1");
             assertScalar(c, "select recipient_id from payment_refunds where id='qa-ref'", "new-recipient");
+            assertScalar(c, "select count(*) from payment_refunds where id='qa-ref' and recipient_correction_requested_at is null and recipient_qr_version is null", "1");
             assertScalar(c, "select status from room_holds where reservation_room_type_id=9071", "CONVERTED");
             assertScalar(c, "select accepted_amount from payment_transactions where id='qa-pay'", "35000");
             assertScalar(c, "select amount from payment_refunds where id='qa-ref' and actual_refund_amount is null and payout_reconciliation_required", "35000");

@@ -11,6 +11,7 @@ import com.hotel.backend.entity.User;
 import com.hotel.backend.exception.AppException;
 import com.hotel.backend.exception.ErrorCode;
 import com.hotel.backend.repository.PaymentRefundRepository;
+import com.hotel.backend.repository.PaymentProviderEventRepository;
 import com.hotel.backend.repository.PaymentTransactionRepository;
 import com.hotel.backend.repository.RefundRecipientRepository;
 import com.hotel.backend.repository.ReservationRepository;
@@ -22,6 +23,7 @@ import java.time.LocalDateTime;
 import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -39,6 +41,7 @@ public class RefundRecipientService {
 
     private final ReservationRepository reservationRepository;
     private final PaymentRefundRepository refundRepository;
+    private final PaymentProviderEventRepository bankEvents;
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
     private final RefundDataCipher cipher;
@@ -68,7 +71,7 @@ public class RefundRecipientService {
         if (bankRefunds.stream().anyMatch(r -> r.getStatus() == RefundStatus.SUCCEEDED)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Không thể đổi tài khoản sau khi đã hoàn tiền");
         }
-        if (!lockedRecipientIds.isEmpty()) {
+        if (!lockedRecipientIds.isEmpty() || bankRefunds.stream().anyMatch(PaymentRefund::isWaitingForRecipientCorrection)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Thông tin tài khoản nhận đã được khóa để đối chiếu khoản hoàn");
         }
         if (!canPreSubmitRecipient(reservation)) {
@@ -108,7 +111,7 @@ public class RefundRecipientService {
                 .providedAt(LocalDateTime.now())
                 .build());
 
-        audit.record(reservation, ReservationAuditAction.REFUND, "Khách đã cập nhật tài khoản nhận hoàn");
+        recordRecipientChange(reservation, null, previous.size() == 1 ? previous.get(0) : null, recipient);
         return masked(recipient, false);
     }
 
@@ -149,8 +152,15 @@ public class RefundRecipientService {
         String bankName = normalizeText(request.getBankName());
 
         RefundRecipient current = refund.getRecipient();
+        if (refund.isWaitingForRecipientCorrection() && isStaffOrAdmin(currentUser)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy để khách tự lưu tài khoản nhận tiền qua liên kết.");
+        }
         if (current != null
                 && sameRecipient(current, bankCode, bankName, accountNumber, accountHolderName)) {
+            if (refund.isWaitingForRecipientCorrection()) {
+                throw new AppException(ErrorCode.INVALID_REQUEST,
+                        "Thông tin vẫn giống tài khoản đã báo sai. Vui lòng kiểm tra và sửa lại.");
+            }
             if (current.getPaymentRefund() == null) {
                 current.setPaymentRefund(refund);
                 recipientRepository.save(current);
@@ -178,16 +188,31 @@ public class RefundRecipientService {
                 .providedBy(operator(currentUser, reservation))
                 .providedAt(LocalDateTime.now())
                 .build());
+        if (refund.isWaitingForRecipientCorrection() || refund.getRecipientQrVersion() != null) {
+            refund.setRecipientQrVersion(refund.getVersion() + 1);
+        }
         refund.setRecipient(recipient);
+        refund.setRecipientCorrectionRequestedAt(null);
         refund.setStatus(RefundStatus.REQUESTED);
         if (refund.getManualFallbackAvailableAtUtc() == null) {
             refund.setManualFallbackAvailableAtUtc(newManualFallbackAvailableAt());
         }
         refund.setMessage("Đã nhận thông tin ngân hàng; chờ SePay xác nhận tự động giao dịch tiền ra");
         refundRepository.save(refund);
-        if (reservation != null) audit.record(reservation, ReservationAuditAction.REFUND,
-                "Đã cập nhật tài khoản nhận tiền cho khoản " + refund.getRefundCode());
+        if (reservation != null) recordRecipientChange(reservation, refund, current, recipient);
         return masked(recipient, false);
+    }
+
+    private void recordRecipientChange(Reservation booking, PaymentRefund refund, RefundRecipient old, RefundRecipient current) {
+        String message = refund == null ? "Khách đã cập nhật tài khoản nhận hoàn"
+                : "Đã cập nhật tài khoản nhận tiền cho khoản " + refund.getRefundCode();
+        audit.record(booking, "REFUND_RECIPIENT", current.getId(), ReservationAuditAction.REFUND, message,
+                old == null ? null : recipientSnapshot(old), recipientSnapshot(current),
+                refund == null ? null : Map.of("refundCode", refund.getRefundCode()), null, null);
+    }
+
+    private Map<String, String> recipientSnapshot(RefundRecipient r) {
+        return Map.of("recipientId", r.getId(), "bankSummary", r.getBankName() + " · ****" + r.getAccountNumberLast4());
     }
 
     @Transactional(readOnly = true)
@@ -219,8 +244,9 @@ public class RefundRecipientService {
         return response;
     }
 
-    private boolean canEditRecipient(PaymentRefund refund) {
-        return EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) && !refund.isRecipientLocked();
+    boolean canEditRecipient(PaymentRefund refund) {
+        return EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) && !refund.isRecipientLocked()
+                && (!refund.isWaitingForRecipientCorrection() || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()));
     }
 
     @Transactional(readOnly = true)

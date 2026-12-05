@@ -11,6 +11,8 @@ import Link from "next/link";
 import { apiClient, cachedGet, getApiErrorCode, getApiErrorStatus } from "@/lib/api";
 import Toast from "@/components/UI/Toast";
 import CancellationOperationsModal from "@/components/reservations/CancellationOperationsModal";
+import { RecipientVersionEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
+import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
@@ -396,6 +398,10 @@ interface ManualRefundDetails {
   transferContent?: string;
   refundQrCodeUrl?: string;
   payoutStartRequired?: boolean;
+  waitingForRecipientCorrection?: boolean;
+  canRequestRecipientCorrection?: boolean;
+  recipientCorrectionUnderReview?: boolean;
+  payoutStartedAt?: string;
   payoutReconciliationRequired?: boolean;
   payoutHandledByAnotherOperator?: boolean;
   proofAssetId?: number;
@@ -3202,11 +3208,16 @@ export default function ReservationsManagement() {
             <header className="flex items-start justify-between gap-4 border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-5 py-4 sm:px-6"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#80632F]">{localize("Chỉ ADMIN", "ADMIN only")}</p><h2 id="reservation-audit-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Lịch sử hoạt động", "Activity history")} · {reservationAuditTarget.reservationCode}</h2><p className="mt-1 text-sm text-[#66727C]">{localize("Chỉ hiển thị các hành động liên quan đến reservation này.", "Only actions related to this reservation are shown.")}</p></div><button type="button" onClick={() => setReservationAuditTarget(null)} aria-label={localize("Đóng", "Close")} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-lg text-[#66727C] hover:bg-white">×</button></header>
             <div className="lux-scrollbar min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">{reservationAuditError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm font-semibold text-rose-700">{reservationAuditError}</p>}
             <div className="mb-3 flex flex-wrap gap-2 empty:hidden">{completedRefundButtons(reservationAuditTarget)}</div>
+            <SavedRefundAccounts key={reservationAuditTarget.id} bookingId={reservationAuditTarget.id}/>
             {isReservationAuditLoading ? <div className="space-y-3">{[1, 2, 3].map((item) => <div key={item} className="h-16 animate-pulse rounded-lg bg-[#F1F0EA]" />)}</div> : <ol className="space-y-3">
             {reservationAuditLogs.map((log) => <li key={log.id} className={`rounded-xl border p-4 ${log.riskLevel === "HIGH" || log.riskLevel === "CRITICAL" ? "border-orange-300 bg-orange-50" : "border-[#0F2A43]/10 bg-white"}`}><div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-bold text-[#0F2A43]">{log.targetType === "BOOKING_EMAIL" || (log.action === "CANCEL" && log.details?.startsWith("Đã xếp hàng email "))
                 ? localize("Thông báo qua email", "Email notification")
                 : ACTION_LABELS[log.action] || log.action}</p><p className="mt-1 text-xs font-semibold text-[#80632F]">{log.actorName || localize("Hệ thống", "System")} · {log.actorRole}</p></div><time className="font-mono text-[11px] text-[#66727C]">{formatDate(log.occurredAtUtc)}</time></div>
             {log.details && <p className="mt-2 text-sm leading-5 text-[#66727C]">{log.details}</p>}
+              {log.targetType === "REFUND_RECIPIENT" && <>
+                <RecipientVersionEye bookingId={reservationAuditTarget.id} value={log.oldValue} label={localize("Trước khi đổi", "Previous account")}/>
+                <RecipientVersionEye bookingId={reservationAuditTarget.id} value={log.newValue} label={log.oldValue?.recipientId ? localize("Sau khi đổi", "New account") : localize("Tài khoản đã lưu", "Saved account")}/>
+              </>}
             {log.targetType && <p className="mt-2 font-mono text-[10px] font-semibold text-[#80632F]">{log.targetType} #{log.targetId || "—"}</p>}
             {log.detail && Object.keys(log.detail).length > 0 && <dl className="mt-3 grid gap-2 rounded-lg bg-[#F1F0EA] p-3 sm:grid-cols-2">
               {Object.entries(log.detail).map(([key, value]) => {
@@ -4034,6 +4045,18 @@ export default function ReservationsManagement() {
                 <>
                   <section className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4" aria-labelledby="manual-recipient-title">
                     <h3 id="manual-recipient-title" className="text-sm font-bold text-[#0F2A43]">{localize("Tài khoản khách nhận tiền", "Customer recipient account")}</h3>
+                    {manualRefundDetails.waitingForRecipientCorrection && <p role="status" className="my-2 rounded-lg bg-amber-50 p-3 font-semibold">{localize("Đang chờ khách sửa tài khoản. Mã QR tạm khóa.", "Waiting for the customer to correct the account. The QR code is locked.")}</p>}
+                    {awaitingBank && manualRefundDetails.payoutStartedAt && <p className="mt-1 text-sm">{localize("Khách chưa thể sửa tài khoản vì đã bắt đầu chuyển lúc", "Account editing was locked when the transfer started at")} {formatDate(manualRefundDetails.payoutStartedAt)}.</p>}
+                    {isAdmin && manualRefundDetails.canRequestRecipientCorrection && manualRefundDetails.reservationId && (
+                      <ReportWrongAccount key={manualRefundDetails.refundId + ":" + manualRefundDetails.refundVersion} bookingId={manualRefundDetails.reservationId}
+                        refundId={manualRefundDetails.refundId} version={manualRefundDetails.refundVersion} needsEvidence={Boolean(manualRefundDetails.payoutReconciliationRequired || manualRefundDetails.payoutHandledByAnotherOperator)}
+                        onUnknown={manualRefundDetails.refundQrCodeUrl ? () => returnRefundToQr("SENT_OR_UNKNOWN") : undefined}
+                        onRequested={result => {
+                          setManualRefundDetails(previous => previous && previous.refundId === manualRefundDetails.refundId && previous.refundVersion <= result.refundVersion
+                            ? { ...previous, refundVersion: result.refundVersion, waitingForRecipientCorrection: true, canRequestRecipientCorrection: false, payoutStartedAt: undefined, payoutStartRequired: false, refundQrCodeUrl: undefined, payoutReconciliationRequired: false } : previous);
+                          showToast(result.mailNeedsAttention ? localize("QR đã khóa. Email chưa gửi được. Hãy kiểm tra mục Email của đơn.", "QR locked. Check the booking email delivery.") : localize("Đã yêu cầu gửi email cho khách sửa tài khoản.", "Correction email queued."));
+                          void Promise.all([loadPendingRefunds(), loadReservations()]);
+                        }}/>)}
                     <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
                       <div><dt className="text-xs font-semibold text-[#66727C]">{localize("Ngân hàng", "Bank")}</dt><dd className="mt-1 font-bold text-[#0F2A43]">{manualRefundDetails.bankName}</dd></div>
                       <div><dt className="text-xs font-semibold text-[#66727C]">{localize("Chủ tài khoản", "Account holder")}</dt><dd className="mt-1 font-bold uppercase text-[#0F2A43]">{manualRefundDetails.accountHolderName}</dd></div>
@@ -4044,7 +4067,9 @@ export default function ReservationsManagement() {
                       <div><p className="text-[11px] font-bold uppercase tracking-wider text-[#80632F]">{localize("Mã hoàn tiền", "Refund code")}</p><p className="mt-1 break-all font-mono text-base font-black tracking-wide text-[#0F2A43]">{manualRefundDetails.refundCode}</p></div>
                     </div>
                     {awaitingBank && manualRefundDetails.payoutReconciliationRequired && <p role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-amber-950">
-                      {localize("Đang đối soát giao dịch đã gửi hoặc chưa rõ kết quả. Mã chuyển khoản được khóa. Chờ ngân hàng xác nhận hoặc ghi nhận căn cứ chưa chi trong hồ sơ đơn.", "Awaiting bank reconciliation. The payment QR is locked until the transfer is verified.")}
+                      {manualRefundDetails.recipientCorrectionUnderReview
+                        ? localize("Ngân hàng đã báo có tiền ra. Hãy kiểm tra số tiền và tài khoản đã nhận. Mã QR tạm khóa.", "The bank reported a debit. Check the amount and the receiving account. The QR is locked.")
+                        : localize("Chưa rõ tiền đã chuyển hay chưa. Mã QR tạm khóa. Hãy kiểm tra giao dịch với ngân hàng.", "The transfer outcome is unknown. The QR is locked. Check the transfer with the bank.")}
                     </p>}
                     {awaitingBank && !fallbackOpen && manualRefundDetails.refundQrCodeUrl && <button type="button" disabled={isActionLoading}
                       className="mt-3 min-h-11 rounded-lg border border-amber-700 px-3 font-bold" onClick={() => void returnRefundToQr("SENT_OR_UNKNOWN")}>
@@ -4118,7 +4143,7 @@ export default function ReservationsManagement() {
                       {manualRefundDetails.bankReferenceCode && <p className="mt-1">{localize("Mã tham chiếu ngân hàng", "Bank reference")} · {manualRefundDetails.bankReferenceCode}</p>}
                     </section>
                   )}
-                  {isAdmin && awaitingBank && !fallbackOpen && (
+                  {isAdmin && awaitingBank && !fallbackOpen && !manualRefundDetails.waitingForRecipientCorrection && !manualRefundDetails.recipientCorrectionUnderReview && (
                     <details className="rounded-xl border border-amber-200 px-4 py-3 text-sm text-amber-950">
                       <summary className="cursor-pointer font-semibold">{localize("Xử lý sự cố đối chiếu (quản trị viên)", "Reconciliation issue (administrator)")}</summary>
                       <p className="mt-2">{localize("Chỉ mở khi đã kiểm tra chứng từ chuyển thành công nhưng hệ thống chưa đối chiếu được giao dịch.", "Open only after checking a successful bank receipt when automatic reconciliation is unavailable.")}</p>

@@ -66,7 +66,7 @@ public class SePayService {
 
     private static final Pattern PAYMENT_CODE = Pattern.compile("(?i)LP[0-9A-Z]{8,38}");
     private static final Pattern REFUND_CODE = Pattern.compile(
-            "(?i)(?<![0-9A-Z])RF[0-9A-Z]{16}(?![0-9A-Z])");
+            "(?i)(?<![0-9A-Z])RF[0-9A-Z]{16}(?=$|[^0-9A-Z]|TK[0-9]+(?![0-9A-Z]))");
     private static final EnumSet<RefundStatus> DEBIT_MATCH_STATUSES = EnumSet.of(
             RefundStatus.REQUESTED,
             RefundStatus.PROCESSING,
@@ -781,12 +781,13 @@ public class SePayService {
 
         var refund = match.get();
         if (transferredAmount != refund.getExpectedAmount()) {
+            paymentRefundService.holdRecipientCorrectionForMismatchedDebit(refund.getRefundId());
             reviewRefundDebit(event, refundCode, transferredAmount, "Mã hoàn khớp nhưng số tiền ra khác số tiền cần hoàn");
             return "outgoing_refund_amount_mismatch_review_required";
         }
 
         PaymentRefundResponse matched = paymentRefundService.recordSePayOutgoing(
-                refund.getRefundId(), event, transferredAmount);
+                refund.getRefundId(), event, transferredAmount, content);
         if (matched == null) {
             reviewRefundDebit(event, refundCode, transferredAmount, "Khoản hoàn đã thay đổi hoặc đã khớp một giao dịch khác");
             return "outgoing_refund_state_conflict_review_required";

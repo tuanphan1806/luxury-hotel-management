@@ -26,7 +26,7 @@ interface RefundRecipientPayload {
 
 export function savedRecipientFields(refunds: CustomerRefund[] | undefined, recipient: RefundRecipientPayload) {
   const updated = (refunds || []).map(refund => refund.refundId && refund.refundId === recipient.refundId
-    ? { ...refund, bankSummary: recipient.refundBankSummary,
+    ? { ...refund, bankSummary: recipient.refundBankSummary, waitingForRecipientCorrection: false,
         status: refund.status === "AWAITING_CUSTOMER_INFO" ? "REQUESTED" as const : refund.status }
     : refund);
   const needsAccount = updated.some(refund => refund.channel === "MANUAL_BANK_TRANSFER"
@@ -45,6 +45,7 @@ interface RefundRecipientFormProps {
   refundId?: string;
   noticeId?: string;
   noticeToken?: string;
+  correctionRequested?: boolean;
   onSaved?: (recipient: RefundRecipientPayload) => void;
 }
 
@@ -59,9 +60,11 @@ export default function RefundRecipientForm(props: RefundRecipientFormProps) {
   const active = props.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.status !== "CANCELLED");
   if ((props.refunds?.length || 0) > 1 && active?.length) return <div className="space-y-3">{active.map(r =>
     <div key={r.refundId}><p className="mb-1 text-sm font-bold">{r.refundCode} · {r.amount.toLocaleString("vi-VN")} đ</p>
-      <RecipientFields {...props} refundId={r.refundId} status={r.bankSummary ? "SUBMITTED" : r.recipientLocked ? "NOT_REQUIRED" : "REQUIRED"} bankSummary={r.bankSummary}/></div>
+      <RecipientFields {...props} refundId={r.refundId} correctionRequested={r.waitingForRecipientCorrection}
+        status={r.bankSummary ? "SUBMITTED" : r.recipientLocked ? "NOT_REQUIRED" : "REQUIRED"} bankSummary={r.bankSummary}/></div>
   )}</div>;
-  return <RecipientFields {...props} refundId={props.refundId || active?.[0]?.refundId}/>;
+  return <RecipientFields {...props} refundId={props.refundId || active?.[0]?.refundId}
+    correctionRequested={props.correctionRequested ?? active?.[0]?.waitingForRecipientCorrection}/>;
 }
 
 function RecipientFields({
@@ -73,6 +76,7 @@ function RecipientFields({
   noticeId,
   refundId,
   noticeToken,
+  correctionRequested = false,
   onSaved,
 }: RefundRecipientFormProps) {
   const { localize } = useLanguage();
@@ -82,7 +86,7 @@ function RecipientFields({
   const [accountHolderName, setAccountHolderName] = useState("");
   const [summary, setSummary] = useState(bankSummary || "");
   const [currentStatus, setCurrentStatus] = useState<RefundRecipientApiStatus>(status);
-  const [isEditing, setIsEditing] = useState(status === "REQUIRED");
+  const [isEditing, setIsEditing] = useState(correctionRequested || status === "REQUIRED");
   const [locked, setLocked] = useState<boolean>();
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -106,8 +110,8 @@ function RecipientFields({
   useEffect(() => {
     setCurrentStatus(status);
     setSummary(bankSummary || "");
-    setIsEditing(status === "REQUIRED");
-  }, [bankSummary, status]);
+    setIsEditing(correctionRequested || status === "REQUIRED");
+  }, [bankSummary, status, correctionRequested]);
 
   useEffect(() => {
     if (!requiresManualDestination || currentStatus === "REQUIRED") return;

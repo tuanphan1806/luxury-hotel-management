@@ -15,6 +15,10 @@ import java.time.LocalDateTime;
 public class ReservationRefundResponse {
     private String refundId;
     private String refundCode;
+    private Long refundVersion;
+    private boolean canRequestRecipientCorrection;
+    private boolean waitingForRecipientCorrection;
+    private boolean payoutReconciliationRequired;
     private RefundCompletionMethod completionMethod;
     private RefundChannel channel;
     private String bankSummary;
@@ -37,6 +41,10 @@ public class ReservationRefundResponse {
         return ReservationRefundResponse.builder()
                 .refundId(refund.getId())
                 .refundCode(refund.getRefundCode())
+                .refundVersion(refund.getVersion())
+                .canRequestRecipientCorrection(refund.canRequestRecipientCorrection())
+                .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection())
+                .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())
                 .recipientLocked(refund.isRecipientLocked())
                 .needsPayoutReview((refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
                         && refund.getNoPayoutVerifiedAt() == null && (refund.isPayoutReconciliationRequired() || refund.getPayoutStartedAt() != null || refund.isManualFallbackOpen()

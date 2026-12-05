@@ -73,7 +73,7 @@ public class AuditNotificationOutboxStore {
         Instant now = Instant.now();
         if (row == null || !EnumSet.of(AuditNotificationStatus.PENDING, AuditNotificationStatus.FAILED)
                 .contains(row.getStatus()) || row.getNextAttemptAtUtc().isAfter(now)) return null;
-        if (row.getCancellationId() != null && !bookingNotices.isRelevant(row)) {
+        if (BookingNoticeService.isBookingNotice(row) && !bookingNotices.isRelevant(row)) {
             row.setStatus(AuditNotificationStatus.SUPERSEDED);
             row.setUpdatedAtUtc(now);
             return null;
@@ -130,7 +130,7 @@ public class AuditNotificationOutboxStore {
         row.setLastError(receipt.deduplicated() ? "Provider confirmed duplicate key; original message id unavailable" : null);
         row.setUpdatedAtUtc(now);
         repository.save(row);
-        if (row.getCancellationId() != null) bookingNotices.recordDelivery(row);
+        if (BookingNoticeService.isBookingNotice(row)) bookingNotices.recordDelivery(row);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -200,7 +200,7 @@ public class AuditNotificationOutboxStore {
         row.setLastError(reason);
         row.setUpdatedAtUtc(now);
         repository.save(row);
-        if (row.getCancellationId() != null) bookingNotices.recordDelivery(row);
+        if (BookingNoticeService.isBookingNotice(row)) bookingNotices.recordDelivery(row);
     }
 
     public record Delivery(Long id, int attempt, String key, boolean previouslyUncertain,

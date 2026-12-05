@@ -1,12 +1,12 @@
 package com.hotel.backend.service;
 
-import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.repository.PaymentProviderEventRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.constant.PaymentStatus;
 import com.hotel.backend.constant.HoldStatus;
 import com.hotel.backend.constant.MediaAssetStatus;
@@ -66,6 +66,7 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
@@ -116,9 +117,8 @@ public class PaymentRefundService {
         return refund.isPayoutReconciliationRequired() || (refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund));
     }
 
-    private boolean hasOutgoingEvidence(PaymentRefund refund) {
-        return bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refund.getRefundCode(), "out",
-                EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)));
+    boolean hasOutgoingEvidence(PaymentRefund refund) {
+        return bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
     }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
@@ -823,6 +823,8 @@ public class PaymentRefundService {
     public ManualRefundDetailsResponse beginBankPayout(String refundId, Long version, String actor) {
         lockRefundAggregate(refundId);
         var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        if (refund.isWaitingForRecipientCorrection()) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đang chờ khách sửa tài khoản. Chưa thể mở mã QR.");
         if (!refund.isAwaitingBankConfirmation() || refund.isManualFallbackOpen() || refund.isVoidedByRestoration()
                 || requiresBankReconciliation(refund)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không còn sẵn sàng để mở QR chuyển khoản");
@@ -872,7 +874,8 @@ public class PaymentRefundService {
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                 ? refund.getPaymentTransaction().getReservation() : null;
-        boolean reconcile = requiresBankReconciliation(refund);
+        boolean bankReportedDebit = refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund);
+        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
                 .refundVersion(refund.getVersion())
@@ -886,10 +889,15 @@ public class PaymentRefundService {
                 .canonicalStatus(refund.getStatus() != null
                         ? refund.getStatus().canonicalName() : null)
                 .payoutReconciliationRequired(reconcile)
-                .payoutStartRequired(!reconcile && refund.getPayoutStartedAt() == null
+                .payoutStartedAt(refund.getPayoutStartedAt())
+                .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection() && !bankReportedDebit)
+                .canRequestRecipientCorrection(refundReservation != null && refund.canRequestRecipientCorrection() && !bankReportedDebit)
+                .recipientCorrectionUnderReview((refund.getRecipientCorrectionRequestedAt() != null && reconcile)
+                        || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && bankReportedDebit))
+                .payoutStartRequired(!refund.isWaitingForRecipientCorrection() && !reconcile && refund.getPayoutStartedAt() == null
                         && refund.isAwaitingBankConfirmation())
                 .payoutHandledByAnotherOperator(refund.getPayoutStartedAt() != null && !ownsPayout(refund))
-                .refundQrCodeUrl(!reconcile && refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
+                .refundQrCodeUrl(!refund.isWaitingForRecipientCorrection() && !reconcile && refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
                         && refund.getPayoutStartedAt() != null && ownsPayout(refund)
                         ? buildRefundQrCodeUrl(refund, recipient) : null)
                 .proofAssetId(refund.getProofAsset() != null ? refund.getProofAsset().getId() : null)
@@ -1070,7 +1078,7 @@ public class PaymentRefundService {
         return PaymentRefundResponse.from(refund);
     }
 
-    private boolean ownsPayout(PaymentRefund refund) {
+    boolean ownsPayout(PaymentRefund refund) {
         var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
         return auth == null || Objects.equals(auth.getName(), refund.getPayoutStartedBy());
     }
@@ -1100,6 +1108,7 @@ public class PaymentRefundService {
                 .replaceAll("[^A-Za-z0-9]", "")
                 .toUpperCase(java.util.Locale.ROOT);
         String refundContent = "HOAN " + uniqueCode;
+        if (refund.getRecipientQrVersion() != null) refundContent += " TK" + refund.getRecipientQrVersion();
         return "ICB".equals(VietQrBankCatalog.canonicalCode(recipient.getBankCode(), recipient.getBankName()))
                 ? "SEVQR " + refundContent : refundContent;
     }
@@ -1122,10 +1131,38 @@ public class PaymentRefundService {
     }
 
     @Transactional
+    public void holdRecipientCorrectionForMismatchedDebit(String refundId) {
+        lockRefundAggregate(refundId);
+        refundRepository.findByIdForUpdate(refundId).ifPresent(this::holdRecipientCorrectionForDebit);
+    }
+
+    private void holdRecipientCorrectionForDebit(PaymentRefund refund) {
+        if (refund.isAwaitingBankConfirmation() && (refund.getRecipientCorrectionRequestedAt() != null || refund.getRecipientQrVersion() != null)) {
+            refund.setPayoutReconciliationRequired(true);
+        }
+    }
+
+    private boolean needsRecipientDebitReview(PaymentRefund refund, String bankMemo) {
+        if (refund.getRecipientCorrectionRequestedAt() != null) return true;
+        if (refund.getRecipientQrVersion() == null) return false;
+        if (refund.isPayoutReconciliationRequired() && bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(
+                refund.getRefundCode(), "out", List.of(PaymentProviderEventStatus.REVIEW_REQUIRED))) return true;
+        String expected = "(?i)(?<![A-Z0-9])" + Pattern.quote(refund.getRefundCode())
+                + "[^A-Z0-9]*TK" + refund.getRecipientQrVersion() + "(?![A-Z0-9])";
+        return bankMemo == null || !Pattern.compile(expected).matcher(bankMemo).find();
+    }
+
+    @Transactional
     public PaymentRefundResponse recordSePayOutgoing(
             String refundId,
             PaymentProviderEvent event,
             long transferredAmount) {
+        return recordSePayOutgoing(refundId, event, transferredAmount, null);
+    }
+
+    @Transactional
+    public PaymentRefundResponse recordSePayOutgoing(
+            String refundId, PaymentProviderEvent event, long transferredAmount, String bankMemo) {
         lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
@@ -1151,6 +1188,10 @@ public class PaymentRefundService {
                 && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
                 && java.util.Objects.equals(refund.getActualRefundAmount(), transferredAmount);
         if (!paidAtDesk && !refund.isAwaitingBankConfirmation() && !refund.isAwaitingStaffConfirmation()) {
+            return null;
+        }
+        if (refund.getCompletionProviderEvent() == null && needsRecipientDebitReview(refund, bankMemo)) {
+            holdRecipientCorrectionForDebit(refund);
             return null;
         }
         refund.setPayoutReconciliationRequired(false);
@@ -1196,6 +1237,10 @@ public class PaymentRefundService {
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
+        if (refund.getRecipientCorrectionRequestedAt() != null
+                || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && hasOutgoingEvidence(refund)))
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Tài khoản đã được báo sai. Chưa thể xác nhận hoàn tiền.");
         if (!refund.isAwaitingBankConfirmation()) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ refund đang chờ SePay mới được mở fallback thủ công");
