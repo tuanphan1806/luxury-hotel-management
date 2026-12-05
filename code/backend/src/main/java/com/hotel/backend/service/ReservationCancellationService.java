@@ -430,18 +430,19 @@ public class ReservationCancellationService {
             return new Details(null, null, null, booking.getCancellationReason(), null, null,
                     pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), false, payoutStatuses);
         }
+        boolean canLinkReplacement = booking.getStatus() == ReservationStatus.CANCELLED && decision.getReplacementId() == null
+                && bookingRefunds.stream().anyMatch(r -> belongsToDecision(r, decision.getId()) && r.disbursedAmount() > 0);
         String blocker = null;
         try {
             checkBookingEligibility(booking, decision);
-            if (fundsBlocker != null) blocker = fundsBlocker;
+            if (canLinkReplacement) blocker = "Đơn này đã có tiền hoàn cho khách. Nếu khách muốn đặt lại phòng, hãy liên kết đơn đặt phòng mới.";
+            else if (fundsBlocker != null) blocker = fundsBlocker;
             else checkInventory(booking, decision, false);
         } catch (AppException e) { blocker = e.getMessage(); }
         return new Details(decision.getId(), decision.getKind(), Objects.toString(decision.getPreviousStatus(), null),
                 decision.getReason(), decision.getActor(), decision.getDecidedAt(), false, blocker,
                 requests.findFirstByCancellationIdOrderByIdDesc(decision.getId()).orElse(null), decision.getReplacementId(),
-                notices.deliveries(id), payments.totalAcceptedForBooking(id), booking.getStatus() == ReservationStatus.CANCELLED
-                        && decision.getReplacementId() == null && bookingRefunds.stream().anyMatch(r ->
-                        belongsToDecision(r, decision.getId()) && r.disbursedAmount() > 0), payoutStatuses);
+                notices.deliveries(id), payments.totalAcceptedForBooking(id), canLinkReplacement, payoutStatuses);
     }
 
     @Transactional(readOnly = true)

@@ -539,7 +539,10 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra", "admin"));
         var debit = outgoingFor(refund);
         assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount()).getStatus());
-        assertTrue(recovery.details(id).canLinkReplacement());
+        var paidCase = recovery.details(id);
+        assertTrue(paidCase.canLinkReplacement());
+        assertTrue(paidCase.blocker().contains("liên kết đơn đặt phòng mới"));
+        assertEquals("Đã xác nhận hoàn tiền.", paidCase.payoutStatuses().get(refund.getId()));
         assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
         assertEquals(ReservationRestoration.Status.REJECTED, recovery.decide(id, req.getId(), "reject", "Đã chi tiền", "admin").getStatus());
         var newBooking = createOnline(owner, type, 1, 1);
