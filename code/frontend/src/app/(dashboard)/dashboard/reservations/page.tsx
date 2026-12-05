@@ -13,6 +13,7 @@ import Toast from "@/components/UI/Toast";
 import CancellationOperationsModal from "@/components/reservations/CancellationOperationsModal";
 import { RecipientVersionEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
 import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
+import CorrectionEmailStatus, { type CorrectionEmail, refundTime } from "@/components/refunds/CorrectionEmailStatus";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
@@ -399,6 +400,8 @@ interface ManualRefundDetails {
   refundQrCodeUrl?: string;
   payoutStartRequired?: boolean;
   waitingForRecipientCorrection?: boolean;
+  correctionEmail?: CorrectionEmail | null;
+  bankDebitReported?: boolean;
   canRequestRecipientCorrection?: boolean;
   recipientCorrectionUnderReview?: boolean;
   payoutStartedAt?: string;
@@ -2207,6 +2210,7 @@ export default function ReservationsManagement() {
   const waitingForLateDebit = completedRefund && manualRefundDetails.completionMethod === "MANUAL_FALLBACK"
     && !manualRefundDetails.bankConfirmedAtUtc;
   const fallbackOpen = Boolean((isAdmin || isStaff) && awaitingBank && manualRefundDetails?.fallbackOpened);
+  const reportableBookingId = isAdmin && manualRefundDetails?.canRequestRecipientCorrection ? manualRefundDetails.reservationId : undefined;
   const transferMillis = Date.parse(`${manualTransferredAt}+07:00`);
   const validTransferTime = Number.isFinite(transferMillis) && transferMillis <= Date.now();
   const canFinishRefund = validTransferTime && Boolean(manualTransferProof?.assetId)
@@ -4045,16 +4049,20 @@ export default function ReservationsManagement() {
                 <>
                   <section className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4" aria-labelledby="manual-recipient-title">
                     <h3 id="manual-recipient-title" className="text-sm font-bold text-[#0F2A43]">{localize("Tài khoản khách nhận tiền", "Customer recipient account")}</h3>
-                    {manualRefundDetails.waitingForRecipientCorrection && <p role="status" className="my-2 rounded-lg bg-amber-50 p-3 font-semibold">{localize("Đang chờ khách sửa tài khoản. Mã QR tạm khóa.", "Waiting for the customer to correct the account. The QR code is locked.")}</p>}
-                    {awaitingBank && manualRefundDetails.payoutStartedAt && <p className="mt-1 text-sm">{localize("Khách chưa thể sửa tài khoản vì đã bắt đầu chuyển lúc", "Account editing was locked when the transfer started at")} {formatDate(manualRefundDetails.payoutStartedAt)}.</p>}
-                    {isAdmin && manualRefundDetails.canRequestRecipientCorrection && manualRefundDetails.reservationId && (
-                      <ReportWrongAccount key={manualRefundDetails.refundId + ":" + manualRefundDetails.refundVersion} bookingId={manualRefundDetails.reservationId}
+                    {manualRefundDetails.waitingForRecipientCorrection && manualRefundDetails.reservationId &&
+                      <CorrectionEmailStatus key={manualRefundDetails.refundId + ":" + (manualRefundDetails.correctionEmail?.noticeId ?? "pending")}
+                        bookingId={manualRefundDetails.reservationId} email={manualRefundDetails.correctionEmail}/>}
+                    {awaitingBank && manualRefundDetails.payoutStartedAt && !manualRefundDetails.payoutReconciliationRequired && !fallbackOpen &&
+                      <p role="status" className="mt-2 text-sm">{localize("Đã bắt đầu chuyển khoản lúc", "Transfer started at")} {refundTime(manualRefundDetails.payoutStartedAt, localeTag)} ({localize("giờ Việt Nam", "Vietnam time")}).
+                        {" "}{localize("Đang chờ ngân hàng xác nhận. Tài khoản nhận tiền đang khóa.", "Waiting for bank confirmation. The receiving account is locked.")}</p>}
+                    {reportableBookingId && (
+                      <ReportWrongAccount key={manualRefundDetails.refundId + ":" + manualRefundDetails.refundVersion} bookingId={reportableBookingId} disabled={isActionLoading}
                         refundId={manualRefundDetails.refundId} version={manualRefundDetails.refundVersion} needsEvidence={Boolean(manualRefundDetails.payoutReconciliationRequired || manualRefundDetails.payoutHandledByAnotherOperator)}
                         onUnknown={manualRefundDetails.refundQrCodeUrl ? () => returnRefundToQr("SENT_OR_UNKNOWN") : undefined}
                         onRequested={result => {
                           setManualRefundDetails(previous => previous && previous.refundId === manualRefundDetails.refundId && previous.refundVersion <= result.refundVersion
-                            ? { ...previous, refundVersion: result.refundVersion, waitingForRecipientCorrection: true, canRequestRecipientCorrection: false, payoutStartedAt: undefined, payoutStartRequired: false, refundQrCodeUrl: undefined, payoutReconciliationRequired: false } : previous);
-                          showToast(result.mailNeedsAttention ? localize("QR đã khóa. Email chưa gửi được. Hãy kiểm tra mục Email của đơn.", "QR locked. Check the booking email delivery.") : localize("Đã yêu cầu gửi email cho khách sửa tài khoản.", "Correction email queued."));
+                            ? { ...previous, refundVersion: result.refundVersion, waitingForRecipientCorrection: true, correctionEmail: result.correctionEmail, canRequestRecipientCorrection: false, payoutStartedAt: undefined, payoutStartRequired: false, refundQrCodeUrl: undefined, payoutReconciliationRequired: false } : previous);
+                          showToast(result.mailNeedsAttention ? localize("QR đã khóa. Hãy kiểm tra trạng thái email bên dưới.", "QR locked. Check the email status below.") : localize("Đã yêu cầu gửi email cho khách sửa tài khoản.", "Correction email queued."));
                           void Promise.all([loadPendingRefunds(), loadReservations()]);
                         }}/>)}
                     <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
@@ -4067,13 +4075,13 @@ export default function ReservationsManagement() {
                       <div><p className="text-[11px] font-bold uppercase tracking-wider text-[#80632F]">{localize("Mã hoàn tiền", "Refund code")}</p><p className="mt-1 break-all font-mono text-base font-black tracking-wide text-[#0F2A43]">{manualRefundDetails.refundCode}</p></div>
                     </div>
                     {awaitingBank && manualRefundDetails.payoutReconciliationRequired && <p role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-amber-950">
-                      {manualRefundDetails.recipientCorrectionUnderReview
+                      {manualRefundDetails.bankDebitReported
                         ? localize("Ngân hàng đã báo có tiền ra. Hãy kiểm tra số tiền và tài khoản đã nhận. Mã QR tạm khóa.", "The bank reported a debit. Check the amount and the receiving account. The QR is locked.")
                         : localize("Chưa rõ tiền đã chuyển hay chưa. Mã QR tạm khóa. Hãy kiểm tra giao dịch với ngân hàng.", "The transfer outcome is unknown. The QR is locked. Check the transfer with the bank.")}
                     </p>}
-                    {awaitingBank && !fallbackOpen && manualRefundDetails.refundQrCodeUrl && <button type="button" disabled={isActionLoading}
+                    {!reportableBookingId && awaitingBank && !fallbackOpen && manualRefundDetails.refundQrCodeUrl && <button type="button" disabled={isActionLoading}
                       className="mt-3 min-h-11 rounded-lg border border-amber-700 px-3 font-bold" onClick={() => void returnRefundToQr("SENT_OR_UNKNOWN")}>
-                      {localize("Đã gửi lệnh hoặc chưa rõ kết quả", "Transfer submitted or outcome unknown")}
+                      {localize("Đã gửi lệnh hoặc chưa chắc", "Transfer submitted or unsure")}
                     </button>}
                     {isAdmin && awaitingBank && !fallbackOpen && !manualRefundDetails.reservationId && manualRefundDetails.payoutReconciliationRequired && (
                       <div className="mt-3 space-y-2">
@@ -4129,7 +4137,7 @@ export default function ReservationsManagement() {
                     )}
                   </section>
 
-                  {awaitingBank && (
+                  {awaitingBank && !manualRefundDetails.waitingForRecipientCorrection && !manualRefundDetails.payoutReconciliationRequired && !manualRefundDetails.payoutStartRequired && (
                     <section className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-950" aria-live="polite">
                       <h3 className="font-bold">{localize("Chờ hệ thống đối chiếu giao dịch tiền ra", "Awaiting a matching bank debit")}</h3>
                       <p className="mt-1">{localize("Khi SePay ghi nhận đúng mã hoàn và số tiền, hệ thống tự hoàn tất khoản hoàn.", "A bank debit matching the refund code and amount completes the refund automatically.")}</p>
@@ -4196,7 +4204,7 @@ export default function ReservationsManagement() {
                           onChange={event => setTransferState(event.target.value as typeof transferState)}>
                           <option value="">{localize("Chọn trạng thái lệnh chuyển", "Select transfer status")}</option>
                           {!manualRefundDetails.payoutReconciliationRequired && <option value="NOT_SENT">{localize("Chưa gửi lệnh chuyển", "Transfer not submitted")}</option>}
-                          <option value="SENT_OR_UNKNOWN">{localize("Đã gửi lệnh hoặc chưa rõ kết quả", "Submitted or outcome unknown")}</option>
+                          <option value="SENT_OR_UNKNOWN">{localize("Đã gửi lệnh hoặc chưa chắc", "Transfer submitted or unsure")}</option>
                         </select>
                       </label>}
                       {fallbackOpen && (

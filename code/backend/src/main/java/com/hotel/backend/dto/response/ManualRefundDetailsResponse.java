@@ -1,6 +1,7 @@
 package com.hotel.backend.dto.response;
 
 import com.hotel.backend.constant.RefundRecipientStatus;
+import com.hotel.backend.constant.AuditNotificationStatus;
 import lombok.Builder;
 import lombok.Data;
 
@@ -10,6 +11,9 @@ import java.time.LocalDateTime;
 @Data
 @Builder
 public class ManualRefundDetailsResponse {
+    public record CorrectionEmail(long noticeId, AuditNotificationStatus status, String deliveryStatus, Instant sentAt,
+            Instant nextAttemptAt, Instant resendAvailableAt, boolean canResendNow, boolean acceptanceUncertain) {}
+
     private String refundId;
     private Long refundVersion;
     private Long reservationId;
@@ -30,6 +34,8 @@ public class ManualRefundDetailsResponse {
     private boolean payoutStartRequired;
     private Instant payoutStartedAt;
     private boolean waitingForRecipientCorrection;
+    private CorrectionEmail correctionEmail;
+    private boolean bankDebitReported;
     private boolean canRequestRecipientCorrection;
     private boolean recipientCorrectionUnderReview;
     private boolean payoutReconciliationRequired;

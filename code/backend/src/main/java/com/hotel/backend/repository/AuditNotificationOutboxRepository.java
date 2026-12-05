@@ -23,6 +23,7 @@ public interface AuditNotificationOutboxRepository
     @Query("SELECT o.reservationId FROM AuditNotificationOutbox o WHERE o.id = :id AND (o.cancellationId IS NOT NULL OR o.notificationType = 'REFUND_ACCOUNT_CORRECTION')")
     Optional<Long> findCancellationBookingId(@Param("id") Long id);
     List<AuditNotificationOutbox> findByReservationIdOrderByIdDesc(Long reservationId);
+    List<AuditNotificationOutbox> findByReservationIdAndRefundIdOrderByIdDesc(Long reservationId, String refundId);
     boolean existsByStatusIn(Collection<AuditNotificationStatus> statuses);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)

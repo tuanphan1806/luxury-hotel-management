@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.dto.request.RefundRecipientRequest;
 import com.hotel.backend.dto.response.RefundRecipientResponse;
+import com.hotel.backend.dto.response.ManualRefundDetailsResponse.CorrectionEmail;
 import com.hotel.backend.entity.*;
 import com.hotel.backend.event.CancellationNoticeEvent;
 import com.hotel.backend.exception.*;
@@ -26,7 +27,7 @@ import java.util.*;
 @RequiredArgsConstructor
 @Transactional
 public class BookingNoticeService {
-    private static final String CORRECTION = "REFUND_ACCOUNT_CORRECTION";
+    static final String CORRECTION = "REFUND_ACCOUNT_CORRECTION";
     private static final SecureRandom RANDOM = new SecureRandom();
     private final AuditNotificationOutboxRepository outbox;
     private final ReservationRepository bookings;
@@ -38,8 +39,8 @@ public class BookingNoticeService {
     private final EmailOutboxCodec codec;
     private final EmailService mail;
     private final MaintenancePollGate poll;
+    private final BookingNoticeResends resends;
     @Value("${app.refund.notice-link-days:14}") private int linkDays;
-    @Value("${app.refund.notice-resend-minutes:15}") private int resendMinutes;
     @Value("${app.refund.notice-first-hours:48}") private long firstHours;
     @Value("${app.refund.notice-second-hours:168}") private long secondHours;
     @Value("${app.refund.contact-after-days:30}") private long contactDays;
@@ -50,7 +51,7 @@ public class BookingNoticeService {
             Long amount, String refundStatus, boolean canEdit, RefundRecipientResponse recipient,
             java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut, boolean correctionRequested, Instant payoutStartedAt) {}
 
-    public record CorrectionResult(boolean mailNeedsAttention, Long refundVersion) {}
+    public record CorrectionResult(boolean mailNeedsAttention, Long refundVersion, CorrectionEmail correctionEmail) {}
 
     public CorrectionResult requestCorrection(long bookingId, String refundId, long version, boolean confirmedUnpaid, String note) {
         var booking = bookings.findByIdForUpdate(bookingId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
@@ -60,9 +61,9 @@ public class BookingNoticeService {
         if (!confirmedUnpaid) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Hãy kiểm tra ngân hàng và xác nhận chưa chuyển tiền.");
         if (refund.isWaitingForRecipientCorrection()) {
-            return new CorrectionResult(outbox.findByReservationIdOrderByIdDesc(bookingId).stream()
-                    .filter(n -> refundId.equals(n.getRefundId()) && CORRECTION.equals(n.getNotificationType()))
-                    .findFirst().map(n -> n.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE).orElse(true), refund.getVersion());
+            var email = resends.currentCorrection(bookingId, refund);
+            return new CorrectionResult(email == null || email.status() == AuditNotificationStatus.PERMANENT_FAILURE,
+                    refund.getVersion(), email);
         }
         if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                 "Thông tin đã thay đổi. Hãy mở lại khoản hoàn và kiểm tra.");
@@ -90,7 +91,8 @@ public class BookingNoticeService {
             }
         }
         var mailRow = enqueue(booking, decision, refundId, CORRECTION, "v" + version);
-        return new CorrectionResult(mailRow != null && mailRow.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE, refund.getVersion());
+        return new CorrectionResult(mailRow != null && mailRow.getStatus() == AuditNotificationStatus.PERMANENT_FAILURE,
+                refund.getVersion(), resends.currentCorrection(bookingId, refund));
     }
 
     static boolean isBookingNotice(AuditNotificationOutbox row) {
@@ -133,7 +135,11 @@ public class BookingNoticeService {
     }
 
     private static boolean accountNotice(AuditNotificationOutbox row) {
-        return Set.of("REFUND_ACCOUNT", "REFUND_REMINDER", "REFUND_ACCOUNT_ACCESS", CORRECTION).contains(row.getNotificationType());
+        return accountNoticeType(row.getNotificationType());
+    }
+
+    static boolean accountNoticeType(String type) {
+        return Set.of("REFUND_ACCOUNT", "REFUND_REMINDER", "REFUND_ACCOUNT_ACCESS", CORRECTION).contains(type);
     }
 
     private boolean editableRefund(AuditNotificationOutbox row) {
@@ -294,14 +300,12 @@ public class BookingNoticeService {
         var row = notice(noticeId);
         String type = resendType(row);
         if (!Objects.equals(row.getReservationId(), bookingId) || type == null) throw new AppException(ErrorCode.INVALID_REQUEST, "Email không còn phù hợp với trạng thái hiện tại");
-        var related = outbox.findByReservationIdOrderByIdDesc(bookingId).stream()
-                .filter(n -> Objects.equals(n.getCancellationId(), row.getCancellationId()) && Objects.equals(n.getRefundId(), row.getRefundId())
-                        && (n.getNotificationType().equals(type) || (accountNotice(row) && accountNotice(n)))).toList();
+        var related = resends.related(bookingId, row.getRefundId(), row.getCancellationId(), type);
         if (related.stream().anyMatch(n -> n.getBusinessKey() != null && n.getBusinessKey().endsWith(":resend-" + key))) return;
-        if (!related.isEmpty() && related.get(0).getCreatedAtUtc().plus(Duration.ofMinutes(Math.max(1, resendMinutes))).isAfter(Instant.now()))
-            throw new AppException(ErrorCode.AUTH_RATE_LIMITED, "Vui lòng chờ trước khi gửi lại email");
-        if (related.stream().anyMatch(n -> n.getStatus() == AuditNotificationStatus.PROCESSING || n.isAcceptanceUncertain()))
-            throw new AppException(ErrorCode.INVALID_REQUEST, "Đang xác minh lần gửi email trước.");
+        if (resends.awaitingDeliveryResult(related))
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy chờ kết quả của lần gửi email trước.");
+        if (!related.isEmpty() && resends.resendAt(related).isAfter(Instant.now()))
+            throw new AppException(ErrorCode.AUTH_RATE_LIMITED, "Chưa đến giờ gửi lại email.");
         for (var old : related) {
             if (old.getStatus() == AuditNotificationStatus.PENDING || old.getStatus() == AuditNotificationStatus.FAILED) {
                 old.setStatus(AuditNotificationStatus.SUPERSEDED);

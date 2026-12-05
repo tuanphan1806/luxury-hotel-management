@@ -12,7 +12,7 @@ type Booking = {id: number; reservationCode: string; customerName?: string; stat
   paidAmount?: number; roomTypes?: {roomTypeName?: string; quantity: number}[]; refunds?: CustomerRefund[]};
 type Delivery = {id: number; type: string; status: string; attempts: number; created: string; sent?: string; error?: string; canResend: boolean};
 type Details = {cancellationId?: number; previousStatus?: string; reason?: string; actor?: string; cancelledAt?: string;
-  legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[];
+  legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[]; payoutStatuses?: Record<string,string>;
   restoration?: {id: number; status: string; reason: string; contactMethod: string; requestedBy: string; requestedAt: string; expiresAt: string; decisionReason?: string}};
 const names: Record<string,string> = {
   REFUND_ACCOUNT_CORRECTION:"Yêu cầu khách sửa tài khoản",
@@ -67,16 +67,16 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
         <p>{date(booking.checkIn)} – {date(booking.checkOut)}</p>
         {detail?.totalPaid != null && <p>Đã thanh toán cho đơn {money(detail.totalPaid)}</p>}
         <p>Đã hoàn {money(sent)} · Còn phải hoàn {money(remaining)}</p>
-        {outstanding.map(refund => <p key={refund.refundId} className="mt-1 text-xs">
-          {refund.refundCode} · {refund.channel === "CASH_AT_COUNTER" ? "Tiền mặt" : "Chuyển khoản"} · {money(Math.max(0, refund.amount - disbursed(refund)))}
-        </p>)}
+        {booking.refunds?.filter(r => r.status !== "CANCELLED").map(refund => <div key={refund.refundId} className="mt-2">
+          <p className="text-xs">{refund.refundCode} · {refund.channel === "CASH_AT_COUNTER" ? "Tiền mặt" : "Chuyển khoản"} · {money(refund.amount)}</p>
+          {refund.refundId && detail?.payoutStatuses?.[refund.refundId] && <p>{detail.payoutStatuses[refund.refundId]}</p>}
+        </div>)}
         {admin && booking.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.bankSummary && r.refundId).map(r =>
           <div key={r.refundId} className="mt-3">
             <RefundAccountEye key={"account-" + r.refundVersion} url={base + "/refunds/" + r.refundId + "/recipient-account"}
               label={"Tài khoản nhận tiền · " + r.refundCode} summary={r.bankSummary}/>
-            {r.waitingForRecipientCorrection && <p role="status">Đang chờ khách sửa tài khoản. Mã QR tạm khóa.</p>}
             {r.canRequestRecipientCorrection && r.refundId && r.refundVersion != null &&
-              <ReportWrongAccount key={r.refundVersion} label="Yêu cầu khách sửa tài khoản" bookingId={booking.id}
+              <ReportWrongAccount key={r.refundVersion} label="Yêu cầu khách sửa tài khoản" bookingId={booking.id} disabled={busy}
                 refundId={r.refundId} version={r.refundVersion} needsEvidence={Boolean(r.payoutReconciliationRequired || r.needsPayoutReview)}
                 onRequested={response => {
                   setResult(response.mailNeedsAttention ? "QR đã khóa. Hãy kiểm tra mục Email của đơn." : "Đã yêu cầu gửi email cho khách sửa tài khoản.");
