@@ -19,7 +19,7 @@ overrides:
   # Sentry and TypeScript ESLint callers is covered by dependency-globs tests.
   'glob@13': 14.0.6
   'minimatch@>=10': 11.0.8
-  'cross-spawn@7': 7.1.0
+  'cross-spawn@7': 7.1.1
   'terser@5': 5.51.3
   js-yaml: 4.3.2
   browserslist: 4.28.7
