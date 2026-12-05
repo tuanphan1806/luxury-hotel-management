@@ -1650,7 +1650,7 @@ export default function ReservationsManagement() {
         showToast(state === "AWAITING_CUSTOMER_INFO"
           ? "Đã hủy và giải phóng phòng. Khoản hoàn đang chờ khách bổ sung tài khoản."
           : state === "PENDING_BANK_CONFIRMATION"
-            ? "Khách đã có thông tin tài khoản hợp lệ; mở QR và chờ ngân hàng xác nhận tự động."
+            ? localize("Đã hủy đơn và giải phóng phòng. Xem khoản hoàn trong mục QR.", "Reservation cancelled and rooms released. Check the refund in the QR screen.")
             : "Đã hủy và tạo khoản hoàn qua QR.", "success");
       } else if (refundPayment && refundChannel === "CASH_AT_COUNTER") {
         const opened = await openPendingCashRefundForReservation(reservationId);
@@ -3940,12 +3940,15 @@ export default function ReservationsManagement() {
       {recoveryTarget && <CancellationOperationsModal booking={reservations.find(r => r.id === recoveryTarget.id) || recoveryTarget} admin={isAdmin} onClose={() => setRecoveryTarget(null)}
         onChanged={async () => { await Promise.all([loadReservations(), loadPendingRefunds()]); }}/>}
       {cancelTarget && (
-        <ViewportModal open onClose={() => setCancelTarget(null)} labelledBy="staff-cancel-title" busy={isActionLoading} panelClassName="max-w-lg" testId="staff-cancel-modal">
+        <ViewportModal open onClose={() => setCancelTarget(null)} labelledBy="staff-cancel-title" describedBy="staff-cancel-effect" busy={isActionLoading} panelClassName="max-w-lg" testId="staff-cancel-modal">
           <section className="flex min-h-0 flex-1 flex-col">
             <header className="border-b border-[#0F2A43]/10 px-6 py-5">
               <p className="text-xs font-bold uppercase tracking-[0.14em] text-rose-700">{localize("Hành động của nhân viên / quản trị viên", "Staff / Admin action")}</p>
               <h2 id="staff-cancel-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Hủy đơn", "Cancel reservation")} {cancelTarget.reservationCode}</h2>
-              <p className="mt-1 text-sm text-[#66727C]">Xác nhận hủy sẽ giải phóng phòng ngay. Khoản cần hoàn được theo dõi riêng.</p>
+              <p id="staff-cancel-effect" className="mt-1 text-sm text-[#66727C]">{localize(
+                "Khi bạn xác nhận, đơn chuyển sang “Đã hủy” và phòng có thể được đặt lại ngay.",
+                "When you confirm, the reservation is cancelled and the rooms are immediately available to book again.",
+              )}</p>
               <p className="mt-2 text-sm text-[#0F2A43]">{cancelTarget.customerName} · {cancelTarget.roomTypes?.map(line => line.roomTypeName + " × " + line.quantity).join(", ")}</p>
               <p className="text-sm">{new Date(cancelTarget.checkIn).toLocaleString("vi-VN")} – {new Date(cancelTarget.checkOut).toLocaleString("vi-VN")}</p>
             </header>
@@ -3971,23 +3974,27 @@ export default function ReservationsManagement() {
               {Math.max(0, (cancelTarget.paidAmount || 0) - (Number(cancellationPenaltyAmount) || 0)) > 0 && (
                 <>
                   <RefundChannelSelector value={refundChannel} onChange={setRefundChannel} localize={localize} />
-                  {refundChannel === "MANUAL_BANK_TRANSFER" && (
-                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm leading-6 text-amber-950">
-                      <p className="font-bold">{localize("Bước này chỉ gửi yêu cầu nhập tài khoản", "This step only requests bank details")}</p>
-                      <p className="mt-1">{localize("Đơn chưa chuyển sang CANCELLED. Khách phải nhập ngân hàng, số tài khoản và họ tên chủ tài khoản trong Đơn của tôi; sau đó staff mở QR và chờ ngân hàng xác nhận tự động.", "The reservation does not move to CANCELLED. The customer must enter their bank, account number, and account holder name in My bookings; staff then opens the QR and waits for automatic bank confirmation.")}</p>
-                    </div>
-                  )}
-                  {refundChannel === "CASH_AT_COUNTER" && (
-                    <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-sm leading-6 text-emerald-950">
-                      <p className="font-bold">{localize("Bước này chỉ tạo khoản hoàn tiền mặt chờ xác nhận", "This step only creates a pending cash refund")}</p>
-                      <p className="mt-1">{localize("Đơn chưa chuyển sang CANCELLED. Sau khi tạo, hệ thống mở bước riêng để staff xác nhận đã giao tiền trực tiếp; đóng modal mà chưa xác nhận sẽ giữ nguyên reservation.", "The reservation does not move to CANCELLED. A separate confirmation step opens after creation; closing it without confirmation keeps the reservation unchanged.")}</p>
-                    </div>
-                  )}
+                  <p role="status" className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4 text-sm leading-6 text-[#0F2A43]">
+                    {refundChannel === "MANUAL_BANK_TRANSFER"
+                      ? localize(
+                          "Nếu thiếu tài khoản nhận tiền, khoản hoàn sẽ chờ khách bổ sung bằng liên kết trong email hoặc trong mục Đơn của tôi. Khi đã có tài khoản, nhân viên dùng mã QR để chuyển tiền.",
+                          "If bank details are missing, the refund waits until the guest adds them via the email link or My bookings. Once the details are available, staff can use the QR code to transfer the money.",
+                        )
+                      : localize(
+                          "Khoản hoàn sẽ chờ giao tiền tại quầy. Bạn có thể đóng cửa sổ hoàn tiền và quay lại sau. Chỉ xác nhận đã giao tiền khi khách đã nhận đủ.",
+                          "The refund stays pending until the guest receives the cash at the desk. You can close the refund window and return later. Confirm the handover only after the guest has received the full amount.",
+                        )}
+                  </p>
                 </>
               )}
               {cancellationPenaltyError && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">{cancellationPenaltyError}</p>}
             </div>
-            <footer className="flex justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4"><button disabled={isActionLoading} onClick={() => setCancelTarget(null)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43]">{localize("Đóng", "Close")}</button><button disabled={isActionLoading || !cancelReason.trim()} onClick={handleStaffCancel} className="min-h-11 rounded-lg bg-rose-700 px-5 text-sm font-bold text-white disabled:opacity-50">{isActionLoading ? localize("Đang xử lý...", "Processing...") : Math.max(0, (cancelTarget.paidAmount || 0) - (Number(cancellationPenaltyAmount) || 0)) > 0 && refundChannel === "MANUAL_BANK_TRANSFER" ? localize("Duyệt hủy & tạo hoàn QR", "Approve & create QR refund") : Math.max(0, (cancelTarget.paidAmount || 0) - (Number(cancellationPenaltyAmount) || 0)) > 0 && refundChannel === "CASH_AT_COUNTER" ? localize("Duyệt hủy & tạo hoàn tiền mặt", "Approve & create cash refund") : localize("Xác nhận hủy và giữ tiền phạt", "Confirm cancellation and penalty")}</button></footer>
+            <footer className="flex justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
+              <button type="button" disabled={isActionLoading} onClick={() => setCancelTarget(null)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43]">{localize("Đóng", "Close")}</button>
+              <button type="button" disabled={isActionLoading || !cancelReason.trim()} onClick={handleStaffCancel} className="min-h-11 rounded-lg bg-rose-700 px-5 text-sm font-bold text-white disabled:opacity-50">
+                {isActionLoading ? localize("Đang xử lý...", "Processing...") : localize("Xác nhận hủy đơn", "Confirm cancellation")}
+              </button>
+            </footer>
           </section>
         </ViewportModal>
       )}
