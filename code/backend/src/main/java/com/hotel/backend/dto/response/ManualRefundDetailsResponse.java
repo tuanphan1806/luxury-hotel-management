@@ -28,6 +28,10 @@ public class ManualRefundDetailsResponse {
     private String accountHolderName;
     private String transferContent;
     private boolean payoutStartRequired;
+    private Instant payoutStartedAt;
+    private boolean waitingForRecipientCorrection;
+    private boolean canRequestRecipientCorrection;
+    private boolean recipientCorrectionUnderReview;
     private boolean payoutReconciliationRequired;
     private boolean payoutHandledByAnotherOperator;
     private String refundQrCodeUrl;

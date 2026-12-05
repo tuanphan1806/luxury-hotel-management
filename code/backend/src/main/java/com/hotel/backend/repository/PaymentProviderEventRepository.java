@@ -1,6 +1,7 @@
 package com.hotel.backend.repository;
 
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.entity.PaymentProviderEvent;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
@@ -13,6 +14,7 @@ import java.util.Optional;
 import java.util.List;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.EnumSet;
 
 public interface PaymentProviderEventRepository extends JpaRepository<PaymentProviderEvent, String> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -37,6 +39,11 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
 
     boolean existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(String code, String direction,
             Collection<com.hotel.backend.constant.PaymentProviderEventStatus> statuses);
+
+    default boolean hasOutgoingRefundEvidence(String refundCode) {
+        return existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refundCode, "out",
+                EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)));
+    }
 
     long countByReceivedAtUtcBetween(Instant from, Instant to);
 

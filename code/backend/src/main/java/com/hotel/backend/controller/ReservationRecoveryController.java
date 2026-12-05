@@ -9,6 +9,8 @@ import jakarta.validation.constraints.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.util.*;
 
@@ -19,6 +21,7 @@ import java.util.*;
 public class ReservationRecoveryController {
     private final ReservationCancellationService cancellations;
     private final BookingNoticeService notices;
+    private final RefundRecipientAccessService recipientAccess;
     private final PaymentRefundService refunds;
     private final IdempotencyService idempotency;
     private final com.hotel.backend.repository.ReservationRestorationRepository requests;
@@ -27,6 +30,33 @@ public class ReservationRecoveryController {
     public record Restore(@NotNull Long cancellationId, @NotBlank @Size(max=500) String reason,
             @NotBlank @Size(max=100) String contact, boolean consent) {}
     public record Version(@NotNull Long version) {}
+
+    public record Correction(@NotNull Long version, @NotNull Boolean confirmedUnpaid, @Size(max=500) String note) {}
+
+    @PostMapping("/{id}/refunds/{refundId}/recipient-correction")
+    @PreAuthorize("hasRole('ADMIN')")
+    public BookingNoticeService.CorrectionResult correct(@PathVariable long id, @PathVariable String refundId,
+            @Valid @RequestBody Correction request) {
+        return notices.requestCorrection(id, refundId, request.version(), request.confirmedUnpaid(), request.note());
+    }
+
+    @GetMapping("/{id}/refunds/{refundId}/recipient-account")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<RefundRecipientAccessService.Account> currentAccount(@PathVariable long id, @PathVariable String refundId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(recipientAccess.current(id, refundId));
+    }
+
+    @GetMapping("/{id}/recipient-history")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<List<RefundRecipientAccessService.Version>> recipientHistory(@PathVariable long id) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(recipientAccess.history(id));
+    }
+
+    @GetMapping("/{id}/recipient-history/{recipientId}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<RefundRecipientAccessService.Account> historicalAccount(@PathVariable long id, @PathVariable String recipientId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(recipientAccess.historical(id, recipientId));
+    }
 
     @GetMapping("/{id}/cancellation")
     public ReservationCancellationService.Details details(@PathVariable long id) { return cancellations.details(id); }

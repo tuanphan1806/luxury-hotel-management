@@ -5,6 +5,8 @@ import ViewportModal from "@/components/UI/ViewportModal";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
+import { RefundAccountEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
+import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
 
 type Booking = {id: number; reservationCode: string; customerName?: string; status: string; checkIn: string; checkOut: string;
   paidAmount?: number; roomTypes?: {roomTypeName?: string; quantity: number}[]; refunds?: CustomerRefund[]};
@@ -13,6 +15,7 @@ type Details = {cancellationId?: number; previousStatus?: string; reason?: strin
   legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[];
   restoration?: {id: number; status: string; reason: string; contactMethod: string; requestedBy: string; requestedAt: string; expiresAt: string; decisionReason?: string}};
 const names: Record<string,string> = {
+  REFUND_ACCOUNT_CORRECTION:"Yêu cầu khách sửa tài khoản",
   PENDING:"Chờ xử lý", PROCESSING:"Đang gửi", SENT:"Đã gửi", FAILED:"Gửi lỗi, chờ thử lại", PERMANENT_FAILURE:"Gửi thất bại",
   REVIEW_REQUIRED:"Cần kiểm tra", SUPERSEDED:"Đã dừng gửi", BOOKING_RESTORED:"Đính chính khôi phục", REFUND_ACCOUNT:"Yêu cầu tài khoản",
   REFUND_REMINDER:"Nhắc bổ sung tài khoản", REFUND_COMPLETED:"Xác nhận hoàn tiền", BOOKING_CANCELLED:"Thông báo hủy",
@@ -67,6 +70,20 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
         {outstanding.map(refund => <p key={refund.refundId} className="mt-1 text-xs">
           {refund.refundCode} · {refund.channel === "CASH_AT_COUNTER" ? "Tiền mặt" : "Chuyển khoản"} · {money(Math.max(0, refund.amount - disbursed(refund)))}
         </p>)}
+        {admin && booking.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.bankSummary && r.refundId).map(r =>
+          <div key={r.refundId} className="mt-3">
+            <RefundAccountEye key={"account-" + r.refundVersion} url={base + "/refunds/" + r.refundId + "/recipient-account"}
+              label={"Tài khoản nhận tiền · " + r.refundCode} summary={r.bankSummary}/>
+            {r.waitingForRecipientCorrection && <p role="status">Đang chờ khách sửa tài khoản. Mã QR tạm khóa.</p>}
+            {r.canRequestRecipientCorrection && r.refundId && r.refundVersion != null &&
+              <ReportWrongAccount key={r.refundVersion} label="Yêu cầu khách sửa tài khoản" bookingId={booking.id}
+                refundId={r.refundId} version={r.refundVersion} needsEvidence={Boolean(r.payoutReconciliationRequired || r.needsPayoutReview)}
+                onRequested={response => {
+                  setResult(response.mailNeedsAttention ? "QR đã khóa. Hãy kiểm tra mục Email của đơn." : "Đã yêu cầu gửi email cho khách sửa tài khoản.");
+                  void Promise.all([refresh(), onChanged()]).catch(cause => setError(getApiErrorMessage(cause, "Hãy mở lại hồ sơ để xem trạng thái mới.")));
+                }}/>}
+          </div>)}
+        {admin && booking.refunds?.some(r => r.bankSummary) && <SavedRefundAccounts bookingId={booking.id}/>}
         {detail?.previousStatus && <p>Trước khi hủy · {names[detail.previousStatus] || detail.previousStatus}</p>}
         {detail?.reason && <p>Lý do hủy · {detail.reason} ({detail.actor})</p>}</div>
       {!detail && !error && <p role="status">Đang tải hồ sơ…</p>}
@@ -89,11 +106,11 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
         {pending && <button className={button} disabled={busy || !reason.trim()} onClick={()=>void run("/restorations/"+rr.id+"/withdraw",{reason},"Đã rút yêu cầu.")}>Rút yêu cầu của tôi</button>}
         </div></section>}
       {admin && outstanding.some(r => r.needsPayoutReview || r.verifiedUnpaid) && <section className="space-y-2 rounded-xl border p-3">
-        <label className="block font-bold">Căn cứ đối soát tại ngân hàng hoặc quỹ tiền mặt
+        <label className="block font-bold">Kết quả kiểm tra giao dịch tại ngân hàng hoặc tại quầy
           <textarea maxLength={500} className={field} value={reconciliation} onChange={e=>setReconciliation(e.target.value)}/></label>
         {outstanding.filter(r => r.needsPayoutReview || r.verifiedUnpaid).map(r =>
           <button key={r.refundId} disabled={busy || !reconciliation.trim()} className={button} onClick={()=>void run("/refunds/"+r.refundId+(r.verifiedUnpaid?"/resume":"/verify-unpaid"),{reason:reconciliation},"Đã lưu kết quả đối soát.")}>
-            {r.verifiedUnpaid ? "Mở lại khoản đã xác minh chưa chi" : "Xác nhận đã đối soát và chưa chi"} · {r.refundCode}</button>)}
+            {r.verifiedUnpaid ? "Mở lại khoản hoàn" : "Xác nhận chưa trả tiền"} · {r.refundCode}</button>)}
       </section>}
       {detail?.replacementId && <p>Đã liên kết đơn mới #{detail.replacementId}</p>}
       {detail?.canLinkReplacement && <section className="space-y-2">

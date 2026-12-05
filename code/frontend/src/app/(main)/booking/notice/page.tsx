@@ -7,7 +7,7 @@ import RefundRecipientForm from "@/components/refunds/RefundRecipientForm";
 
 type Notice = {
   reservationId: number; reservationCode: string; status: string; refundStatus?: string;
-  amount?: number; canEdit: boolean; checkIn: string; checkOut: string;
+  amount?: number; canEdit: boolean; correctionRequested?: boolean; payoutStartedAt?: string; checkIn: string; checkOut: string;
   recipient?: { bankName?: string; accountNumberMasked?: string };
 };
 const labels: Record<string, string> = {
@@ -54,9 +54,12 @@ export default function BookingNoticePage() {
       {notice.refundStatus && <p>Khoản hoàn {notice.amount?.toLocaleString("vi-VN")} đ · {notice.refundStatus === "CANCELLED" ? "Đã hủy yêu cầu hoàn" : labels[notice.refundStatus]}</p>}
       {!notice.canEdit && notice.recipient && notice.refundStatus !== "CANCELLED" && <div className="rounded-xl bg-slate-50 p-4">
         <p>Tài khoản nhận hoàn · {notice.recipient.bankName} · {notice.recipient.accountNumberMasked}</p>
-        <p className="mt-1 text-sm">Tài khoản đã được khóa để đối chiếu khoản hoàn.</p>
+        <p className="mt-1 text-sm">{notice.payoutStartedAt && notice.refundStatus !== "SUCCEEDED"
+          ? "Nhân viên đã bắt đầu chuyển lúc " + new Date(notice.payoutStartedAt).toLocaleString("vi-VN", {timeZone:"Asia/Ho_Chi_Minh"}) + ". Nếu thông tin sai, hãy liên hệ khách sạn."
+          : "Tài khoản đã khóa để kiểm tra khoản hoàn."}</p>
       </div>}
-      {notice.canEdit && link && <RefundRecipientForm reservationId={notice.reservationId} noticeId={link.id} noticeToken={link.token}
+      {notice.canEdit && notice.correctionRequested && <p role="status">Khách sạn đang chờ bạn sửa tài khoản. Hãy kiểm tra ngân hàng, số tài khoản và tên chủ tài khoản rồi bấm Lưu thông tin nhận tiền.</p>}
+      {notice.canEdit && link && <RefundRecipientForm reservationId={notice.reservationId} noticeId={link.id} noticeToken={link.token} correctionRequested={notice.correctionRequested}
         route="MANUAL_BANK_TRANSFER" status={notice.recipient ? "SUBMITTED" : "REQUIRED"}
         bankSummary={[notice.recipient?.bankName, notice.recipient?.accountNumberMasked].filter(Boolean).join(" · ")}
         onSaved={() => void refresh()} />}

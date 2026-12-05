@@ -36,6 +36,8 @@ public class PaymentRefund {
     private Instant payoutStartedAt;
     private String payoutStartedBy;
     private Instant noPayoutVerifiedAt;
+    private Instant recipientCorrectionRequestedAt;
+    private Long recipientQrVersion;
     @Column(nullable = false)
     private boolean payoutReconciliationRequired;
 
@@ -202,6 +204,17 @@ public class PaymentRefund {
 
     public boolean isManualFallbackOpen() {
         return isAwaitingBankConfirmation() && manualFallbackOpenedAtUtc != null;
+    }
+
+    public boolean isWaitingForRecipientCorrection() {
+        return recipientCorrectionRequestedAt != null && !payoutReconciliationRequired
+                && !voidedByRestoration && isAwaitingBankConfirmation();
+    }
+
+    public boolean canRequestRecipientCorrection() {
+        return isAwaitingBankConfirmation() && recipientCorrectionRequestedAt == null && !voidedByRestoration
+                && noPayoutVerifiedAt == null && !isManualFallbackOpen() && proofAsset == null
+                && manualTransferredAtUtc == null && providerRefundTxnId == null && actualRefundAmount == null;
     }
 
     public long disbursedAmount() {
