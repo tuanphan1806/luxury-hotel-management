@@ -15,10 +15,10 @@ overrides:
   source-map-js: 1.2.2
   follow-redirects: 1.16.2
   'vite@7': 7.3.7
-  # Preserve legacy ESLint glob@7/minimatch@3 APIs; compatibility of the modern
-  # Sentry and TypeScript ESLint callers is covered by dependency-globs tests.
+  # flat-cache 4 keeps ESLint's cache API and removes its dependency on glob 7.
+  'file-entry-cache@6>flat-cache': 4.0.1
   'glob@13': 14.0.6
-  'minimatch@>=10': 11.0.8
+  'minimatch@>=10': 11.0.10
   'cross-spawn@7': 7.1.1
   'terser@5': 5.51.3
   js-yaml: 4.3.2
