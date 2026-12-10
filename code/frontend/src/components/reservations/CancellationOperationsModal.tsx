@@ -8,7 +8,7 @@ import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
 import { RefundAccountEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
 import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
 
-type Booking = {id: number; reservationCode: string; customerName?: string; status: string; checkIn: string; checkOut: string;
+export type CancellationBooking = {id: number; reservationCode: string; customerName?: string; status: string; checkIn: string; checkOut: string;
   paidAmount?: number; roomTypes?: {roomTypeName?: string; quantity: number}[]; refunds?: CustomerRefund[]};
 type Delivery = {id: number; type: string; status: string; attempts: number; created: string; sent?: string; error?: string; canResend: boolean};
 type Details = {cancellationId?: number; previousStatus?: string; reason?: string; actor?: string; cancelledAt?: string;
@@ -27,8 +27,8 @@ const money = (n: number) => n.toLocaleString("vi-VN") + " đ";
 const disbursed = (refund: CustomerRefund) => refund.disbursedAmount ?? (refund.status === "SUCCEEDED" ? refund.amount : 0);
 const date = (s: string) => new Date(s).toLocaleString("vi-VN");
 
-export default function CancellationOperationsModal({ booking, admin, onClose, onChanged }:
-  { booking: Booking; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
+export default function CancellationOperationsModal({ booking, expectedCancellationId, admin, onClose, onChanged }:
+  { booking: CancellationBooking; expectedCancellationId?: number; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const [detail, setDetail] = useState<Details>();
   const [reason, setReason] = useState("");
   const [replacementCode, setReplacementCode] = useState("");
@@ -48,8 +48,11 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
     try {
       const response = await apiClient.post(base + path, body, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
       clearIdempotencyKey(scope);
-      await refresh(); await onChanged();
-      setReason(""); setContact(""); setConsent(false); setResult(response.data?.status === "EXPIRED" ? "Yêu cầu đã hết hạn. Hãy xác nhận lại với khách." : message);
+      setReason(""); setContact(""); setConsent(false);
+      setResult(response.data?.status === "EXPIRED" ? "Yêu cầu đã hết hạn. Hãy xác nhận lại với khách." : message);
+      try {
+        await refresh(); await onChanged();
+      } catch (e) { setError(getApiErrorMessage(e, "Đã lưu. Hãy mở lại hồ sơ để xem trạng thái mới.")); }
     } catch (e) { setError(getApiErrorMessage(e, "Không thể lưu thao tác.")); await refresh().catch(() => undefined); }
     finally { setBusy(false); }
   };
@@ -59,6 +62,13 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
   const outstanding = (booking.refunds || []).filter(r => r.status !== "SUCCEEDED" && r.status !== "CANCELLED");
   const sent = (booking.refunds || []).reduce((sum, refund) => sum + disbursed(refund), 0);
   const remaining = outstanding.reduce((sum, refund) => sum + Math.max(0, refund.amount - disbursed(refund)), 0);
+  if (expectedCancellationId != null && detail?.cancellationId !== expectedCancellationId) {
+    return <ViewportModal open labelledBy="recovery-title" onClose={onClose} panelClassName="max-w-xl">
+      <div className="space-y-3 p-5"><h2 id="recovery-title" className="font-bold">Hồ sơ hủy · {booking.reservationCode}</h2>
+        <p role="status">{error || (detail ? "Đơn đã có lần hủy khác. Hãy mở dòng nhật ký mới nhất." : "Đang tải hồ sơ hủy…")}</p>
+        <button className={button} onClick={onClose}>Đóng</button></div>
+    </ViewportModal>;
+  }
   return <ViewportModal open labelledBy="recovery-title" onClose={onClose} busy={busy} panelClassName="max-w-xl">
     <header className="border-b p-5"><h2 id="recovery-title" className="text-xl font-bold text-[#0F2A43]">Hồ sơ hủy · {booking.reservationCode}</h2>
       <p className="mt-1 text-sm">{booking.customerName} · {names[booking.status] || booking.status}</p></header>
@@ -93,10 +103,10 @@ export default function CancellationOperationsModal({ booking, admin, onClose, o
       {detail && !detail.cancellationId && !detail.legacyPending && <p>Đơn chưa có sự kiện hủy đủ dữ liệu để khôi phục trực tiếp.</p>}
       {(detail?.legacyPending || canRequest || pending) && <section className="space-y-3">
         {canRequest && <><p>Tồn phòng được kiểm tra lại khi admin duyệt yêu cầu.</p><label className="block font-semibold">Cách liên hệ khách
-          <input maxLength={100} className={field} value={contact} onChange={e=>setContact(e.target.value)}/></label>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>Khách đã xác nhận muốn giữ phòng</label></>}
+          <input maxLength={100} className={field} value={contact} disabled={busy} onChange={e=>setContact(e.target.value)}/></label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/>Khách đã xác nhận muốn giữ phòng</label></>}
         <label className="block font-semibold">{pending && admin ? "Căn cứ xác minh chưa chi tiền khi duyệt, hoặc lý do từ chối" : "Lý do thao tác"}
-          <textarea maxLength={500} rows={2} className={field} value={reason} onChange={e=>setReason(e.target.value)}/></label>
+          <textarea maxLength={500} rows={2} className={field} value={reason} disabled={busy} onChange={e=>setReason(e.target.value)}/></label>
         <div className="flex flex-wrap gap-2">
         {detail?.legacyPending && <button className={button} disabled={busy || !reason.trim() || !!detail.blocker} onClick={()=>void run("/finalize",{reason},"Đã chốt hủy và giải phóng phòng.")}>Chốt hủy đặt phòng</button>}
         {canRequest && <button className={button} disabled={busy || !reason.trim() || !contact.trim() || !consent}

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.hotel.backend.constant.AuditNotificationStatus;
 import com.hotel.backend.constant.AuditScope;
+import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.ReservationAuditAction;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.constant.UserType;
@@ -162,7 +163,7 @@ public class ReservationAuditService {
         }
 
         Actor actor = actorOverride != null ? actorOverride : currentActor();
-        Instant occurredAt = Instant.now();
+        Instant occurredAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         ReservationAuditLog audit = ReservationAuditLog.builder()
                 .reservationId(reservation != null ? reservation.getId() : null)
                 .reservationCode(reservation != null ? reservation.getReservationCode() : null)
@@ -193,6 +194,20 @@ public class ReservationAuditService {
         }
         if (action.requiresAlert()) enqueueAlert(audit);
         return audit;
+    }
+
+    public void recordDeskTransition(Reservation booking, ReservationAuditAction action, ReservationStatus before,
+                                    long netPaid, String message) {
+        record(booking, "RESERVATION", booking.getId().toString(), action, message, Map.of("status", before.name()),
+                Map.of("status", booking.getStatus().name()), Map.of("reservationVersion", booking.getVersion(),
+                        "netPaid", netPaid), null, null);
+    }
+
+    public void recordCorrection(Reservation booking, ReservationAuditLog original, ReservationStatus before,
+                                 String message, String reason) {
+        record(booking, "RESERVATION", booking.getId().toString(), ReservationAuditAction.RESERVATION_CORRECTED,
+                message, Map.of("status", before.name()), Map.of("status", booking.getStatus().name()),
+                Map.of("sourceAuditId", original.getId(), "reason", reason), null, "RESERVATION_CORRECTION:" + original.getId());
     }
 
     private void enqueueAlert(ReservationAuditLog audit) {

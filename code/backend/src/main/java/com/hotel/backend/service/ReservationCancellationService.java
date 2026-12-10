@@ -32,9 +32,9 @@ public class ReservationCancellationService {
     private final ReservationCancellationRepository decisions;
     private final ReservationRestorationRepository requests;
     private final RoomHoldRepository holds;
-    private final RoomTypeRepository types;
+    private final ReservationCapacityCheck capacity;
     private final ReservationRoomTypeRepository lines;
-    private final RoomInventoryService inventory;
+    private final ReservationAuditLogRepository logs;
     private final PaymentRefundRepository refunds;
     private final PaymentTransactionRepository payments;
     private final PaymentProviderEventRepository bankEvents;
@@ -216,11 +216,17 @@ public class ReservationCancellationService {
         request.setDecidedBy(actor);
         request.setDecidedAt(Instant.now());
         request.setDecisionReason(evidence);
-        audit.record(booking, ReservationAuditAction.CANCEL, switch (status) {
-            case APPROVED -> "Đã khôi phục đặt phòng. Căn cứ xác minh chưa chi tiền: " + evidence;
-            case REJECTED -> "Từ chối khôi phục: " + evidence;
-            default -> "Rút yêu cầu khôi phục: " + evidence;
-        });
+        String message = switch (status) {
+            case APPROVED -> "Đã khôi phục đặt phòng. " + evidence;
+            case REJECTED -> "Từ chối khôi phục. " + evidence;
+            default -> "Rút yêu cầu khôi phục. " + evidence;
+        };
+        var original = logs.findByDedupKey("STAFF_CANCELLATION:" + decision.getId());
+        if (status == APPROVED && original.isPresent()) {
+            audit.recordCorrection(booking, original.get(), ReservationStatus.CANCELLED, message, evidence);
+        } else {
+            audit.record(booking, ReservationAuditAction.CANCEL, message);
+        }
         return request;
     }
 
@@ -250,9 +256,11 @@ public class ReservationCancellationService {
 
     private void checkBookingEligibility(Reservation booking, ReservationCancellation decision) {
         if (booking.getStatus() != ReservationStatus.CANCELLED || booking.getActualCheckIn() != null
-                || decision.getReplacementId() != null || decision.isLegacy() || decision.getRestoredAt() != null || !STAFF_CANCELLED.equals(decision.getKind())
+                || decision.getReplacementId() != null || decision.isLegacy() || decision.getRestoredAt() != null
+                || !(STAFF_CANCELLED.equals(decision.getKind()) || (STAFF_REJECTED.equals(decision.getKind())
+                        && decision.getPreviousStatus() == ReservationStatus.DRAFT))
                 || !(decision.getPreviousStatus() == ReservationStatus.DRAFT || decision.getPreviousStatus() == ReservationStatus.CONFIRMED))
-            throw invalid("Chỉ khôi phục đơn nhân viên hủy nhầm có đủ dữ liệu trước khi hủy");
+            throw invalid("Chỉ có thể khôi phục khi biết trạng thái đơn trước lần nhân viên hủy hoặc từ chối này.");
         // Stay times and hold expirations use the same local clock as check-in and no-show processing.
         var now = LocalDateTime.now();
         if (!booking.getCheckOut().isAfter(now) || !booking.getCheckIn().plusMinutes(Math.max(0, noShowGraceMinutes)).isAfter(now))
@@ -300,23 +308,8 @@ public class ReservationCancellationService {
 
     private void checkInventory(Reservation booking, ReservationCancellation decision, boolean acquire) {
         var items = lines.findDetailsByReservationId(booking.getId());
-        if (items.isEmpty()) throw invalid("Thiếu chi tiết hạng phòng");
-        var demand = new TreeMap<Long, Integer>();
-        items.forEach(item -> demand.merge(item.getRoomType().getId(), item.getQuantity(), Integer::sum));
         var now = LocalDateTime.now();
-        var start = booking.getCheckIn();
-        var end = booking.getInventoryProtectedUntil();
-        if (end == null || end.isBefore(booking.getCheckOut())) end = booking.getCheckOut();
-        if (acquire) demand.keySet().forEach(type -> types.findByIdForUpdate(type).orElseThrow(() -> invalid("Thiếu hạng phòng")));
-        Map<Long, LocalDateTime> ends = new TreeMap<>();
-        for (Long typeId : demand.keySet()) ends.put(typeId, end);
-        var occupied = inventory.demand(start, ends, booking.getId(), now);
-        for (var item : demand.entrySet()) {
-            var type = types.findById(item.getKey()).orElseThrow(() -> invalid("Thiếu hạng phòng"));
-            if (!Boolean.TRUE.equals(type.getActive()) || types.countAvailableRoomsByType(type.getId(), !start.isAfter(now))
-                    - occupied.getOrDefault(type.getId(), RoomInventoryService.Demand.NONE).total() < item.getValue())
-                throw invalid("Không đủ phòng hạng " + type.getTypeName() + " trong toàn bộ thời gian lưu trú");
-        }
+        capacity.requireCapacity(booking, items, booking.getCheckIn(), now, acquire);
         for (var item : items) {
             var hold = item.getRoomHold();
             if (hold == null) continue; // An unheld draft does not acquire a hold until its payment session starts.

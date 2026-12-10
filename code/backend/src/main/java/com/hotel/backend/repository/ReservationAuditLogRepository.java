@@ -19,6 +19,9 @@ public interface ReservationAuditLogRepository extends JpaRepository<Reservation
     List<ReservationAuditLog> findByReservationIdOrderByCreatedAtDesc(Long reservationId);
 
     boolean existsByDedupKey(String dedupKey);
+    java.util.Optional<ReservationAuditLog> findByDedupKey(String dedupKey);
+    boolean existsByReservationIdAndIdGreaterThanAndActionIn(Long reservationId, Long id,
+            Collection<com.hotel.backend.constant.ReservationAuditAction> actions);
 
     @Query("""
             select count(a) > 0 from ReservationAuditLog a

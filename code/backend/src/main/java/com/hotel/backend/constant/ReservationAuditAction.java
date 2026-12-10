@@ -15,6 +15,7 @@ public enum ReservationAuditAction {
     PRINT_INVOICE,
     CANCEL,
     MARK_NO_SHOW,
+    RESERVATION_CORRECTED,
     SESSION_EXPIRED,
     PAYMENT_ABANDONED,
     PAYMENT_RECEIVED,

@@ -1278,12 +1278,12 @@ public class ReservationServiceImpl implements ReservationService {
         reservation.setCancellationFee(BigDecimal.valueOf(amounts.penaltyAmount()));
         reservation.setRefundableAmount(BigDecimal.valueOf(refundableAmount));
         cancellationService.finish(reservation, decision);
+        var detail = cancellationAuditDetail(amounts, refundChannel);
+        detail.put("cancellationId", decision.getId());
         auditService.record(reservation, "RESERVATION", String.valueOf(reservationId), ReservationAuditAction.CANCEL,
                 "Nhân viên đã hủy và giải phóng phòng. Số tiền cần hoàn " + amounts.refundAmount() + " VND",
                 Map.of("status", oldStatus.name()), Map.of("status", ReservationStatus.CANCELLED.name()),
-                cancellationAuditDetail(amounts, refundChannel),
-                UUID.randomUUID().toString(),
-                null);
+                detail, UUID.randomUUID().toString(), "STAFF_CANCELLATION:" + decision.getId());
 
         log.info("Staff cancellation: reservationId={} refundRequested={} refundAmount={}",
                 reservationId, amounts.refundAmount() > 0L, amounts.refundAmount());
@@ -1312,7 +1312,8 @@ public class ReservationServiceImpl implements ReservationService {
         // Dùng số tiền ròng trong ledger thay vì chỉ đếm payment SUCCESS.
         // Payment SePay có phần thừa sẽ mang REFUND_PENDING nhưng phần cọc
         // hợp lệ vẫn phải được phép xác nhận reservation.
-        if (getNetPaidAmount(reservationId) < requiredDeposit) {
+        long netPaid = getNetPaidAmount(reservationId);
+        if (netPaid < requiredDeposit) {
             throw new AppException(ErrorCode.RESERVATION_PAYMENT_REQUIRED,
                     String.format("Cần thanh toán tối thiểu %,d VND để xác nhận đặt phòng", requiredDeposit));
         }
@@ -1340,10 +1341,9 @@ public class ReservationServiceImpl implements ReservationService {
         });
 
         reservation.setStatus(ReservationStatus.CONFIRMED);
-        reservationRepository.save(reservation);
-
-        auditService.record(reservation, ReservationAuditAction.CONFIRM,
-                "Xác nhận đơn sau khi kiểm tra tiền cọc");
+        reservationRepository.saveAndFlush(reservation);
+        auditService.recordDeskTransition(reservation, ReservationAuditAction.CONFIRM, ReservationStatus.DRAFT,
+                netPaid, "Xác nhận đơn sau khi kiểm tra tiền cọc");
 
         log.info("Reservation confirmed: id={}", reservationId);
         return responseAssembler
@@ -1434,7 +1434,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             throw new AppException(ErrorCode.RESERVATION_CANNOT_CHECKIN);
         }
         LocalDateTime actualCheckIn = LocalDateTime.now();
-        validateCheckInTime(reservation, actualCheckIn);
+        pricingV2LifecycleService.validateCheckInTime(reservation, actualCheckIn);
         if (requests == null || requests.isEmpty()) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Phải chọn phòng để check-in");
         }
@@ -2461,9 +2461,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         reservation.setCancellationFee(BigDecimal.ZERO);
         reservation.setRefundableAmount(BigDecimal.valueOf(acceptedPaid + existingRequiredRefund));
         cancellationService.finish(reservation, decision);
-        auditService.record(reservation, ReservationAuditAction.CANCEL,
+        auditService.record(reservation, "RESERVATION", reservationId.toString(), ReservationAuditAction.CANCEL,
                 "Đã từ chối đặt phòng và giải phóng phòng. Lý do " + reason
-                        + ". Số tiền cần hoàn " + (acceptedPaid + existingRequiredRefund) + " VND");
+                        + ". Số tiền cần hoàn " + (acceptedPaid + existingRequiredRefund) + " VND",
+                Map.of("status", ReservationStatus.DRAFT.name()), Map.of("status", ReservationStatus.CANCELLED.name()),
+                Map.of("cancellationId", decision.getId()), null, "STAFF_CANCELLATION:" + decision.getId());
         return responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
     }
@@ -2603,8 +2605,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Chỉ có thể ghi nhận no-show từ " + eligibleAt);
         }
         reservation.setStatus(ReservationStatus.NO_SHOW);
-        reservationRepository.save(reservation);
-        auditService.record(reservation, ReservationAuditAction.MARK_NO_SHOW, "Ghi nhận khách không đến");
+        reservationRepository.saveAndFlush(reservation);
+        auditService.recordDeskTransition(reservation, ReservationAuditAction.MARK_NO_SHOW, ReservationStatus.CONFIRMED,
+                getNetPaidAmount(reservationId), "Ghi nhận khách không đến");
         log.info("Reservation marked NO_SHOW: id={}", reservationId);
         return responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
@@ -2891,35 +2894,6 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         return EmailFormatValidator.isValidOptional(value);
     }
 
-    private void validateCheckInTime(
-            Reservation reservation,
-            LocalDateTime now) {
-        LocalDateTime earliestAllowed = reservation.getCheckIn().minusHours(2);
-        if (now.isBefore(earliestAllowed)) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Chỉ có thể check-in sớm tối đa 2 giờ so với thời gian đã đặt");
-        }
-        if (!now.isBefore(reservation.getCheckOut())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Đã quá thời gian trả phòng dự kiến, reservation cần được nhân viên xử lý lại");
-        }
-        // Reaching the no-show grace threshold only makes the reservation
-        // eligible for an explicit staff no-show action; it must not silently
-        // turn a still-CONFIRMED reservation into a rejected check-in. Keep
-        // the legacy next-calendar-day boundary, while Pricing V2 overnight
-        // reservations may arrive after midnight as long as their scheduled
-        // checkout has not passed.
-        boolean arrivalDatePassed = reservation.getCheckIn().toLocalDate()
-                .isBefore(now.toLocalDate());
-        boolean v2OvernightLateArrival =
-                pricingV2LifecycleService.supports(reservation)
-                        && reservation.getDisplayPackageSummary()
-                                == StayPackage.OVERNIGHT;
-        if (arrivalDatePassed && !v2OvernightLateArrival) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Đã qua ngày nhận phòng; nhân viên cần xử lý reservation là no-show");
-        }
-    }
 
     /**
      * Pricing V2 replays the versioned package policy from immutable line

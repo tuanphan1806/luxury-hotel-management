@@ -39,6 +39,36 @@ public class PricingV2LifecycleService {
     private final ReservationRateSnapshotRepository snapshotRepository;
     private final CanonicalJsonHasher jsonHasher;
 
+    public void validateCheckInTime(
+            Reservation reservation,
+            LocalDateTime now) {
+        LocalDateTime earliestAllowed = reservation.getCheckIn().minusHours(2);
+        if (now.isBefore(earliestAllowed)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Chỉ có thể check-in sớm tối đa 2 giờ so với thời gian đã đặt");
+        }
+        if (!now.isBefore(reservation.getCheckOut())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Đã quá thời gian trả phòng dự kiến, reservation cần được nhân viên xử lý lại");
+        }
+        // Reaching the no-show grace threshold only makes the reservation
+        // eligible for an explicit staff no-show action; it must not silently
+        // turn a still-CONFIRMED reservation into a rejected check-in. Keep
+        // the legacy next-calendar-day boundary, while Pricing V2 overnight
+        // reservations may arrive after midnight as long as their scheduled
+        // checkout has not passed.
+        boolean arrivalDatePassed = reservation.getCheckIn().toLocalDate()
+                .isBefore(now.toLocalDate());
+        boolean v2OvernightLateArrival =
+                supports(reservation)
+                        && reservation.getDisplayPackageSummary()
+                                == StayPackage.OVERNIGHT;
+        if (arrivalDatePassed && !v2OvernightLateArrival) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Đã qua ngày nhận phòng; nhân viên cần xử lý reservation là no-show");
+        }
+    }
+
     public boolean supports(Reservation reservation) {
         return reservation != null
                 && reservation.getPricingVersion()
