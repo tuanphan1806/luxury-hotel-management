@@ -18,10 +18,11 @@ RUN mvn -s render-settings.xml -B -ntp -C -Pprod -DskipTests \
     && cp target/backend-*.jar /workspace/backend.jar
 
 FROM eclipse-temurin:17-jre-jammy AS runtime-base
-# Refresh APT/OpenSSL even when the base image predates Ubuntu security patches.
+# Refresh APT, OpenSSL and glibc when the runtime image predates Ubuntu security patches.
 # No retries while bootstrapping the APT fix (CVE-2026-109518).
 RUN apt-get -o Acquire::Retries=0 update \
-    && apt-get -o Acquire::Retries=0 install --yes --no-install-recommends apt libapt-pkg6.0 curl openssl libssl3 \
+    && apt-get -o Acquire::Retries=0 install --yes --no-install-recommends \
+        apt libapt-pkg6.0 curl openssl libssl3 libc6 libc-bin locales \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system hotel \
     && useradd --system --gid hotel --home-dir /app --shell /usr/sbin/nologin hotel
