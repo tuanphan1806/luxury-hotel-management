@@ -680,6 +680,7 @@ const ACTION_LABELS: Record<string, string> = {
   GUEST_MOVED_DURING_STAY: "Chuyển khách giữa các phòng",
   GUEST_PROFILE_UPDATED: "Cập nhật hồ sơ khách lưu trú",
   CANCEL: "Hủy đặt phòng", MARK_NO_SHOW: "Ghi nhận khách không đến",
+  RESERVATION_CORRECTED: "Sửa thao tác đặt phòng",
   UPDATE_CHECKOUT_FEE: "Điều chỉnh phụ phí", REFUND: "Xử lý hoàn tiền",
   PAYMENT_RECEIVED: "Ghi nhận thanh toán", PAYMENT_SESSION_CREATED: "Tạo phiên thanh toán",
   ROOM_HOLD_RELEASED_MANUALLY: "Nhả giữ phòng thủ công",

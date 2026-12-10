@@ -15,6 +15,7 @@ public enum ErrorCode {
 
     // ── Reservation ──────────────────────────────────────────
     RESERVATION_NOT_FOUND(5001, "Không tìm thấy đặt phòng", HttpStatus.NOT_FOUND),
+    RESERVATION_CORRECTION_CONFLICT(5024, "Không thể sửa thao tác đặt phòng này", HttpStatus.CONFLICT),
     RESERVATION_CODE_DUPLICATE(5002, "Mã đặt phòng đã tồn tại", HttpStatus.CONFLICT),
     RESERVATION_INVALID_DATE(5003, "Thời gian check-out phải sau thời gian check-in", HttpStatus.BAD_REQUEST),
     RESERVATION_CHECKIN_PAST(5004, "Thời gian check-in phải sau thời điểm hiện tại", HttpStatus.BAD_REQUEST),

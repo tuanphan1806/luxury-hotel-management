@@ -16,6 +16,15 @@ import com.hotel.backend.service.RefundRecipientService;
 import com.hotel.backend.service.ReservationService;
 import com.hotel.backend.service.RoomInventoryService;
 import com.hotel.backend.service.CashierShiftService;
+import com.hotel.backend.service.ReservationAuditCorrectionService;
+import com.hotel.backend.service.ReservationAuditService;
+import com.hotel.backend.controller.AdminAuditController;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import java.util.concurrent.*;
+import static com.hotel.backend.service.ReservationAuditCorrectionService.Operation.*;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -77,6 +86,218 @@ class ReservationScenarioIntegrationTest {
     @Autowired AuditNotificationOutboxRepository outbox;
     @Autowired EntityManager entityManager;
     @Autowired CashierShiftService cashierShiftService;
+    @Autowired ReservationAuditCorrectionService corrections;
+    @Autowired ReservationAuditService audit;
+    @Autowired AdminAuditController auditController;
+    @Autowired TransactionTemplate transaction;
+
+    private ReservationAuditLog latestEvent(long id, ReservationAuditAction action) {
+        return recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(id).stream()
+                .filter(row -> row.getAction() == action).findFirst().orElseThrow();
+    }
+
+    private void markLateArrival(Reservation booking) {
+        var now = LocalDateTime.now();
+        booking.setCheckIn(now.minusHours(7));
+        booking.setCheckOut(now.plusHours(4));
+        booking.setInventoryProtectedUntil(now.plusHours(4));
+        booking.setDisplayPackageSummary(StayPackage.OVERNIGHT);
+        reservationService.markNoShow(booking.getId());
+    }
+
+    private int occupied(RoomType type) {
+        var now = LocalDateTime.now();
+        return roomInventory.demand(now, Map.of(type.getId(), now.plusHours(4)), null, now)
+                .getOrDefault(type.getId(), RoomInventoryService.Demand.NONE).total();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void auditCorrectionPreservesDepositAndRoomCountAfterReload(boolean noShow) {
+        var type = roomType(2);
+        room(type);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 2, 2);
+        long id = booking.getId();
+        if (noShow) markLateArrival(booking);
+        var source = latestEvent(id, noShow ? ReservationAuditAction.MARK_NO_SHOW : ReservationAuditAction.CONFIRM);
+        long paid = depositAmount(booking);
+        var preview = corrections.preview(source.getId());
+        assertNull(preview.blocker());
+        assertEquals(noShow ? UNDO_NO_SHOW : UNDO_CONFIRMATION, preview.operation());
+        assertEquals(2, preview.rooms());
+        assertEquals(paid, preview.netPaid());
+        assertEquals(noShow ? 0 : 2, occupied(type));
+        var originalHold = holdOf(id).getId();
+        var originalPayments = paymentTransactionRepository.findByReservationId(id).size();
+        var result = corrections.correct(source.getId(), preview.version(), "Nhân viên chọn nhầm đơn");
+        reloadPersistenceContext();
+        assertEquals(result.result(), corrections.preview(source.getId()).result());
+        assertEquals(result.result(), corrections.correct(source.getId(), preview.version(), "Bấm lần nữa").result());
+        assertEquals(noShow ? ReservationStatus.CONFIRMED : ReservationStatus.DRAFT,
+                reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(2, occupied(type));
+        assertEquals(paid, paymentRefundService.getNetPaidAmount(id));
+        assertEquals(originalHold, holdOf(id).getId());
+        assertEquals(HoldStatus.CONVERTED, holdOf(id).getStatus());
+        assertEquals(originalPayments, paymentTransactionRepository.findByReservationId(id).size());
+        assertTrue(paymentRefundRepository.findByReservationId(id).isEmpty());
+        if (!noShow) {
+            reservationService.confirmReservation(id);
+            assertEquals(2, occupied(type));
+            assertEquals(paid, paymentRefundService.getNetPaidAmount(id));
+            assertNotEquals(source.getId(), latestEvent(id, ReservationAuditAction.CONFIRM).getId());
+            assertNotNull(corrections.preview(source.getId()).result());
+        }
+    }
+
+    @Test
+    void auditNoShowChecksTheLastRoomAgainWhenSaving() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        markLateArrival(booking);
+        var source = latestEvent(booking.getId(), ReservationAuditAction.MARK_NO_SHOW);
+        var preview = corrections.preview(source.getId());
+        assertNull(preview.blocker());
+        var other = confirmedReservation(customer(), type, 1, 1);
+        var error = assertThrows(AppException.class, () -> corrections.correct(source.getId(), preview.version(), "Khách đã đến"));
+        assertTrue(error.getMessage().contains("hiện còn 0"));
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.NO_SHOW, reservationRepository.findById(booking.getId()).orElseThrow().getStatus());
+        assertEquals(ReservationStatus.CONFIRMED, reservationRepository.findById(other.getId()).orElseThrow().getStatus());
+        assertEquals(1, occupied(type));
+        assertNull(corrections.preview(source.getId()).result());
+    }
+
+    @Test
+    void auditConfirmationRejectsLaterMoneyAndUnrelatedConfirmationRows() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        var source = latestEvent(booking.getId(), ReservationAuditAction.CONFIRM);
+        var preview = corrections.preview(source.getId());
+        successfulPayment(booking, 10_000, PaymentPurpose.DEPOSIT);
+        assertTrue(corrections.preview(source.getId()).blocker().contains("thanh toán"));
+        assertThrows(AppException.class, () -> corrections.correct(source.getId(), preview.version(), "Nhầm"));
+        var unrelated = audit.record(booking, ReservationAuditAction.CONFIRM, "Đơn mới thay cho đơn cũ");
+        assertEquals(VIEW_ONLY, corrections.preview(unrelated.getId()).operation());
+        assertThrows(AppException.class, () -> corrections.correct(unrelated.getId(), preview.version(), "Nhầm"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void auditCancellationOpensTheExactCaseAndRestoresItsOriginalStatus(boolean rejected) {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        if (rejected) {
+            booking.setStatus(ReservationStatus.DRAFT);
+            var request = new RejectReservationRequest();
+            request.setReason("Quầy chọn nhầm đơn");
+            request.setRefundChannel(RefundChannel.MANUAL_BANK_TRANSFER);
+            reservationService.rejectConfirmation(id, request);
+        } else reservationService.cancelByStaff(id, cancellation("Quầy chọn nhầm đơn", true));
+        long caseId = recovery.details(id).cancellationId();
+        var source = recipientAudit.findByDedupKey("STAFF_CANCELLATION:" + caseId).orElseThrow();
+        var beforeRestore = corrections.preview(source.getId());
+        assertEquals(OPEN_CANCELLATION, beforeRestore.operation());
+        assertEquals(caseId, beforeRestore.cancellationId());
+        assertEquals(depositAmount(booking), beforeRestore.totalAccepted());
+        assertEquals(0L, beforeRestore.netPaid());
+        assertEquals(0, occupied(type));
+        var request = recovery.request(id, caseId, "Khách vẫn muốn ở", "Điện thoại", true, "Staff");
+        recovery.decide(id, request.getId(), "approve", "Kiểm tra chưa chi", "Admin");
+        reloadPersistenceContext();
+        var result = corrections.preview(source.getId());
+        assertNotNull(result.result());
+        assertEquals(rejected ? ReservationStatus.DRAFT : ReservationStatus.CONFIRMED, result.status());
+        assertEquals(1, occupied(type));
+        assertEquals(depositAmount(booking), result.netPaid());
+        assertEquals(beforeRestore.totalAccepted(), result.totalAccepted());
+        assertEquals(HoldStatus.CONVERTED, holdOf(id).getStatus());
+        assertTrue(paymentRefundRepository.findByReservationId(id).get(0).isVoidedByRestoration());
+        reservationService.cancelByStaff(id, cancellation("Lần hủy khác", true));
+        assertEquals(VIEW_ONLY, corrections.preview(source.getId()).operation());
+        assertEquals(result.result(), corrections.preview(source.getId()).result());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"STAFF", "CUSTOMER"})
+    void auditCorrectionIsAdminOnly(String role) {
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(role, null,
+                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_" + role))));
+        try {
+            assertThrows(AccessDeniedException.class, () -> auditController.preview(1));
+            assertThrows(AccessDeniedException.class, () -> auditController.correct(1, new AdminAuditController.CorrectionRequest(0L, "Nhầm")));
+        } finally { SecurityContextHolder.clearContext(); }
+    }
+
+    private record Race(long bookingId, long sourceId, long version, Long caseId, long paid,
+                        RoomType type, List<User> admins) {}
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"confirm", "noShow", "cancel"})
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void auditTwoAdminsProduceOneCorrection(String kind) throws Exception {
+        var race = transaction.execute(tx -> {
+            var type = roomType(2);
+            room(type);
+            var booking = confirmedReservation(customer(), type, 1, 1);
+            long id = booking.getId();
+            var source = latestEvent(id, ReservationAuditAction.CONFIRM);
+            Long caseId = null;
+            if (kind.equals("noShow")) {
+                markLateArrival(booking);
+                source = latestEvent(id, ReservationAuditAction.MARK_NO_SHOW);
+            } else if (kind.equals("cancel")) {
+                reservationService.cancelByStaff(id, cancellation("Nhầm đơn", true));
+                caseId = recovery.details(id).cancellationId();
+                source = recipientAudit.findByDedupKey("STAFF_CANCELLATION:" + caseId).orElseThrow();
+            }
+            return new Race(id, source.getId(), corrections.preview(source.getId()).version(), caseId, depositAmount(booking),
+                    type, List.of(userRepository.save(admin()), userRepository.save(admin())));
+        });
+        var ready = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var jobs = race.admins().stream().map(actor -> pool.submit(() -> {
+                SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(actor, null,
+                        List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN"))));
+                try {
+                    ready.await(10, TimeUnit.SECONDS);
+                    if (race.caseId() != null) {
+                        var request = recovery.request(race.bookingId(), race.caseId(), "Khách đồng ý",
+                                "Tại quầy", true, actor.getUsername());
+                        ready.await(10, TimeUnit.SECONDS);
+                        recovery.decide(race.bookingId(), request.getId(), "approve", "Đã kiểm tra " + actor.getId(), actor.getUsername());
+                    } else {
+                        auditController.correct(race.sourceId(), new AdminAuditController.CorrectionRequest(race.version(), "Nhầm " + actor.getId()));
+                    }
+                    return corrections.preview(race.sourceId()).result().auditId();
+                } finally { SecurityContextHolder.clearContext(); }
+            })).toList();
+            assertEquals(jobs.get(0).get(20, TimeUnit.SECONDS), jobs.get(1).get(20, TimeUnit.SECONDS));
+            transaction.executeWithoutResult(tx -> {
+                var rows = recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(race.bookingId()).stream()
+                        .filter(row -> row.getAction() == ReservationAuditAction.RESERVATION_CORRECTED).toList();
+                assertEquals(1, rows.size());
+                assertTrue(race.admins().stream().anyMatch(admin -> admin.getId().equals(rows.get(0).getActorUserId())));
+                assertEquals(race.sourceId(), rows.get(0).getDetailJson().path("sourceAuditId").longValue());
+                if (race.caseId() != null) {
+                    assertEquals(1L, entityManager.createQuery("select count(r) from ReservationRestoration r where r.cancellationId=:id",
+                            Long.class).setParameter("id", race.caseId()).getSingleResult());
+                    assertEquals(1L, outbox.findByReservationIdOrderByIdDesc(race.bookingId()).stream()
+                            .filter(notice -> "BOOKING_RESTORED".equals(notice.getNotificationType())).count());
+                }
+                assertEquals(race.paid(), paymentRefundService.getNetPaidAmount(race.bookingId()));
+                assertEquals(1, occupied(race.type()));
+                assertEquals(kind.equals("confirm") ? ReservationStatus.DRAFT : ReservationStatus.CONFIRMED,
+                        reservationRepository.findById(race.bookingId()).orElseThrow().getStatus());
+            });
+        } finally { pool.shutdownNow(); }
+    }
 
     @Test
     void onlineReservationRejectsPastCheckIn() {
