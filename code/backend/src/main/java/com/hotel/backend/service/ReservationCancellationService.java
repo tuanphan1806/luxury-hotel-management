@@ -395,7 +395,7 @@ public class ReservationCancellationService {
     public record Details(Long cancellationId, String kind, String previousStatus, String reason,
             String actor, Instant cancelledAt, boolean legacyPending, String blocker,
             ReservationRestoration restoration, Long replacementId, List<BookingNoticeService.DeliveryView> notices,
-            long totalPaid, boolean canLinkReplacement, Map<String, String> payoutStatuses) {}
+            long totalPaid, boolean canLinkReplacement, Map<String, String> payoutStatuses, Instant noticesCheckedAt) {}
 
     private final BookingNoticeService notices;
 
@@ -421,7 +421,7 @@ public class ReservationCancellationService {
                 catch (AppException error) { review = error.getMessage(); }
             }
             return new Details(null, null, null, booking.getCancellationReason(), null, null,
-                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), false, payoutStatuses);
+                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), false, payoutStatuses, Instant.now());
         }
         boolean canLinkReplacement = booking.getStatus() == ReservationStatus.CANCELLED && decision.getReplacementId() == null
                 && bookingRefunds.stream().anyMatch(r -> belongsToDecision(r, decision.getId()) && r.disbursedAmount() > 0);
@@ -432,10 +432,11 @@ public class ReservationCancellationService {
             else if (fundsBlocker != null) blocker = fundsBlocker;
             else checkInventory(booking, decision, false);
         } catch (AppException e) { blocker = e.getMessage(); }
+        var checkedAt = Instant.now();
         return new Details(decision.getId(), decision.getKind(), Objects.toString(decision.getPreviousStatus(), null),
                 decision.getReason(), decision.getActor(), decision.getDecidedAt(), false, blocker,
                 requests.findFirstByCancellationIdOrderByIdDesc(decision.getId()).orElse(null), decision.getReplacementId(),
-                notices.deliveries(id), payments.totalAcceptedForBooking(id), canLinkReplacement, payoutStatuses);
+                notices.deliveries(id, checkedAt), payments.totalAcceptedForBooking(id), canLinkReplacement, payoutStatuses, checkedAt);
     }
 
     @Transactional(readOnly = true)

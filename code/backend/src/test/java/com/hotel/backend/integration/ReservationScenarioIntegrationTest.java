@@ -2,6 +2,7 @@ package com.hotel.backend.integration;
 
 import org.springframework.security.access.AccessDeniedException;
 import com.hotel.backend.exception.AppException;
+import com.hotel.backend.exception.ErrorCode;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.dto.request.*;
 import com.hotel.backend.dto.response.FinalPaymentResponse;
@@ -912,6 +913,62 @@ class ReservationScenarioIntegrationTest {
         recovery.verifyNoPayout(id, refund.getId(), "Đã đối chiếu sao kê cuối ngày", "admin");
         var req = recovery.request(id, refund.getCancellationId(), "Khách đồng ý", "Điện thoại", true, "staff");
         assertEquals(ReservationRestoration.Status.APPROVED, recovery.decide(id, req.getId(), "approve", "Đã kiểm tra chứng từ", "admin").getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void cancellationNoticeResendSharesOneDeadlineForOldAndNewEmail(boolean useOldRow) {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        long id = booking.getId();
+        var cancel = cancellation("Kiểm tra gửi lại thông báo hủy", true);
+        cancel.setRefundChannel(RefundChannel.CASH_AT_COUNTER);
+        reservationService.cancelByStaff(id, cancel);
+
+        var original = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(n -> n.getNotificationType().equals("BOOKING_CANCELLED")).findFirst().orElseThrow();
+        original.setStatus(AuditNotificationStatus.SENT);
+        original.setCreatedAtUtc(Instant.now().minusSeconds(6 * 86400));
+        original.setSentAtUtc(original.getCreatedAtUtc().plusSeconds(1));
+        bookingNotices.resend(id, original.getId(), UUID.randomUUID().toString());
+        var newest = outbox.findByReservationIdOrderByIdDesc(id).get(0);
+        newest.setStatus(AuditNotificationStatus.SENT);
+        newest.setSentAtUtc(newest.getCreatedAtUtc().plusSeconds(8));
+
+        var detail = recovery.details(id);
+        var deadline = newest.getCreatedAtUtc().plusSeconds(15 * 60);
+        assertEquals(2, detail.notices().size());
+        assertTrue(deadline.isAfter(detail.noticesCheckedAt()));
+        for (var notice : detail.notices()) {
+            assertEquals(deadline, notice.resendAvailableAt());
+            assertFalse(notice.canResend());
+            assertFalse(notice.awaitingDeliveryResult());
+            assertEquals(ErrorCode.AUTH_RATE_LIMITED, assertThrows(AppException.class,
+                    () -> bookingNotices.resend(id, notice.id(), UUID.randomUUID().toString())).getErrorCode());
+        }
+        assertTrue(bookingNotices.deliveries(id, deadline.minusNanos(1)).stream().noneMatch(n -> n.canResend()));
+        assertTrue(bookingNotices.deliveries(id, deadline).stream().allMatch(n -> n.canResend()));
+
+        newest.setStatus(AuditNotificationStatus.PROCESSING);
+        assertTrue(bookingNotices.deliveries(id, deadline).stream()
+                .allMatch(n -> n.awaitingDeliveryResult() && n.resendAvailableAt() == null && !n.canResend()));
+        newest.setStatus(AuditNotificationStatus.SENT);
+        newest.setCreatedAtUtc(Instant.now().minusSeconds(3600));
+        assertTrue(recovery.details(id).notices().stream().allMatch(n -> n.canResend()));
+
+        var chosen = useOldRow ? original : newest;
+        var other = useOldRow ? newest : original;
+        var key = UUID.randomUUID().toString();
+        bookingNotices.resend(id, chosen.getId(), key);
+        bookingNotices.resend(id, chosen.getId(), key);
+        assertEquals(ErrorCode.AUTH_RATE_LIMITED, assertThrows(AppException.class,
+                () -> bookingNotices.resend(id, other.getId(), UUID.randomUUID().toString())).getErrorCode());
+        var refreshed = recovery.details(id);
+        assertEquals(3, refreshed.notices().size());
+        var nextDeadline = refreshed.notices().get(0).resendAvailableAt();
+        assertTrue(nextDeadline.isAfter(refreshed.noticesCheckedAt()));
+        assertTrue(refreshed.notices().stream().allMatch(n -> !n.canResend() && nextDeadline.equals(n.resendAvailableAt())));
     }
 
     @Test
