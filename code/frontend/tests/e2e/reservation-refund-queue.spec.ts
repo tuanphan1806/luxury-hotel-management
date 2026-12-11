@@ -122,13 +122,36 @@ test("Xử lý đơn mở hồ sơ hủy của đúng đơn ngay tại khung khi
     await expect(actions).toHaveAttribute("aria-expanded", "false");
     await actions.click();
     await expect(actions).toHaveAttribute("aria-expanded", "true");
-    await card.getByRole("button", { name: "Hồ sơ hủy và khôi phục", exact: true }).click();
+    await card.getByRole("button", { name: "Hồ sơ hủy", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Hồ sơ hủy · " + row.reservationCode });
     await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Yêu cầu khôi phục", exact: true })).toBeVisible();
     await expect.poll(() => opened.at(-1)).toBe(row.id);
     await dialog.getByRole("button", { name: "Đóng", exact: true }).click();
   }
   expect(opened).toEqual([otherBooking.id, booking.id]);
+});
+
+test("hồ sơ hủy đã hoàn tiền đóng được ngay, kể cả khi API cũ còn cho liên kết đơn", async ({ page }) => {
+  const paidRefund = { refundId: "qa-paid", refundCode: "RF-QA-PAID", channel: "MANUAL_BANK_TRANSFER",
+    status: "SUCCEEDED", amount: 35_000 };
+  await openDashboard(page, route => route.fulfill({ json: [] }),
+    route => route.fulfill({ json: [{ ...booking, refunds: [paidRefund] }] }));
+  await page.route("**/api/reservation-operations/*/cancellation", route => route.fulfill({ json: {
+    cancellationId: 5, previousStatus: "DRAFT", totalPaid: 35_000, legacyPending: false, canLinkReplacement: true,
+    blocker: "Đơn đã có tiền hoàn cho khách nên không thể khôi phục.", notices: [],
+    payoutStatuses: { [paidRefund.refundId]: "Đã xác nhận hoàn tiền." },
+  } }));
+  await page.getByRole("button", { name: "Hồ sơ hủy", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Hồ sơ hủy · " + booking.reservationCode });
+  await expect(dialog.getByText("Đã xác nhận hoàn tiền.", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Đã hoàn 35.000 đ · Còn phải hoàn 0 đ", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "Đặt phòng mới sau khi đã hoàn tiền" })).toHaveCount(0);
+  await expect(dialog.getByLabel("Mã đặt phòng mới")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Liên kết đơn mới" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Yêu cầu khôi phục" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Đóng", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 });
 
 test("mở xử lý theo mã đơn khi danh sách đặt phòng còn chậm, cho thử lại nếu lỗi", async ({ page }) => {
@@ -143,11 +166,11 @@ test("mở xử lý theo mã đơn khi danh sách đặt phòng còn chậm, cho
   await queue.getByRole("button", { name: "Xử lý đơn", exact: true }).click();
   await expect(queue.getByText("Chưa tải được thông tin đơn.")).toBeVisible();
   await queue.getByRole("button", { name: "Thử lại" }).click();
-  await expect(queue.getByRole("button", { name: "Hồ sơ hủy và khôi phục" })).toBeVisible();
+  await expect(queue.getByRole("button", { name: "Hồ sơ hủy", exact: true })).toBeVisible();
   expect(reads).toBe(2);
   ready.resolve();
   await expect(page.getByRole("status", { name: "Đang tải đặt phòng" })).toHaveCount(0);
-  await expect(queue.getByRole("button", { name: "Hồ sơ hủy và khôi phục" })).toBeVisible();
+  await expect(queue.getByRole("button", { name: "Hồ sơ hủy", exact: true })).toBeVisible();
 });
 
 test("nút QR trên khung và trong đơn mở đúng cùng khoản giữa hai khoản cùng số tiền", async ({ page }) => {

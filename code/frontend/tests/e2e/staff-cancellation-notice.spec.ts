@@ -87,7 +87,7 @@ for (const channel of ["MANUAL_BANK_TRANSFER", "CASH_AT_COUNTER"] as const) {
       await expect(page.getByText("Đã hủy và giải phóng phòng. Khoản hoàn đang chờ khách bổ sung tài khoản.")).toBeVisible();
     }
     await page.reload();
-    await expect(page.getByRole("button", { name: "Hồ sơ hủy và khôi phục", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Hồ sơ hủy", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Xử lý hoàn tiền (1)", exact: true })).toBeVisible();
     expect(writes).toEqual([`PATCH /backend_proxy/api/reservations/cancel/${booking.id}/staff`]);
   });

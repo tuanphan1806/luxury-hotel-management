@@ -60,7 +60,7 @@ async function openCancellation(page: Page, info: TestInfo) {
     return route.fulfill({ status: 204, body: "" });
   });
   await page.goto("/dashboard/reservations?reservationCode=" + code);
-  const open = page.getByRole("button", { name: "Hồ sơ hủy và khôi phục", exact: true });
+  const open = page.getByRole("button", { name: "Hồ sơ hủy", exact: true });
   await open.click();
   const emails = page.getByRole("region", { name: "Email của đơn" });
   const buttons = emails.getByRole("button", { name: "Gửi lại email", exact: true });

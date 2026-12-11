@@ -2841,7 +2841,7 @@ export default function ReservationsManagement() {
       )}
       {(reservation.status === "CANCELLED" || cancellationRefundPending || operations.history.includes(reservation.id)
         || reservation.refunds?.some(r => r.needsPayoutReview || r.verifiedUnpaid)) && <button type="button" onClick={() => setRecoveryTarget(reservation)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-3 text-xs font-bold text-[#0F2A43]">
-        {cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy và khôi phục"}
+        {cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy"}
       </button>}
       {completedRefundButtons(reservation)}
       {hasActiveRoomHold && (

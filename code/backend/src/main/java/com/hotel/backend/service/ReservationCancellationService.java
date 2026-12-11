@@ -369,33 +369,10 @@ public class ReservationCancellationService {
         audit.record(booking, ReservationAuditAction.REFUND, "Cho phép thử lại khoản " + r.getRefundCode() + ". " + reason);
     }
 
-    public void linkReplacement(long id, long decisionId, String code, String consent) {
-        var candidate = reservations.findByReservationCode(code.trim()).orElseThrow(() -> invalid("Không tìm thấy mã đơn mới"));
-        if (candidate.getId() == id) throw invalid("Cần chọn đơn mới");
-        // Consistent order even if two operators propose opposite links.
-        long other = candidate.getId();
-        var first = locked(Math.min(id, other));
-        var second = locked(Math.max(id, other));
-        var booking = first.getId() == id ? first : second;
-        var replacement = first.getId() == id ? second : first;
-        var d = current(booking, decisionId);
-        if (Objects.equals(d.getReplacementId(), other)) return;
-        if (booking.getStatus() != ReservationStatus.CANCELLED || d.getReplacementId() != null
-                || !booking.getCustomerProfile().getId().equals(replacement.getCustomerProfile().getId())
-                // Hibernate writes @CreationTimestamp LocalDateTime values with the application's JVM clock.
-                || !replacement.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().isAfter(d.getDecidedAt())
-                || !EnumSet.of(ReservationStatus.PAYMENT_PENDING, ReservationStatus.DRAFT, ReservationStatus.CONFIRMED).contains(replacement.getStatus())
-                || related(id, decisionId).stream().noneMatch(r -> r.disbursedAmount() > 0))
-            throw invalid("Cần đơn mới còn hiệu lực của cùng khách và khoản hoàn đã chi ở đơn cũ");
-        d.setReplacementId(other);
-        audit.record(booking, ReservationAuditAction.CANCEL, "Khách đồng ý chuyển sang đơn mới " + code + ". " + consent);
-        audit.record(replacement, ReservationAuditAction.CONFIRM, "Đơn mới thay cho " + booking.getReservationCode() + ". " + consent);
-    }
-
     public record Details(Long cancellationId, String kind, String previousStatus, String reason,
             String actor, Instant cancelledAt, boolean legacyPending, String blocker,
             ReservationRestoration restoration, Long replacementId, List<BookingNoticeService.DeliveryView> notices,
-            long totalPaid, boolean canLinkReplacement, Map<String, String> payoutStatuses, Instant noticesCheckedAt) {}
+            long totalPaid, Map<String, String> payoutStatuses, Instant noticesCheckedAt) {}
 
     private final BookingNoticeService notices;
 
@@ -421,22 +398,24 @@ public class ReservationCancellationService {
                 catch (AppException error) { review = error.getMessage(); }
             }
             return new Details(null, null, null, booking.getCancellationReason(), null, null,
-                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), false, payoutStatuses, Instant.now());
+                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), payoutStatuses, Instant.now());
         }
-        boolean canLinkReplacement = booking.getStatus() == ReservationStatus.CANCELLED && decision.getReplacementId() == null
+        boolean cancellationRefundPaid = booking.getStatus() == ReservationStatus.CANCELLED
                 && bookingRefunds.stream().anyMatch(r -> belongsToDecision(r, decision.getId()) && r.disbursedAmount() > 0);
-        String blocker = null;
-        try {
-            checkBookingEligibility(booking, decision);
-            if (canLinkReplacement) blocker = "Đơn này đã có tiền hoàn cho khách. Nếu khách muốn đặt lại phòng, hãy liên kết đơn đặt phòng mới.";
-            else if (fundsBlocker != null) blocker = fundsBlocker;
-            else checkInventory(booking, decision, false);
-        } catch (AppException e) { blocker = e.getMessage(); }
+        String blocker = fundsBlocker;
+        if (cancellationRefundPaid) {
+            blocker = "Đơn đã có tiền hoàn cho khách nên không thể khôi phục.";
+        } else {
+            try {
+                checkBookingEligibility(booking, decision);
+                if (blocker == null) checkInventory(booking, decision, false);
+            } catch (AppException e) { blocker = e.getMessage(); }
+        }
         var checkedAt = Instant.now();
         return new Details(decision.getId(), decision.getKind(), Objects.toString(decision.getPreviousStatus(), null),
                 decision.getReason(), decision.getActor(), decision.getDecidedAt(), false, blocker,
                 requests.findFirstByCancellationIdOrderByIdDesc(decision.getId()).orElse(null), decision.getReplacementId(),
-                notices.deliveries(id, checkedAt), payments.totalAcceptedForBooking(id), canLinkReplacement, payoutStatuses, checkedAt);
+                notices.deliveries(id, checkedAt), payments.totalAcceptedForBooking(id), payoutStatuses, checkedAt);
     }
 
     @Transactional(readOnly = true)

@@ -14,7 +14,7 @@ export type CancellationBooking = {id: number; reservationCode: string; customer
 type Delivery = {id: number; type: string; status: string; attempts: number; created: string; sent?: string; error?: string;
   canResend: boolean; resendAvailableAt: string | null; awaitingDeliveryResult: boolean};
 type Details = {cancellationId?: number; previousStatus?: string; reason?: string; actor?: string; cancelledAt?: string;
-  legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[]; noticesCheckedAt: string; payoutStatuses?: Record<string,string>;
+  legacyPending: boolean; blocker?: string; totalPaid: number; notices: Delivery[]; noticesCheckedAt: string; payoutStatuses?: Record<string,string>;
   restoration?: {id: number; status: string; reason: string; contactMethod: string; requestedBy: string; requestedAt: string; expiresAt: string; decisionReason?: string}};
 const names: Record<string,string> = {
   REFUND_ACCOUNT_CORRECTION:"Yêu cầu khách sửa tài khoản",
@@ -44,7 +44,6 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
   { booking: CancellationBooking; expectedCancellationId?: number; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const [detail, setDetail] = useState<Details>();
   const [reason, setReason] = useState("");
-  const [replacementCode, setReplacementCode] = useState("");
   const [reconciliation, setReconciliation] = useState("");
   const [contact, setContact] = useState("");
   const [consent, setConsent] = useState(false);
@@ -167,13 +166,6 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
         {outstanding.filter(r => r.needsPayoutReview || r.verifiedUnpaid).map(r =>
           <button key={r.refundId} disabled={busy || !reconciliation.trim()} className={button} onClick={()=>void run("/refunds/"+r.refundId+(r.verifiedUnpaid?"/resume":"/verify-unpaid"),{reason:reconciliation},"Đã lưu kết quả đối soát.")}>
             {r.verifiedUnpaid ? "Mở lại khoản hoàn" : "Xác nhận chưa trả tiền"} · {r.refundCode}</button>)}
-      </section>}
-      {detail?.replacementId && <p>Đã liên kết đơn mới #{detail.replacementId}</p>}
-      {detail?.canLinkReplacement && <section className="space-y-2">
-        <h3 className="font-bold">Đặt phòng mới sau khi đã hoàn tiền</h3><p>Tạo đơn cho cùng khách theo giá và tồn phòng hiện tại, sau đó nhập mã đơn mới để liên kết.</p>
-        <label className="block">Mã đặt phòng mới<input className={field} maxLength={50} value={replacementCode} onChange={e=>setReplacementCode(e.target.value)}/></label>
-        <label className="block">Xác nhận của khách về phương án mới<textarea className={field} maxLength={500} value={reason} onChange={e=>setReason(e.target.value)}/></label>
-        <button className={button} disabled={busy || !reason.trim() || !replacementCode.trim()} onClick={()=>void run("/replacement",{code:replacementCode.trim(),consent:reason,cancellationId:detail.cancellationId},"Đã liên kết đơn mới.")}>Liên kết đơn mới</button>
       </section>}
       {!!detail?.notices.length && <section aria-labelledby="booking-emails-title">
         <h3 id="booking-emails-title" className="font-bold">Email của đơn</h3>
