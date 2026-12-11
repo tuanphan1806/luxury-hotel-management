@@ -46,7 +46,7 @@ public class BookingNoticeService {
     @Value("${app.refund.contact-after-days:30}") private long contactDays;
 
     public record DeliveryView(long id, String type, String refundId, String status, int attempts, Instant created,
-            Instant sent, String error, boolean canResend) {}
+            Instant sent, String error, boolean canResend, Instant resendAvailableAt, boolean awaitingDeliveryResult) {}
     public record GuestView(long reservationId, String reservationCode, String status, String type, String refundId,
             Long amount, String refundStatus, boolean canEdit, RefundRecipientResponse recipient,
             java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut, boolean correctionRequested, Instant payoutStartedAt) {}
@@ -148,8 +148,6 @@ public class BookingNoticeService {
     }
 
     private String resendType(AuditNotificationOutbox row) {
-        if (row.getStatus() == AuditNotificationStatus.PROCESSING || row.getStatus() == AuditNotificationStatus.REVIEW_REQUIRED
-                || row.isAcceptanceUncertain()) return null;
         if (isRelevant(row)) return row.getNotificationType();
         if (CORRECTION.equals(row.getNotificationType())) return null;
         if (accountNotice(row) && editableRefund(row)) return "REFUND_ACCOUNT_ACCESS";
@@ -336,9 +334,15 @@ public class BookingNoticeService {
     }
 
     @Transactional(readOnly = true)
-    public List<DeliveryView> deliveries(long booking) {
-        return outbox.findByReservationIdOrderByIdDesc(booking).stream().filter(BookingNoticeService::isBookingNotice)
-                .map(r -> new DeliveryView(r.getId(), r.getNotificationType(), r.getRefundId(), r.getStatus().name(), r.getAttempts(),
-                        r.getCreatedAtUtc(), r.getSentAtUtc(), r.getLastError(), resendType(r) != null)).toList();
+    public List<DeliveryView> deliveries(long booking, Instant checkedAt) {
+        var rows = outbox.findByReservationIdOrderByIdDesc(booking);
+        var times = resends.availableTimes(rows);
+        return rows.stream().filter(BookingNoticeService::isBookingNotice).map(row -> {
+            boolean eligible = resendType(row) != null;
+            Instant availableAt = eligible ? times.get(BookingNoticeResends.Group.of(row)) : null;
+            return new DeliveryView(row.getId(), row.getNotificationType(), row.getRefundId(), row.getStatus().name(),
+                    row.getAttempts(), row.getCreatedAtUtc(), row.getSentAtUtc(), row.getLastError(),
+                    availableAt != null && !availableAt.isAfter(checkedAt), availableAt, eligible && availableAt == null);
+        }).toList();
     }
 }

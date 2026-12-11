@@ -11,11 +11,17 @@ export default function BackToTopButton() {
 
   useEffect(() => {
     setDashboardMode(Boolean(document.querySelector(".dashboard-shell")));
+    const mobile = window.matchMedia("(max-width: 767px)");
     let frame = 0;
     const update = () => {
       frame = 0;
       const scrollable = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-      setVisible(window.scrollY > Math.min(520, window.innerHeight * 0.7));
+      const scrolled = window.scrollY > Math.min(520, window.innerHeight * 0.7);
+      const controls = scrolled && mobile.matches
+        ? document.querySelector("[data-keep-clear-on-mobile]")?.getBoundingClientRect()
+        : null;
+      const controlsInView = controls && controls.top < window.innerHeight && controls.bottom > 0;
+      setVisible(scrolled && !controlsInView);
       setProgress(Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100)));
     };
     const handleScroll = () => {
@@ -23,9 +29,13 @@ export default function BackToTopButton() {
     };
 
     update();
+    // Loading reservations or refunds can move the filters without a scroll event.
+    const observer = new ResizeObserver(handleScroll);
+    observer.observe(document.body);
     window.addEventListener("scroll", handleScroll, { passive: true });
     window.addEventListener("resize", handleScroll, { passive: true });
     return () => {
+      observer.disconnect();
       if (frame) window.cancelAnimationFrame(frame);
       window.removeEventListener("scroll", handleScroll);
       window.removeEventListener("resize", handleScroll);

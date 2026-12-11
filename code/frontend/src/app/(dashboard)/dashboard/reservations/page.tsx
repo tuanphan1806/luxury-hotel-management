@@ -303,7 +303,7 @@ interface PendingRefund {
   transactionId: string;
   transactionReference?: string;
   providerTransactionId?: string;
-  bookingId: number;
+  bookingId: number | null;
   reservationCode?: string;
   originalProvider?: "CASH" | "SEPAY";
   refundProvider?: "CASH" | "SEPAY";
@@ -377,7 +377,17 @@ type ConfirmAction =
   | { kind: "NO_SHOW"; reservation: ReservationItem }
   | { kind: "CASH_REFUND"; refund: PendingRefund };
 
-type ManualRefundTarget = Pick<PendingRefund, "refundId" | "refundChannel" | "reservationCode" | "bookingId" | "amount">;
+type ManualRefundTarget = Pick<PendingRefund, "refundId" | "refundCode" | "refundChannel" | "reservationCode" | "bookingId" | "amount">;
+
+const refundStatusLabels: Record<PendingRefund["status"], [string, string]> = {
+  AWAITING_CUSTOMER_INFO: ["Chờ tài khoản nhận tiền", "Awaiting bank details"],
+  READY_FOR_MANUAL_TRANSFER: ["Chờ chuyển khoản", "Awaiting transfer"],
+  REQUESTED: ["Chờ hoàn tiền", "Awaiting refund"],
+  PROCESSING: ["Đang xử lý", "In progress"],
+  SUCCEEDED: ["Đã hoàn tiền", "Refund completed"],
+  FAILED: ["Hoàn tiền thất bại", "Refund failed"],
+  MANUAL_REVIEW: ["Cần kiểm tra", "Needs review"],
+};
 
 interface ManualRefundDetails {
   refundId: string;
@@ -752,6 +762,41 @@ function AssignedRoomDisplay({
   );
 }
 
+function RefundBookingActions({ bookingId, booking, children }: {
+  bookingId: number;
+  booking?: ReservationItem;
+  children: (reservation: ReservationItem) => React.ReactNode;
+}) {
+  const { localize } = useLanguage();
+  const [fetched, setFetched] = useState<ReservationItem | "error" | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (booking) return;
+    const controller = new AbortController();
+    void apiClient.get(`/api/reservations/${bookingId}`, { signal: controller.signal }).then(response => {
+      const result = toData<ReservationItem>(response);
+      if (!controller.signal.aborted) setFetched(result?.id === bookingId ? result : "error");
+    }).catch(() => {
+      if (!controller.signal.aborted) setFetched("error");
+    });
+    return () => controller.abort();
+  }, [attempt, booking, bookingId]);
+
+  const record = booking ?? fetched;
+  if (record === "error") return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-2 text-sm text-amber-900">
+      {localize("Chưa tải được thông tin đơn.", "Could not load this reservation.")}
+      <button type="button" className="min-h-11 px-2 font-bold underline" onClick={() => {
+        setFetched(null);
+        setAttempt(value => value + 1);
+      }}>{localize("Thử lại", "Retry")}</button>
+    </div>
+  );
+  if (!record) return <p role="status" className="text-sm text-[#66727C]">{localize("Đang tải thông tin đơn…", "Loading reservation…")}</p>;
+  return children(record);
+}
+
 export default function ReservationsManagement() {
   const { locale, localeTag, localize } = useLanguage();
   const { isAdmin, isStaff } = useDashboardRole();
@@ -801,6 +846,9 @@ export default function ReservationsManagement() {
   });
   const [checkoutEscalationError, setCheckoutEscalationError] = useState("");
   const [pendingRefunds, setPendingRefunds] = useState<PendingRefund[]>([]);
+  const [refundQueueLoadFailed, setRefundQueueLoadFailed] = useState(false);
+  const refundQueueRequest = useRef(0);
+  const [expandedRefundId, setExpandedRefundId] = useState<string | null>(null);
   const [refundReservationTarget, setRefundReservationTarget] = useState<ReservationItem | null>(null);
   const [sePayReviewEvents, setSePayReviewEvents] = useState<SePayReviewEvent[]>([]);
   const [sePayRecoveryCandidates, setSePayRecoveryCandidates] = useState<SePayRecoveryCandidate[]>([]);
@@ -1130,18 +1178,25 @@ export default function ReservationsManagement() {
   }, [showToast]);
 
   const loadPendingRefunds = useCallback(async () => {
+    const request = ++refundQueueRequest.current;
     try {
-      const response = await cachedGet("/api/payments/refunds/pending");
-      const data = toData<PendingRefund[]>(response);
-      const nextRefunds = Array.isArray(data) ? data : [];
-      setPendingRefunds(nextRefunds);
-      return nextRefunds;
-    } catch (error: unknown) {
-      showToast(getApiErrorMessage(error, "Không thể tải trạng thái hoàn tiền của các đơn"), "error");
-      setPendingRefunds([]);
+      const response = await apiClient.get("/api/payments/refunds/pending");
+      const refunds = toData<PendingRefund[]>(response);
+      if (!Array.isArray(refunds)) throw new Error("Invalid refund queue response");
+      if (request === refundQueueRequest.current) {
+        setPendingRefunds(refunds);
+        setRefundQueueLoadFailed(false);
+      }
+      return refunds;
+    } catch (error) {
+      if (request === refundQueueRequest.current) {
+        const status = getApiErrorStatus(error);
+        if (status === 401 || status === 403) setPendingRefunds([]);
+        setRefundQueueLoadFailed(true);
+      }
       return [];
     }
-  }, [showToast]);
+  }, []);
 
   const loadSePayReviewEvents = useCallback(async () => {
     try {
@@ -1316,15 +1371,10 @@ export default function ReservationsManagement() {
   const pendingRefundsByReservation = useMemo(() => {
     const grouped = new Map<number, PendingRefund[]>();
     pendingRefunds.forEach((refund) => {
-      grouped.set(refund.bookingId, [...(grouped.get(refund.bookingId) || []), refund]);
+      if (refund.bookingId != null) grouped.set(refund.bookingId, [...(grouped.get(refund.bookingId) || []), refund]);
     });
     return grouped;
   }, [pendingRefunds]);
-
-  const unmatchedPendingRefunds = useMemo(() => {
-    const reservationIds = new Set(reservations.map((reservation) => reservation.id));
-    return pendingRefunds.filter((refund) => !reservationIds.has(refund.bookingId));
-  }, [pendingRefunds, reservations]);
 
   const filteredReservations = useMemo(() => {
     const matchesText = createSearchMatcher(searchQuery);
@@ -2655,7 +2705,15 @@ export default function ReservationsManagement() {
     return localize("Chờ xử lý hoàn tiền", "Refund pending");
   };
 
-  const renderRefundItem = (refund: PendingRefund) => {
+  const refundReference = (refund: ManualRefundTarget) => {
+    if (refund.reservationCode) return refund.reservationCode;
+    if (refund.bookingId != null) return `${localize("Đơn", "Reservation")} #${refund.bookingId}`;
+    return `${localize("Mã hoàn tiền", "Refund code")} ${refund.refundCode || refund.refundId}`;
+  };
+
+  const renderRefundItem = (refund: PendingRefund, showBookingActions: boolean) => {
+    const expanded = showBookingActions && expandedRefundId === refund.refundId;
+    const actionsId = `refund-booking-actions-${refund.refundId}`;
     const isManualTransfer = refund.refundChannel === "MANUAL_BANK_TRANSFER";
     const isCashAtCounter = refund.refundChannel === "CASH_AT_COUNTER";
     const hasSubmittedRecipient = refund.recipientStatus === "SUBMITTED"
@@ -2673,13 +2731,20 @@ export default function ReservationsManagement() {
         : ["READY_FOR_MANUAL_TRANSFER", "REQUESTED", "PROCESSING"].includes(refund.status)
           ? "bg-sky-100 text-sky-800"
           : "bg-amber-100 text-amber-800";
+    const statusLabel = refund.awaitingStaffConfirmation
+      ? localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed")
+      : localize(...(refundStatusLabels[refund.status] ?? refundStatusLabels.MANUAL_REVIEW));
 
     return (
       <article key={refund.refundId} className="rounded-xl border border-amber-200 bg-white p-4 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
+            <p className="mb-2 break-words text-sm font-bold text-[#0F2A43]">{refundReference(refund)}</p>
+            {refund.bookingId != null && refund.refundCode && (pendingRefundsByReservation.get(refund.bookingId)?.length ?? 0) > 1 && (
+              <p className="mb-2 break-all text-xs text-[#66727C]">{localize("Mã hoàn tiền", "Refund code")} {refund.refundCode}</p>
+            )}
             <div className="flex flex-wrap items-center gap-2">
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusTone}`}>{refund.awaitingStaffConfirmation ? localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed") : refund.status}</span>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusTone}`}>{statusLabel}</span>
               <span className="rounded-full bg-[#E5E9ED] px-2 py-0.5 text-[10px] font-bold text-[#66727C]">
                 {isManualTransfer ? "QR" : localize("Tiền mặt", "Cash")}
               </span>
@@ -2695,6 +2760,13 @@ export default function ReservationsManagement() {
           <strong className="shrink-0 text-lg tabular-nums text-amber-800">{formatVND(refund.amount || 0)}</strong>
         </div>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
+          {showBookingActions && refund.bookingId != null && (
+            <button type="button" aria-expanded={expanded} aria-controls={expanded ? actionsId : undefined}
+              onClick={() => setExpandedRefundId(expanded ? null : refund.refundId)}
+              className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-4 text-xs font-bold text-[#0F2A43] hover:bg-[#F1F0EA]">
+              {localize("Xử lý đơn", "Reservation actions")}
+            </button>
+          )}
           {isManualTransfer ? (
             <button
               type="button"
@@ -2725,6 +2797,13 @@ export default function ReservationsManagement() {
             </span>
           )}
         </div>
+        {expanded && refund.bookingId != null && (
+          <div id={actionsId} className="mt-3 border-t border-[#0F2A43]/10 pt-3">
+            <RefundBookingActions key={refund.bookingId} bookingId={refund.bookingId} booking={reservations.find(item => item.id === refund.bookingId)}>
+              {booking => renderReservationActions(booking, false)}
+            </RefundBookingActions>
+          </div>
+        )}
       </article>
     );
   };
@@ -2743,11 +2822,11 @@ export default function ReservationsManagement() {
       setReservationAuditTarget(null);
       void openManualRefundDetails({ refundId, refundChannel: channel, bookingId: reservation.id, reservationCode: reservation.reservationCode, amount });
     }} className="min-h-10 rounded-lg border border-[#B8944F]/60 px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#F1F0EA]">
-      {localize("Hồ sơ hoàn tiền", "Refund record")} · {formatVND(amount)}{(reservation.refunds?.length ?? 0) > 1 && refund.refundCode ? ` · ${refund.refundCode}` : ""}
+      {localize("Hồ sơ hoàn tiền", "Refund record")} · {formatVND(amount)}
     </button>;
   });
 
-  const renderReservationActions = (reservation: ReservationItem) => {
+  const renderReservationActions = (reservation: ReservationItem, showRefundList = true) => {
     const reservationRefunds = pendingRefundsByReservation.get(reservation.id) || [];
     const cancellationRefundPending = Boolean(reservation.cancellationRefundPending);
     const hasActiveRoomHold = Boolean(reservation.roomTypes?.some(
@@ -2755,7 +2834,7 @@ export default function ReservationsManagement() {
     ));
     return (
     <div className="flex flex-wrap items-center justify-end gap-2">
-      {reservationRefunds.length > 0 && (
+      {showRefundList && reservationRefunds.length > 0 && (
         <button type="button" onClick={() => setRefundReservationTarget(reservation)} className="min-h-10 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100">
           {localize("Xử lý hoàn tiền", "Process refund")} ({reservationRefunds.length})
         </button>
@@ -2938,21 +3017,26 @@ export default function ReservationsManagement() {
         </section>
       )}
 
-      {unmatchedPendingRefunds.length > 0 && (
-        <section className="rounded-xl border border-violet-200 bg-violet-50/60 p-5" aria-labelledby="unmatched-refunds-title">
+      {refundQueueLoadFailed && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-50 px-4 py-2 text-sm text-amber-900">
+          <span>{pendingRefunds.length > 0
+            ? localize("Chưa cập nhật được danh sách hoàn tiền. Đang hiển thị kết quả lần tải trước.", "Could not refresh refunds. Showing the last available list.")
+            : localize("Chưa tải được danh sách hoàn tiền.", "Could not load refunds.")}</span>
+          <button type="button" onClick={() => void loadPendingRefunds()} className="min-h-11 rounded-lg px-3 font-bold underline">{localize("Thử lại", "Retry")}</button>
+        </div>
+      )}
+      {pendingRefunds.length > 0 && (
+        <section className="rounded-xl border border-violet-200 bg-violet-50/60 p-5" aria-labelledby="pending-refunds-title">
           <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h2 id="unmatched-refunds-title" className="text-lg font-bold text-[#0F2A43]">{localize("Hoàn tiền giao dịch chưa ghép đơn", "Refunds without a matched reservation")}</h2>
-              <p className="mt-1 max-w-4xl text-sm leading-6 text-[#66727C]">{localize("Ngoại lệ này không thể đặt trong một đơn cụ thể. Staff/Admin vẫn phải xử lý để không làm mất nghĩa vụ hoàn khỏi ledger.", "These exceptions cannot be placed inside a reservation. Staff/Admin must still process them so no refund obligation disappears from the ledger.")}</p>
-            </div>
-            <span className="rounded-full bg-violet-100 px-3 py-1 text-xs font-bold text-violet-800">{unmatchedPendingRefunds.length} {localize("ngoại lệ", "exceptions")}</span>
+            <h2 id="pending-refunds-title" className="text-lg font-bold text-[#0F2A43]">{localize("Xử lý đơn hoàn tiền", "Refunds to process")}</h2>
+            <span className="rounded-full bg-violet-100 px-3 py-1 text-xs font-bold text-violet-800">{localize(`${pendingRefunds.length} khoản`, `${pendingRefunds.length} ${pendingRefunds.length === 1 ? "refund" : "refunds"}`)}</span>
           </div>
-          <div className="grid gap-3 lg:grid-cols-2">{unmatchedPendingRefunds.map(renderRefundItem)}</div>
+          <div className="grid gap-3 lg:grid-cols-2">{pendingRefunds.map(refund => renderRefundItem(refund, true))}</div>
         </section>
       )}
 
       <DashboardFilterPanel
-        title={localize("Bộ lọc đơn đặt", "Reservation filters")}
+        title={localize("Bộ lọc đơn đặt phòng", "Reservation filters")}
         description={localize("Tìm theo khách hàng, trạng thái thanh toán và ngày sử dụng phòng", "Search by guest, payment status and stay date")}
         resultCount={filteredReservations.length}
         resultLabel={localize("đơn phù hợp", "matching reservations")}
@@ -3003,7 +3087,7 @@ export default function ReservationsManagement() {
           placeholder={localize("Mã đơn, tên khách hoặc ID...", "Reservation code, guest name or ID...")}
           clearLabel={localize("Xóa từ khóa", "Clear search")}
         />
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <div data-keep-clear-on-mobile className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
           <DashboardSelectField
             id="reservation-status"
             label={localize("Trạng thái đơn", "Reservation status")}
@@ -3199,7 +3283,7 @@ export default function ReservationsManagement() {
               </div>
             </header>
             <div className="lux-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto bg-amber-50/40 p-4 sm:p-6">
-              {(pendingRefundsByReservation.get(refundReservationTarget.id) || []).map(renderRefundItem)}
+              {(pendingRefundsByReservation.get(refundReservationTarget.id) || []).map(refund => renderRefundItem(refund, false))}
               {(pendingRefundsByReservation.get(refundReservationTarget.id) || []).length === 0 && (
                 <p className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">{localize("Đơn không còn khoản hoàn chờ xử lý.", "This reservation has no remaining refund to process.")}</p>
               )}
@@ -4047,7 +4131,7 @@ export default function ReservationsManagement() {
               <h2 id="manual-refund-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{completedRefund
                 ? manualRefundDetails.completionMethod === "MANUAL_FALLBACK" ? localize("Hồ sơ hoàn tiền dự phòng", "Manual refund record") : localize("Hồ sơ hoàn tiền ngân hàng", "Bank refund record")
                 : awaitingReceipt ? localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed") : fallbackOpen ? localize("Xác nhận hoàn tiền dự phòng", "Manual refund confirmation") : localize("Đối chiếu khoản hoàn ngân hàng", "Bank refund reconciliation")}</h2>
-              <p className="mt-1 text-sm text-[#66727C]">{manualRefundTarget.reservationCode || `${localize("Đơn", "Reservation")} #${manualRefundTarget.bookingId}`} · <span className="font-bold tabular-nums text-[#0F2A43]">{formatVND(manualRefundTarget.amount)}</span></p>
+              <p className="mt-1 text-sm text-[#66727C]">{refundReference(manualRefundTarget)} · <span className="font-bold tabular-nums text-[#0F2A43]">{formatVND(manualRefundTarget.amount)}</span></p>
             </header>
 
             <div className="lux-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">

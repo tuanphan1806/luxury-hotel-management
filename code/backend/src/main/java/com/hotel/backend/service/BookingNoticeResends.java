@@ -10,8 +10,10 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Objects;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 @Service
 class BookingNoticeResends {
@@ -24,12 +26,30 @@ class BookingNoticeResends {
         this.cooldown = Duration.ofMinutes(Math.max(1, minutes));
     }
 
+    record Group(String refundId, Long cancellationId, String type) {
+        Group {
+            if (BookingNoticeService.accountNoticeType(type)) type = "REFUND_ACCOUNT";
+        }
+
+        static Group of(AuditNotificationOutbox row) {
+            return new Group(row.getRefundId(), row.getCancellationId(), row.getNotificationType());
+        }
+    }
+
     List<AuditNotificationOutbox> related(long bookingId, String refundId, Long cancellationId, String type) {
+        var group = new Group(refundId, cancellationId, type);
         return outbox.findByReservationIdAndRefundIdOrderByIdDesc(bookingId, refundId).stream()
-                .filter(n -> Objects.equals(cancellationId, n.getCancellationId()))
-                .filter(n -> type.equals(n.getNotificationType()) || (BookingNoticeService.accountNoticeType(type)
-                        && BookingNoticeService.accountNoticeType(n.getNotificationType())))
+                .filter(n -> group.equals(Group.of(n)))
                 .toList();
+    }
+
+    Map<Group, Instant> availableTimes(List<AuditNotificationOutbox> newestFirst) {
+        var groups = newestFirst.stream().collect(Collectors.groupingBy(Group::of));
+        var times = new HashMap<Group, Instant>();
+        groups.forEach((group, rows) -> {
+            if (!awaitingDeliveryResult(rows)) times.put(group, resendAt(rows));
+        });
+        return times;
     }
 
     boolean awaitingDeliveryResult(List<AuditNotificationOutbox> rows) {

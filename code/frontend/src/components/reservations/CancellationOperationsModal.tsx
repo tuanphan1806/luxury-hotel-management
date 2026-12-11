@@ -1,18 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
 import { RefundAccountEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
 import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
+import { refundTime } from "@/components/refunds/CorrectionEmailStatus";
 
 export type CancellationBooking = {id: number; reservationCode: string; customerName?: string; status: string; checkIn: string; checkOut: string;
   paidAmount?: number; roomTypes?: {roomTypeName?: string; quantity: number}[]; refunds?: CustomerRefund[]};
-type Delivery = {id: number; type: string; status: string; attempts: number; created: string; sent?: string; error?: string; canResend: boolean};
+type Delivery = {id: number; type: string; status: string; attempts: number; created: string; sent?: string; error?: string;
+  canResend: boolean; resendAvailableAt: string | null; awaitingDeliveryResult: boolean};
 type Details = {cancellationId?: number; previousStatus?: string; reason?: string; actor?: string; cancelledAt?: string;
-  legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[]; payoutStatuses?: Record<string,string>;
+  legacyPending: boolean; blocker?: string; replacementId?: number; totalPaid: number; canLinkReplacement: boolean; notices: Delivery[]; noticesCheckedAt: string; payoutStatuses?: Record<string,string>;
   restoration?: {id: number; status: string; reason: string; contactMethod: string; requestedBy: string; requestedAt: string; expiresAt: string; decisionReason?: string}};
 const names: Record<string,string> = {
   REFUND_ACCOUNT_CORRECTION:"Yêu cầu khách sửa tài khoản",
@@ -27,6 +29,17 @@ const money = (n: number) => n.toLocaleString("vi-VN") + " đ";
 const disbursed = (refund: CustomerRefund) => refund.disbursedAmount ?? (refund.status === "SUCCEEDED" ? refund.amount : 0);
 const date = (s: string) => new Date(s).toLocaleString("vi-VN");
 
+function nextNoticeCheck(detail: Details) {
+  const checkedAt = Date.parse(detail.noticesCheckedAt);
+  let delay = Infinity;
+  for (const notice of detail.notices) {
+    if (notice.awaitingDeliveryResult) delay = Math.min(delay, 30_000);
+    else if (!notice.canResend && notice.resendAvailableAt)
+      delay = Math.min(delay, Date.parse(notice.resendAvailableAt) - checkedAt);
+  }
+  return delay;
+}
+
 export default function CancellationOperationsModal({ booking, expectedCancellationId, admin, onClose, onChanged }:
   { booking: CancellationBooking; expectedCancellationId?: number; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const [detail, setDetail] = useState<Details>();
@@ -38,9 +51,42 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
   const [busy, setBusy] = useState(false);
+  const [failedChecks, setFailedChecks] = useState(0);
+  const latestCheck = useRef(0);
   const base = "/api/reservation-operations/" + booking.id;
-  const refresh = useCallback(async () => setDetail((await apiClient.get<Details>(base + "/cancellation")).data), [base]);
-  useEffect(() => { void refresh().catch(e => setError(getApiErrorMessage(e, "Không tải được hồ sơ."))); }, [refresh]);
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++latestCheck.current;
+    try {
+      const { data } = await apiClient.get<Details>(base + "/cancellation", { signal });
+      if (!signal?.aborted && sequence === latestCheck.current) {
+        setDetail(data);
+        setFailedChecks(0);
+      }
+    } catch (e) {
+      if (!signal?.aborted && sequence === latestCheck.current) setFailedChecks(n => n + 1);
+      throw e;
+    }
+  }, [base]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal).catch(e => {
+      if (!controller.signal.aborted) setError(getApiErrorMessage(e, "Không tải được hồ sơ."));
+    });
+    return () => controller.abort();
+  }, [refresh]);
+  useEffect(() => {
+    if (!detail) return;
+    const delay = failedChecks ? 10_000 : nextNoticeCheck(detail);
+    if (!Number.isFinite(delay)) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void refresh(controller.signal).catch(() => undefined);
+    }, Math.max(1, Math.min(delay, 2_147_483_647)));
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [detail, failedChecks, refresh]);
   const run = async (path: string, body: object, message: string) => {
     if (busy) return;
     setBusy(true); setError(""); setResult("");
@@ -129,9 +175,24 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
         <label className="block">Xác nhận của khách về phương án mới<textarea className={field} maxLength={500} value={reason} onChange={e=>setReason(e.target.value)}/></label>
         <button className={button} disabled={busy || !reason.trim() || !replacementCode.trim()} onClick={()=>void run("/replacement",{code:replacementCode.trim(),consent:reason,cancellationId:detail.cancellationId},"Đã liên kết đơn mới.")}>Liên kết đơn mới</button>
       </section>}
-      {!!detail?.notices.length && <section><h3 className="font-bold">Email của đơn</h3>{detail.notices.map(n=><div key={n.id} className="mt-2 rounded-lg border p-3">
-        <p className="font-semibold">{names[n.type]} · {names[n.status] || n.status}</p><p>{date(n.sent || n.created)} · {n.attempts} lần thử</p>
-        {n.error && <p>{n.error}</p>}{n.canResend && <button className={button+" mt-2"} disabled={busy} onClick={()=>void run("/notices/"+n.id+"/resend",{},"Đã xếp hàng gửi lại email.")}>Gửi lại email</button>}</div>)}</section>}
+      {!!detail?.notices.length && <section aria-labelledby="booking-emails-title">
+        <h3 id="booking-emails-title" className="font-bold">Email của đơn</h3>
+        {failedChecks > 0 && <p role="status">Chưa kiểm tra được giờ gửi lại. Hệ thống sẽ tự thử lại.</p>}
+        {detail.notices.map(n => {
+          const waitingUntil = !n.canResend && n.resendAvailableAt;
+          const hintId = "resend-hint-" + n.id;
+          return <article key={n.id} className="mt-2 rounded-lg border p-3">
+            <p className="font-semibold">{names[n.type]} · {names[n.status] || n.status}</p>
+            <p>{refundTime(n.sent || n.created, "vi-VN", true)} · {n.attempts} lần thử</p>
+            {n.error && <p>{n.error}</p>}
+            {waitingUntil && <p id={hintId} className="mt-1">Có thể gửi lại từ <time dateTime={waitingUntil}>{refundTime(waitingUntil, "vi-VN", true)}</time> (giờ Việt Nam).</p>}
+            {n.awaitingDeliveryResult && <p id={hintId} className="mt-1">Đang chờ kết quả của lần gửi trước.</p>}
+            {(n.canResend || waitingUntil || n.awaitingDeliveryResult) && <button type="button" className={button + " mt-2"}
+              disabled={busy || !n.canResend || failedChecks > 0} aria-describedby={waitingUntil || n.awaitingDeliveryResult ? hintId : undefined}
+              onClick={() => void run("/notices/" + n.id + "/resend", {}, "Đã xếp hàng gửi lại email.")}>Gửi lại email</button>}
+          </article>;
+        })}
+      </section>}
       {error && <p role="alert" className="text-rose-800">{error}</p>}{result && <p role="status" className="text-emerald-800">{result}</p>}
     </div><footer className="flex justify-end border-t p-4"><button className={button} onClick={onClose} disabled={busy}>Đóng</button></footer>
   </ViewportModal>;
