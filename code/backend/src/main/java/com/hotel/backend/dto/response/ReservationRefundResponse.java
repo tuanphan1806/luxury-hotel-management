@@ -16,6 +16,7 @@ public class ReservationRefundResponse {
     private String refundId;
     private String refundCode;
     private Long refundVersion;
+    private boolean recipientContactPaused;
     private boolean canRequestRecipientCorrection;
     private boolean waitingForRecipientCorrection;
     private boolean payoutReconciliationRequired;
@@ -42,6 +43,7 @@ public class ReservationRefundResponse {
                 .refundId(refund.getId())
                 .refundCode(refund.getRefundCode())
                 .refundVersion(refund.getVersion())
+                .recipientContactPaused(refund.isRecipientContactPaused())
                 .canRequestRecipientCorrection(refund.canRequestRecipientCorrection())
                 .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection())
                 .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())

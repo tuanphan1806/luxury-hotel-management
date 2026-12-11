@@ -49,7 +49,8 @@ public class BookingNoticeService {
             Instant sent, String error, boolean canResend, Instant resendAvailableAt, boolean awaitingDeliveryResult) {}
     public record GuestView(long reservationId, String reservationCode, String status, String type, String refundId,
             Long amount, String refundStatus, boolean canEdit, RefundRecipientResponse recipient,
-            java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut, boolean correctionRequested, Instant payoutStartedAt) {}
+            java.time.LocalDateTime checkIn, java.time.LocalDateTime checkOut, boolean correctionRequested, Instant payoutStartedAt,
+            boolean payoutReconciliationRequired) {}
 
     public record CorrectionResult(boolean mailNeedsAttention, Long refundVersion, CorrectionEmail correctionEmail) {}
 
@@ -108,8 +109,12 @@ public class BookingNoticeService {
     }
 
     void supersede(long bookingId) {
+        supersede(bookingId, null);
+    }
+
+    void supersede(long bookingId, String refundId) {
         for (var row : outbox.findByReservationIdOrderByIdDesc(bookingId)) {
-            if (isBookingNotice(row) && (row.getStatus() == AuditNotificationStatus.PENDING
+            if ((refundId == null || refundId.equals(row.getRefundId())) && isBookingNotice(row) && (row.getStatus() == AuditNotificationStatus.PENDING
                     || row.getStatus() == AuditNotificationStatus.FAILED) && !isRelevant(row)) {
                 row.setStatus(AuditNotificationStatus.SUPERSEDED);
                 row.setUpdatedAtUtc(Instant.now());
@@ -131,6 +136,7 @@ public class BookingNoticeService {
         if ("REFUND_ACCOUNT_ACCESS".equals(row.getNotificationType())) return editableRefund(row);
         if (!accountNotice(row)) return d.getRestoredAt() == null;
         return refunds.findById(row.getRefundId()).filter(r -> Objects.equals(r.getCancellationId(), d.getId())
+                && !r.isRecipientContactPaused() && !r.isPayoutReconciliationRequired()
                 && r.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO && r.getRecipient() == null).isPresent();
     }
 
@@ -144,7 +150,8 @@ public class BookingNoticeService {
 
     private boolean editableRefund(AuditNotificationOutbox row) {
         return row.getRefundId() != null && refunds.findById(row.getRefundId()).filter(r ->
-                Objects.equals(r.getCancellationId(), row.getCancellationId()) && recipients.canEditRecipient(r)).isPresent();
+                Objects.equals(r.getCancellationId(), row.getCancellationId()) && !r.isRecipientContactPaused()
+                    && recipients.canEditRecipient(r)).isPresent();
     }
 
     private String resendType(AuditNotificationOutbox row) {
@@ -264,7 +271,7 @@ public class BookingNoticeService {
                 row.getRefundId(), r == null ? null : r.getAmount(), r == null ? null : r.getStatus().name(), editable,
                 r == null || r.getRecipient() == null ? null : recipients.masked(r.getRecipient(), false),
                 booking.getCheckIn(), booking.getCheckOut(), r != null && r.isWaitingForRecipientCorrection(),
-                r == null ? null : r.getPayoutStartedAt());
+                r == null ? null : r.getPayoutStartedAt(), r != null && r.isPayoutReconciliationRequired());
     }
 
     public RefundRecipientResponse submit(long id, User user, String token, RefundRecipientRequest request) {
@@ -324,7 +331,8 @@ public class BookingNoticeService {
         if (id == null) return;
         var booking = bookings.findByIdForUpdate(id).orElseThrow();
         var r = refunds.findById(refundId).orElseThrow();
-        if (r.getCancellationId() == null || r.getStatus() != RefundStatus.AWAITING_CUSTOMER_INFO || r.getRecipient() != null) return;
+        if (r.getCancellationId() == null || r.getStatus() != RefundStatus.AWAITING_CUSTOMER_INFO || r.getRecipient() != null
+                || r.isRecipientContactPaused() || r.isPayoutReconciliationRequired()) return;
         var d = decisions.findById(r.getCancellationId()).orElseThrow();
         if (d.getRestoredAt() != null && r.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION) return;
         long hours = Duration.between(r.getRequestedAtUtc(), Instant.now()).toHours();

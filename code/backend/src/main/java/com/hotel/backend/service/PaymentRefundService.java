@@ -668,6 +668,8 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.CANCELLED) {
             return PaymentRefundResponse.from(refund);
         }
+        if (refund.isRecipientContactPaused()) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Khoản còn phải hoàn đang tạm đóng. Hãy mở Hồ sơ hủy để tiếp tục xử lý.");
         if (refund.getPayoutStartedAt() != null || requiresBankReconciliation(refund)
                 || ((refund.getStatus() == RefundStatus.MANUAL_REVIEW || refund.getStatus() == RefundStatus.FAILED)
                     && refund.getNoPayoutVerifiedAt() == null)
@@ -1142,7 +1144,10 @@ public class PaymentRefundService {
     }
 
     private void holdRecipientCorrectionForDebit(PaymentRefund refund) {
-        if (refund.isAwaitingBankConfirmation() && (refund.getRecipientCorrectionRequestedAt() != null || refund.getRecipientQrVersion() != null)) {
+        if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO && refund.getCancellationId() != null) {
+            refund.setRecipientContactPaused(false);
+            refund.setPayoutReconciliationRequired(true);
+        } else if (refund.isAwaitingBankConfirmation() && (refund.getRecipientCorrectionRequestedAt() != null || refund.getRecipientQrVersion() != null)) {
             refund.setPayoutReconciliationRequired(true);
         }
     }
@@ -1193,6 +1198,7 @@ public class PaymentRefundService {
                 && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
                 && java.util.Objects.equals(refund.getActualRefundAmount(), transferredAmount);
         if (!paidAtDesk && !refund.isAwaitingBankConfirmation() && !refund.isAwaitingStaffConfirmation()) {
+            holdRecipientCorrectionForDebit(refund);
             return null;
         }
         if (refund.getCompletionProviderEvent() == null && needsRecipientDebitReview(refund, bankMemo)) {

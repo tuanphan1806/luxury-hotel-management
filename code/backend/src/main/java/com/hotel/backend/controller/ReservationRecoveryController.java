@@ -32,6 +32,15 @@ public class ReservationRecoveryController {
             @NotBlank @Size(max=100) String contact, boolean consent) {}
     public record Version(@NotNull Long version) {}
 
+    public record RecipientContact(@NotNull Long version, @NotNull Boolean paused, @Size(max=500) String reason) {}
+
+    @PostMapping("/{id}/refunds/{refundId}/recipient-contact")
+    @PreAuthorize("hasRole('ADMIN')")
+    public void changeRecipientContact(@PathVariable long id, @PathVariable String refundId,
+            @Valid @RequestBody RecipientContact request) {
+        cancellations.changeRecipientContact(id, refundId, request.version(), request.paused(), request.reason());
+    }
+
     public record Correction(@NotNull Long version, @NotNull Boolean confirmedUnpaid, @Size(max=500) String note) {}
 
     @PostMapping("/{id}/refunds/{refundId}/recipient-correction")

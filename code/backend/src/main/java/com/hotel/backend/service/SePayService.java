@@ -68,6 +68,7 @@ public class SePayService {
     private static final Pattern REFUND_CODE = Pattern.compile(
             "(?i)(?<![0-9A-Z])RF[0-9A-Z]{16}(?=$|[^0-9A-Z]|TK[0-9]+(?![0-9A-Z]))");
     private static final EnumSet<RefundStatus> DEBIT_MATCH_STATUSES = EnumSet.of(
+            RefundStatus.AWAITING_CUSTOMER_INFO,
             RefundStatus.REQUESTED,
             RefundStatus.PROCESSING,
             RefundStatus.READY_FOR_MANUAL_TRANSFER,

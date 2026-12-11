@@ -106,6 +106,7 @@ public class ReservationRefundSummaryEnricher {
 
         PaymentRefund manualSummary = activeRows.stream()
                 .filter(refund -> refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER
+                        && (refund.getRecipient() != null || !refund.isRecipientLocked())
                         && List.of(RefundStatus.AWAITING_CUSTOMER_INFO,
                         RefundStatus.READY_FOR_MANUAL_TRANSFER).contains(refund.getStatus()))
                 .findFirst()
@@ -119,11 +120,13 @@ public class ReservationRefundSummaryEnricher {
             return response;
         }
         RefundRecipient recipient = manualSummary.getRecipient();
-        response.setRefundDestinationStatus(recipient == null
-                ? RefundDestinationStatus.REQUIRED
-                : recipient.getStatus() == RefundRecipientStatus.VERIFIED
-                ? RefundDestinationStatus.VERIFIED
-                : RefundDestinationStatus.SUBMITTED);
+        if (recipient == null) {
+            response.setRefundDestinationStatus(manualSummary.isRecipientLocked()
+                    ? RefundDestinationStatus.NOT_REQUIRED : RefundDestinationStatus.REQUIRED);
+        } else {
+            response.setRefundDestinationStatus(recipient.getStatus() == RefundRecipientStatus.VERIFIED
+                    ? RefundDestinationStatus.VERIFIED : RefundDestinationStatus.SUBMITTED);
+        }
         response.setRefundBankSummary(recipient != null
                 ? recipient.getBankName() + " ****" + recipient.getAccountNumberLast4()
                 : null);

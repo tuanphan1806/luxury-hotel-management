@@ -26,11 +26,11 @@ interface RefundRecipientPayload {
 
 export function savedRecipientFields(refunds: CustomerRefund[] | undefined, recipient: RefundRecipientPayload) {
   const updated = (refunds || []).map(refund => refund.refundId && refund.refundId === recipient.refundId
-    ? { ...refund, bankSummary: recipient.refundBankSummary, waitingForRecipientCorrection: false,
+    ? { ...refund, bankSummary: recipient.refundBankSummary, waitingForRecipientCorrection: false, recipientContactPaused: false,
         status: refund.status === "AWAITING_CUSTOMER_INFO" ? "REQUESTED" as const : refund.status }
     : refund);
   const needsAccount = updated.some(refund => refund.channel === "MANUAL_BANK_TRANSFER"
-    && refund.status === "AWAITING_CUSTOMER_INFO");
+    && refund.status === "AWAITING_CUSTOMER_INFO" && !refund.recipientLocked);
   return { refunds: updated, refundDestinationStatus: needsAccount ? "REQUIRED" as const : recipient.refundDestinationStatus || "SUBMITTED" as const,
     refundBankSummary: needsAccount ? undefined : recipient.refundBankSummary };
 }

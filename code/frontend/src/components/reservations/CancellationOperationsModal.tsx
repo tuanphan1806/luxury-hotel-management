@@ -15,6 +15,7 @@ type Delivery = {id: number; type: string; status: string; attempts: number; cre
   canResend: boolean; resendAvailableAt: string | null; awaitingDeliveryResult: boolean};
 type Details = {cancellationId?: number; previousStatus?: string; reason?: string; actor?: string; cancelledAt?: string;
   legacyPending: boolean; blocker?: string; totalPaid: number; notices: Delivery[]; noticesCheckedAt: string; payoutStatuses?: Record<string,string>;
+  contactActions?: Record<string, { paused: boolean; version: number }>;
   restoration?: {id: number; status: string; reason: string; contactMethod: string; requestedBy: string; requestedAt: string; expiresAt: string; decisionReason?: string}};
 const names: Record<string,string> = {
   REFUND_ACCOUNT_CORRECTION:"Yêu cầu khách sửa tài khoản",
@@ -46,6 +47,7 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
   const [reason, setReason] = useState("");
   const [reconciliation, setReconciliation] = useState("");
   const [contact, setContact] = useState("");
+  const [pauseReasons, setPauseReasons] = useState<Record<string,string>>({});
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
@@ -86,19 +88,30 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
       controller.abort();
     };
   }, [detail, failedChecks, refresh]);
-  const run = async (path: string, body: object, message: string) => {
+  const run = async (path: string, body: object, message: string, contactRefundId?: string) => {
     if (busy) return;
     setBusy(true); setError(""); setResult("");
     const scope = base + path + ":" + (detail?.cancellationId || 0) + ":" + (detail?.restoration?.id || 0);
     try {
       const response = await apiClient.post(base + path, body, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
       clearIdempotencyKey(scope);
-      setReason(""); setContact(""); setConsent(false);
+      if (contactRefundId) {
+        setPauseReasons(current => {
+          const next = { ...current };
+          delete next[contactRefundId];
+          return next;
+        });
+      } else {
+        setReason(""); setContact(""); setConsent(false);
+      }
       setResult(response.data?.status === "EXPIRED" ? "Yêu cầu đã hết hạn. Hãy xác nhận lại với khách." : message);
       try {
         await refresh(); await onChanged();
       } catch (e) { setError(getApiErrorMessage(e, "Đã lưu. Hãy mở lại hồ sơ để xem trạng thái mới.")); }
-    } catch (e) { setError(getApiErrorMessage(e, "Không thể lưu thao tác.")); await refresh().catch(() => undefined); }
+    } catch (e) {
+      setError(getApiErrorMessage(e, "Không thể lưu thao tác."));
+      await Promise.allSettled(contactRefundId ? [refresh(), onChanged()] : [refresh()]);
+    }
     finally { setBusy(false); }
   };
   const rr = detail?.restoration;
@@ -122,10 +135,27 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
         <p>{date(booking.checkIn)} – {date(booking.checkOut)}</p>
         {detail?.totalPaid != null && <p>Đã thanh toán cho đơn {money(detail.totalPaid)}</p>}
         <p>Đã hoàn {money(sent)} · Còn phải hoàn {money(remaining)}</p>
-        {booking.refunds?.filter(r => r.status !== "CANCELLED").map(refund => <div key={refund.refundId} className="mt-2">
+        {booking.refunds?.filter(r => r.status !== "CANCELLED").map(refund => {
+          const id = refund.refundId;
+          const action = id && admin ? detail?.contactActions?.[id] : undefined;
+          const note = id ? pauseReasons[id] || "" : "";
+          return <div key={id} role="group" aria-label={"Khoản hoàn " + (refund.refundCode || "")} className="mt-2">
           <p className="text-xs">{refund.refundCode} · {refund.channel === "CASH_AT_COUNTER" ? "Tiền mặt" : "Chuyển khoản"} · {money(refund.amount)}</p>
           {refund.refundId && detail?.payoutStatuses?.[refund.refundId] && <p>{detail.payoutStatuses[refund.refundId]}</p>}
-        </div>)}
+          {id && action && <div className="mt-2 space-y-2">
+            {!action.paused && <label className="block font-semibold">Lý do tạm đóng
+              <input className={field} maxLength={500} value={note} disabled={busy}
+                onChange={e => setPauseReasons({ ...pauseReasons, [id]: e.target.value })}/>
+            </label>}
+            <button type="button" className={button} disabled={busy || (!action.paused && !note.trim())}
+              onClick={() => void run("/refunds/" + id + "/recipient-contact",
+                { version: action.version, paused: !action.paused, reason: action.paused ? undefined : note.trim() },
+                action.paused ? "Đã mở lại khoản hoàn. Đang chờ khách gửi tài khoản." : "Đã tạm đóng và dừng nhắc khách. Số tiền còn phải hoàn vẫn được giữ lại.", id)}>
+              {action.paused ? "Mở lại để hoàn tiền" : "Tạm đóng – chờ khách gửi tài khoản"}
+            </button>
+          </div>}
+        </div>;
+        })}
         {admin && booking.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.bankSummary && r.refundId).map(r =>
           <div key={r.refundId} className="mt-3">
             <RefundAccountEye key={"account-" + r.refundVersion} url={base + "/refunds/" + r.refundId + "/recipient-account"}

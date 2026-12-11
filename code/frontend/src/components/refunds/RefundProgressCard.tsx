@@ -9,6 +9,7 @@ export type CustomerRefund = {
   refundId?: string;
   refundCode?: string;
   refundVersion?: number;
+  recipientContactPaused?: boolean;
   canRequestRecipientCorrection?: boolean;
   waitingForRecipientCorrection?: boolean;
   payoutReconciliationRequired?: boolean;
@@ -51,6 +52,10 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
     if (status === "SUCCEEDED") return {
       label: localize("Đã hoàn tiền", "Refund completed"),
       tone: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    };
+    if (status === "AWAITING_CUSTOMER_INFO" && refund.payoutReconciliationRequired) return {
+      label: localize("Khách sạn đang kiểm tra giao dịch ngân hàng", "The hotel is checking the bank transfer"),
+      tone: "border-amber-200 bg-amber-50 text-amber-900",
     };
     if (refund.waitingForRecipientCorrection) return {
       label: localize("Chờ bạn sửa tài khoản", "Waiting for you to correct the account"),

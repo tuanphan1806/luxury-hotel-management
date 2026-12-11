@@ -43,7 +43,7 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     Optional<String> findAggregatePaymentId(@Param("id") String id);
 
     @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.recipient LEFT JOIN FETCH r.proofAsset "
-            + "WHERE r.status IN :statuses ORDER BY r.updatedAt ASC")
+            + "WHERE r.status IN :statuses AND r.recipientContactPaused = false ORDER BY r.updatedAt ASC")
     List<PaymentRefund> findOperationalQueue(@Param("statuses") Collection<RefundStatus> statuses);
 
     List<PaymentRefund> findByPaymentTransaction_RoomFolioCollectionId(Long collectionId);
@@ -61,7 +61,8 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
 
     // The actual refund is first loaded under its aggregate lock by PaymentRefundService.
     @Query("SELECT r.id AS refundId, COALESCE(r.requestedAmount, r.amount) AS expectedAmount "
-            + "FROM PaymentRefund r WHERE r.refundCode = :code AND r.channel = :channel AND r.status IN :statuses")
+            + "FROM PaymentRefund r WHERE r.refundCode = :code AND r.channel = :channel AND r.status IN :statuses "
+            + "AND (r.status <> 'AWAITING_CUSTOMER_INFO' OR r.cancellationId IS NOT NULL)")
     Optional<BankRefundMatch> findBankRefundForDebit(
             @Param("code") String code,
             @Param("channel") RefundChannel channel,
@@ -116,10 +117,12 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
             @Param("reservationIds") Collection<Long> reservationIds);
 
     @Query("select r.id from PaymentRefund r where r.cancellationId is not null and r.status = 'AWAITING_CUSTOMER_INFO' "
-            + "and r.recipient is null and r.requestedAtUtc between :earliest and :latest order by r.id")
+            + "and r.recipient is null and r.recipientContactPaused = false and r.payoutReconciliationRequired = false "
+            + "and r.requestedAtUtc between :earliest and :latest order by r.id")
     List<String> reminderCandidates(@Param("earliest") Instant earliest, @Param("latest") Instant latest);
 
-    @Query("select distinct r.reservation.id from PaymentRefund r where r.status='AWAITING_CUSTOMER_INFO' and r.requestedAtUtc<=:cutoff")
+    @Query("select distinct r.reservation.id from PaymentRefund r where r.status='AWAITING_CUSTOMER_INFO' "
+            + "and r.recipientContactPaused = false and r.payoutReconciliationRequired = false and r.requestedAtUtc<=:cutoff")
     List<Long> overdueReservationIds(@Param("cutoff") Instant cutoff);
 
     List<PaymentRefund> findByStatusAndCompletedAtUtcGreaterThanEqualAndCompletedAtUtcLessThan(

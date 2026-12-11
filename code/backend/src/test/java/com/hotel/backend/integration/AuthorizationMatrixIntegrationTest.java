@@ -94,6 +94,19 @@ class AuthorizationMatrixIntegrationTest {
     }
 
     @Test
+    void onlyAdminCanPauseOrResumeRefundContact() throws Exception {
+        String path = "/api/reservation-operations/1/refunds/test/recipient-contact";
+        for (boolean paused : List.of(true, false)) {
+            String body = "{\"version\":0,\"paused\":" + paused + ",\"reason\":\"Khách chưa phản hồi\"}";
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+            for (String token : List.of(staffToken, customerToken)) {
+                mockMvc.perform(post(path).header("Authorization", bearer(token))
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            }
+        }
+    }
+
+    @Test
     void fullRoomTypeCatalogRequiresAnAuthenticatedAdmin() throws Exception {
         String catalog = "/api/room-types/admin";
         mockMvc.perform(get(catalog).header("Authorization", bearer(adminToken)))

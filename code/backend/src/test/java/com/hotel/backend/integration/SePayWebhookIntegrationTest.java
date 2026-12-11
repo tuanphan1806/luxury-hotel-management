@@ -5,10 +5,13 @@ import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.RefundChannel;
 import com.hotel.backend.constant.RefundSourceType;
 import com.hotel.backend.constant.RefundStatus;
+import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.TokenType;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.entity.PaymentRefund;
+import com.hotel.backend.entity.CustomerProfile;
+import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.repository.FinancialJournalEntryRepository;
@@ -24,6 +27,8 @@ import com.hotel.backend.repository.PaymentProviderEventRepository;
 import com.hotel.backend.repository.PaymentRefundRepository;
 import com.hotel.backend.repository.PaymentTransactionRepository;
 import com.hotel.backend.repository.ReservationRepository;
+import com.hotel.backend.repository.CustomerProfileRepository;
+import com.hotel.backend.service.ReservationCancellationService;
 import com.hotel.backend.service.SePayService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -94,6 +99,8 @@ class SePayWebhookIntegrationTest {
     @Autowired PaymentTransactionRepository payments;
     @Autowired PaymentRefundRepository refunds;
     @Autowired ReservationRepository reservations;
+    @Autowired CustomerProfileRepository profiles;
+    @Autowired ReservationCancellationService cancellations;
     @Autowired SePayService sePayService;
     @Autowired UserRepository users;
     @Autowired UserTokenRepository sessions;
@@ -227,6 +234,41 @@ class SePayWebhookIntegrationTest {
                 .andExpect(jsonPath("$.awaitingBankConfirmation").value(false))
                 .andExpect(jsonPath("$.bankReferenceCode").value(debit.get("referenceCode")))
                 .andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(longs = {35000, 34000})
+    void lateDebitOnPausedRefundReturnsToReviewWithoutPostingMoney(long bankAmount) throws Exception {
+        var guest = profiles.save(CustomerProfile.builder().fullName("Khách thử").build());
+        var booking = reservations.saveAndFlush(Reservation.builder().customerProfile(guest).reservationCode("QA-" + UUID.randomUUID())
+                .status(ReservationStatus.CANCELLED).totalAmount(BigDecimal.valueOf(70000)).guestCount(1)
+                .checkIn(LocalDateTime.now().plusDays(3)).checkOut(LocalDateTime.now().plusDays(4)).build());
+        var decision = cancellations.capture(booking, "STAFF_CANCELLED", "Hủy phòng", "admin", false);
+        var refund = refunds.saveAndFlush(PaymentRefund.builder().reservation(booking).cancellationId(decision.getId())
+                .channel(RefundChannel.MANUAL_BANK_TRANSFER).provider(PaymentProvider.SEPAY).sourceType(RefundSourceType.ACCEPTED_ALLOCATION)
+                .status(RefundStatus.AWAITING_CUSTOMER_INFO).requestId("QA" + IDS.incrementAndGet()).amount(35000L).build());
+        String admin = testBearer(UserType.ADMIN);
+        String path = "/api/reservation-operations/" + booking.getId() + "/refunds/" + refund.getId() + "/recipient-contact";
+        mvc.perform(post(path).header("Authorization", admin).contentType("application/json")
+                .content(mapper.writeValueAsBytes(Map.of("paused", true, "version", refund.getVersion(), "reason", "Chờ khách"))))
+                .andExpect(status().isOk());
+        var debit = debitFor(refund);
+        debit.put("transferAmount", bankAmount);
+        byte[] body = mapper.writeValueAsBytes(debit);
+        long before = events.count();
+        signed(body, timestamp()).andExpect(status().isOk());
+        signed(body, timestamp()).andExpect(status().isOk());
+        var saved = refunds.findById(refund.getId()).orElseThrow();
+        assertTrue(saved.isPayoutReconciliationRequired());
+        assertFalse(saved.isRecipientContactPaused());
+        assertEquals(0, saved.disbursedAmount());
+        assertFalse(journal.existsByRefundId(saved.getId()));
+        assertEquals(before + 1, events.count());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, events.findByProviderAndProviderEventId(
+                PaymentProvider.SEPAY, debit.get("id").toString()).orElseThrow().getStatus());
+        mvc.perform(post(path).header("Authorization", admin).contentType("application/json")
+                .content(mapper.writeValueAsBytes(Map.of("paused", false, "version", saved.getVersion()))))
+                .andExpect(status().isConflict());
     }
 
     @Test

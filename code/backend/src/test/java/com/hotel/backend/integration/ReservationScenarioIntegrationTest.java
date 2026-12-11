@@ -996,6 +996,176 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
+    void contactPauseKeepsTheAmountAndOnlyRemovesItsOwnQueueEntryAndReminders() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long id = booking.getId();
+        long deposit = depositAmount(booking);
+        var payment = paymentTransactionRepository.findByReservationId(id).get(0);
+        payment.setAcceptedAmount(deposit);
+        payment.setReceivedAmount(deposit + 14000);
+        payment.setRefundRequiredAmount(14000L);
+        var other = paymentRefundService.requestCapturedPaymentRefund(payment, 14000, RefundSourceType.CHECKOUT_OVERPAYMENT,
+                "overpayment:" + payment.getId(), null, "Chuyển thừa", "SYSTEM");
+        reservationService.cancelByStaff(id, cancellation("Kiểm thử tạm đóng", true));
+        var refund = paymentRefundRepository.findByReservationId(id).stream()
+                .filter(r -> !other.getRefundId().equals(r.getId())).findFirst().orElseThrow();
+        String refundId = refund.getId();
+        refund.setRequestedAtUtc(Instant.now().minus(java.time.Duration.ofDays(4)));
+        bookingNotices.remind(refundId);
+        reloadPersistenceContext();
+        var original = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(n -> refundId.equals(n.getRefundId()) && "REFUND_ACCOUNT".equals(n.getNotificationType())).findFirst().orElseThrow();
+        var reminder = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(n -> refundId.equals(n.getRefundId()) && "REFUND_REMINDER".equals(n.getNotificationType())).findFirst().orElseThrow();
+        long version = recovery.details(id).contactActions().get(refundId).version();
+        recovery.changeRecipientContact(id, refundId, version, true, "Chưa liên lạc được");
+        reloadPersistenceContext();
+        var saved = reservationService.getReservation(id, owner, null);
+        assertEquals(ReservationStatus.CANCELLED, saved.getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        assertEquals(deposit + 14000, saved.getRefunds().stream().mapToLong(r -> r.getAmount() - r.getDisbursedAmount()).sum());
+        assertTrue(saved.getRefunds().stream().anyMatch(r -> refundId.equals(r.getRefundId()) && r.isRecipientContactPaused()));
+        assertFalse(recovery.details(id).contactActions().get(other.getRefundId()).paused());
+        var queue = paymentRefundService.getOperationalQueue();
+        assertTrue(queue.stream().noneMatch(r -> refundId.equals(r.getRefundId())));
+        assertTrue(queue.stream().anyMatch(r -> other.getRefundId().equals(r.getRefundId())));
+        assertFalse(paymentRefundRepository.reminderCandidates(Instant.EPOCH, Instant.now()).contains(refundId));
+        assertFalse(bookingNotices.isRelevant(reminder));
+        assertEquals(AuditNotificationStatus.SUPERSEDED, outbox.findById(reminder.getId()).orElseThrow().getStatus());
+        bookingNotices.remind(refundId);
+        assertTrue(bookingNotices.view(original.getId(), owner, null).canEdit());
+        bookingNotices.submit(original.getId(), owner, null, cancellation("Thông tin khách gửi", true).getRefundRecipient());
+        reloadPersistenceContext();
+        var reopened = paymentRefundRepository.findById(refundId).orElseThrow();
+        assertFalse(reopened.isRecipientContactPaused());
+        assertEquals(RefundStatus.REQUESTED, reopened.getStatus());
+        assertEquals(deposit, reopened.getAmount());
+        assertNull(paymentRefundRepository.findById(other.getRefundId()).orElseThrow().getRecipient());
+        assertEquals(2, paymentRefundRepository.findByReservationId(id).size());
+        assertTrue(paymentRefundService.getOperationalQueue().stream().anyMatch(r -> refundId.equals(r.getRefundId())));
+        assertTrue(recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(id).stream()
+                .anyMatch(row -> row.getDetails().contains("Tự mở lại khoản hoàn")));
+        assertNotNull(paymentRefundService.beginBankPayout(refundId, reopened.getVersion(), "qa-admin").getRefundQrCodeUrl());
+    }
+
+    @Test
+    void contactPauseStopsResendsUntilReopenedAndKeepsTheSameRefund() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        long id = confirmedReservation(owner, type, 1, 1).getId();
+        reservationService.cancelByStaff(id, cancellation("Khách chưa gửi tài khoản", true));
+        reloadPersistenceContext();
+        String refundId = paymentRefundRepository.findByReservationId(id).get(0).getId();
+        var original = outbox.findByReservationIdOrderByIdDesc(id).stream()
+                .filter(row -> "REFUND_ACCOUNT".equals(row.getNotificationType())).findFirst().orElseThrow();
+        original.setCreatedAtUtc(Instant.now().minus(java.time.Duration.ofDays(2)));
+        long noticeId = original.getId();
+        long version = recovery.details(id).contactActions().get(refundId).version();
+        assertThrows(AppException.class, () -> recovery.changeRecipientContact(id, refundId, version, true, "  "));
+        recovery.changeRecipientContact(id, refundId, version, true, "Chưa liên hệ được khách");
+        reloadPersistenceContext();
+        assertFalse(bookingNotices.deliveries(id, Instant.now()).stream().filter(row -> row.id() == noticeId)
+                .findFirst().orElseThrow().canResend());
+        assertThrows(AppException.class, () -> bookingNotices.resend(id, noticeId, UUID.randomUUID().toString()));
+
+        long pausedVersion = recovery.details(id).contactActions().get(refundId).version();
+        recovery.changeRecipientContact(id, refundId, pausedVersion, false, null);
+        reloadPersistenceContext();
+        assertTrue(bookingNotices.deliveries(id, Instant.now()).stream().filter(row -> row.id() == noticeId)
+                .findFirst().orElseThrow().canResend());
+        String key = UUID.randomUUID().toString();
+        bookingNotices.resend(id, noticeId, key);
+        bookingNotices.resend(id, noticeId, key);
+        reloadPersistenceContext();
+        var notices = outbox.findByReservationIdAndRefundIdOrderByIdDesc(id, refundId);
+        assertEquals(2, notices.size());
+        assertTrue(bookingNotices.view(notices.get(0).getId(), owner, null).canEdit());
+        assertEquals(1, paymentRefundRepository.findByReservationId(id).size());
+        assertEquals(0, paymentRefundRepository.findById(refundId).orElseThrow().disbursedAmount());
+    }
+
+    @Test
+    void contactPauseCannotHideABankDebitOrStartAnotherPayout() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        long id = confirmedReservation(owner, type, 1, 1).getId();
+        reservationService.cancelByStaff(id, cancellation("Kiểm thử báo tiền ra", true));
+        reloadPersistenceContext();
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        String refundId = refund.getId();
+        recovery.changeRecipientContact(id, refundId, refund.getVersion(), true, "Chờ khách");
+        reloadPersistenceContext();
+        var debit = outgoingFor(refund);
+        assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
+        assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
+        reloadPersistenceContext();
+        var actual = paymentRefundRepository.findById(refundId).orElseThrow();
+        assertFalse(actual.isRecipientContactPaused());
+        assertTrue(actual.isPayoutReconciliationRequired());
+        assertEquals(0, actual.disbursedAmount());
+        assertEquals("NOT_REQUIRED", reservationService.getReservation(id, owner, null).getRefundDestinationStatus().name());
+        var recipientView = refundRecipientService.getMaskedForRefund(refundId, owner, null);
+        assertTrue(recipientView.isLocked());
+        assertFalse(recipientView.isRequired());
+        assertTrue(recovery.details(id).contactActions().isEmpty());
+        assertTrue(paymentRefundService.getOperationalQueue().stream().anyMatch(r -> refundId.equals(r.getRefundId())
+                && r.isPayoutReconciliationRequired()));
+        assertThrows(AppException.class, () -> recovery.changeRecipientContact(id, refundId, actual.getVersion(), false, null));
+        assertThrows(AppException.class, () -> refundRecipientService.submitForRefund(refundId,
+                cancellation("Test", true).getRefundRecipient(), owner, null));
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, actual.getVersion(), "qa"));
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void contactPauseAndReopenByTwoAdminsAreEachRecordedOnce() throws Exception {
+        record Case(long booking, String refund, List<User> admins) {}
+        var sample = transaction.execute(tx -> {
+            var type = roomType(2);
+            room(type);
+            long booking = confirmedReservation(customer(), type, 1, 1).getId();
+            reservationService.cancelByStaff(booking, cancellation("Hủy phòng", true));
+            return new Case(booking, paymentRefundRepository.findByReservationId(booking).get(0).getId(),
+                    List.of(userRepository.save(admin()), userRepository.save(admin())));
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            for (boolean paused : List.of(true, false)) {
+                var start = new CyclicBarrier(2);
+                long version = recovery.details(sample.booking()).contactActions().get(sample.refund()).version();
+                var jobs = sample.admins().stream().map(admin -> pool.submit(() -> {
+                    SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(admin, null, admin.getAuthorities()));
+                    try {
+                        start.await(10, TimeUnit.SECONDS);
+                        recovery.changeRecipientContact(sample.booking(), sample.refund(), version, paused, "Chờ khách phản hồi");
+                        return true;
+                    } finally { SecurityContextHolder.clearContext(); }
+                })).toList();
+                for (var job : jobs) assertTrue(job.get(20, TimeUnit.SECONDS));
+                var state = recovery.details(sample.booking()).contactActions().get(sample.refund());
+                assertEquals(paused, state.paused());
+                assertTrue(state.version() > version);
+                assertThrows(AppException.class, () -> recovery.changeRecipientContact(sample.booking(), sample.refund(), version, !paused, "Tab cũ"));
+                var changes = recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(sample.booking()).stream()
+                        .filter(row -> row.getNewValueJson() != null && row.getNewValueJson().has("recipientContactPaused")
+                                && row.getNewValueJson().get("recipientContactPaused").asBoolean() == paused).toList();
+                assertEquals(1, changes.size());
+                assertTrue(sample.admins().stream().anyMatch(admin -> admin.getId().equals(changes.get(0).getActorUserId())));
+                assertFalse(changes.get(0).getDetailJson().path("reason").asText().isBlank());
+            }
+        } finally { pool.shutdownNow(); }
+        var actual = paymentRefundRepository.findById(sample.refund()).orElseThrow();
+        assertEquals(RefundStatus.AWAITING_CUSTOMER_INFO, actual.getStatus());
+        assertEquals(0, actual.disbursedAmount());
+        assertEquals(1, paymentRefundRepository.findByReservationId(sample.booking()).size());
+    }
+
+    @Test
     void guestNoticeExpiresCanBeReissuedAndOnlyWritesItsOwnRefund() {
         var type = roomType(2);
         room(type);

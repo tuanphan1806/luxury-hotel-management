@@ -54,6 +54,7 @@ public class PaymentRefundResponse {
     private String recipientBankName;
     private String recipientAccountMasked;
     private boolean recipientRequired;
+    private boolean payoutReconciliationRequired;
     private String manualTransferReference;
     private LocalDateTime manualTransferredAt;
     private java.time.Instant manualTransferredAtUtc;
@@ -84,6 +85,7 @@ public class PaymentRefundResponse {
                 .cashStartRequired(refund.getCancellationId() != null && refund.getChannel() == RefundChannel.CASH_AT_COUNTER
                         && refund.getStatus() == RefundStatus.REQUESTED && refund.getPayoutStartedAt() == null)
                 .payoutStartedAt(refund.getPayoutStartedAt())
+                .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())
                 .transactionId(payment != null ? payment.getId() : null)
                 .transactionReference(payment != null ? payment.getTxnRef() : null)
                 .providerTransactionId(payment != null ? payment.getProviderTxnId() : null)
