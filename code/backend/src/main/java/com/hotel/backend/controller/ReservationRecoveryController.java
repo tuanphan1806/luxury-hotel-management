@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.util.*;
@@ -99,11 +100,11 @@ public class ReservationRecoveryController {
         notices.resend(id, noticeId, key.toString());
     }
 
-    public record Replacement(@NotNull Long cancellationId, @NotBlank @Size(max=50) String code, @NotBlank @Size(max=500) String consent) {}
-
+    // Older dashboard tabs may still submit this retired action.
     @PostMapping("/{id}/replacement")
-    public void link(@PathVariable long id, @Valid @RequestBody Replacement body) {
-        cancellations.linkReplacement(id, body.cancellationId(), body.code(), body.consent());
+    public ResponseEntity<Map<String, String>> replacementRetired() {
+        return ResponseEntity.status(HttpStatus.GONE).body(Map.of("message",
+                "Đã bỏ thao tác liên kết đơn. Vui lòng tải lại hồ sơ hủy."));
     }
 
     @PostMapping("/{id}/refunds/{refundId}/verify-unpaid")

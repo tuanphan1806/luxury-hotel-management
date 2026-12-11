@@ -52,6 +52,22 @@ class AuthorizationMatrixIntegrationTest {
     private String customerToken;
 
     @Test
+    void oldCancellationFormCanNoLongerLinkBookings() throws Exception {
+        String path = "/api/reservation-operations/1/replacement";
+        String body = """
+                {"cancellationId":1,"code":"RES-TEST","consent":"Khách đồng ý"}
+                """;
+        for (String token : List.of(staffToken, adminToken)) {
+            mockMvc.perform(post(path).header("Authorization", bearer(token))
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isGone())
+                    .andExpect(jsonPath("$.message").isNotEmpty());
+        }
+        mockMvc.perform(post(path).header("Authorization", bearer(customerToken)))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
     void onlyAdminCanRevealRefundAccountsOrAskForACorrection() throws Exception {
         String base = "/api/reservation-operations/1";
         for (String path : List.of("/refunds/test/recipient-account", "/recipient-history", "/recipient-history/test")) {

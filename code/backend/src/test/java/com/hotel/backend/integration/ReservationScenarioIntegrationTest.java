@@ -629,7 +629,7 @@ class ReservationScenarioIntegrationTest {
         reloadPersistenceContext();
         var first = paymentRefundRepository.findByReservationId(id).get(0);
         assertEquals(paid, recovery.details(id).totalPaid());
-        assertFalse(recovery.details(id).canLinkReplacement());
+        assertNull(recovery.details(id).blocker());
         var notice = outbox.findByReservationIdOrderByIdDesc(id).stream()
                 .filter(o -> "REFUND_ACCOUNT".equals(o.getNotificationType())).findFirst().orElseThrow();
         assertTrue(bookingNotices.view(notice.getId(), owner, null).canEdit());
@@ -762,15 +762,17 @@ class ReservationScenarioIntegrationTest {
         var debit = outgoingFor(refund);
         assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount()).getStatus());
         var paidCase = recovery.details(id);
-        assertTrue(paidCase.canLinkReplacement());
-        assertTrue(paidCase.blocker().contains("liên kết đơn đặt phòng mới"));
+        assertEquals("Đơn đã có tiền hoàn cho khách nên không thể khôi phục.", paidCase.blocker());
         assertEquals("Đã xác nhận hoàn tiền.", paidCase.payoutStatuses().get(refund.getId()));
         assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
         assertEquals(ReservationRestoration.Status.REJECTED, recovery.decide(id, req.getId(), "reject", "Đã chi tiền", "admin").getStatus());
         var newBooking = createOnline(owner, type, 1, 1);
-        recovery.linkReplacement(id, req.getCancellationId(), newBooking.getReservationCode(), "Khách đồng ý đơn mới");
-        recovery.linkReplacement(id, req.getCancellationId(), newBooking.getReservationCode(), "Khách đồng ý đơn mới");
-        assertEquals(newBooking.getId(), recovery.details(id).replacementId());
+        reloadPersistenceContext();
+        assertNotEquals(booking.getReservationCode(), newBooking.getReservationCode());
+        assertNull(recovery.details(id).replacementId());
+        assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(ReservationStatus.PAYMENT_PENDING, reservationRepository.findById(newBooking.getId()).orElseThrow().getStatus());
+        assertTrue(paymentRefundRepository.findByReservationId(newBooking.getId()).isEmpty());
         assertEquals(0, paymentRefundService.getNetPaidAmount(newBooking.getId()));
         assertEquals(RefundStatus.SUCCEEDED, paymentRefundRepository.findById(refund.getId()).orElseThrow().getStatus());
     }
