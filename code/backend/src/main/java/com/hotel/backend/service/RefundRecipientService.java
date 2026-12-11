@@ -191,6 +191,13 @@ public class RefundRecipientService {
         if (refund.isWaitingForRecipientCorrection() || refund.getRecipientQrVersion() != null) {
             refund.setRecipientQrVersion(refund.getVersion() + 1);
         }
+        if (refund.isRecipientContactPaused()) {
+            refund.setRecipientContactPaused(false);
+            audit.record(reservation, "PAYMENT_REFUND", refundId, ReservationAuditAction.REFUND,
+                    "Tự mở lại khoản hoàn " + refund.getRefundCode() + " sau khi nhận thông tin tài khoản.",
+                    Map.of("recipientContactPaused", true), Map.of("recipientContactPaused", false),
+                    Map.of("refundCode", refund.getRefundCode(), "reason", "Đã nhận thông tin tài khoản."), null, null);
+        }
         refund.setRecipient(recipient);
         refund.setRecipientCorrectionRequestedAt(null);
         refund.setStatus(RefundStatus.REQUESTED);
@@ -232,11 +239,13 @@ public class RefundRecipientService {
         }
         RefundRecipient recipient = refund.getRecipient();
         if (recipient == null) {
+            boolean editable = canEditRecipient(refund);
             return RefundRecipientResponse.builder()
                     .refundId(refundId)
                     .reservationId(reservation != null ? reservation.getId() : null)
                     .method(RefundRecipientMethod.BANK_ACCOUNT)
-                    .required(true)
+                    .locked(!editable)
+                    .required(editable)
                     .build();
         }
         var response = masked(recipient, false);
@@ -245,8 +254,10 @@ public class RefundRecipientService {
     }
 
     boolean canEditRecipient(PaymentRefund refund) {
-        return EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) && !refund.isRecipientLocked()
-                && (!refund.isWaitingForRecipientCorrection() || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()));
+        if (!EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) || refund.isRecipientLocked()) return false;
+        boolean checkBankDebit = refund.isWaitingForRecipientCorrection()
+                || (refund.getCancellationId() != null && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO);
+        return !checkBankDebit || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
     }
 
     @Transactional(readOnly = true)

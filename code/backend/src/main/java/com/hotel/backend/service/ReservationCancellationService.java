@@ -190,6 +190,7 @@ public class ReservationCancellationService {
             checkInventory(booking, decision, true);
             for (var refund : related) {
                 refund.setStatus(RefundStatus.CANCELLED);
+                refund.setRecipientContactPaused(false);
                 refund.setVoidedByRestoration(true);
                 refund.setCancelledAtUtc(Instant.now());
                 refund.setCancelledBy(actor);
@@ -300,6 +301,7 @@ public class ReservationCancellationService {
     }
 
     private String unstartedPayoutStatus(PaymentRefund refund) {
+        if (refund.isRecipientContactPaused()) return "Tạm đóng · Chưa hoàn tiền. Đang chờ khách gửi tài khoản.";
         if (refund.isWaitingForRecipientCorrection()) return "Đang chờ khách sửa tài khoản. Mã QR tạm khóa.";
         if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO) return "Đang chờ khách cung cấp tài khoản nhận tiền.";
         if (refund.getNoPayoutVerifiedAt() != null) return "Đã kiểm tra và xác nhận chưa trả tiền.";
@@ -369,10 +371,45 @@ public class ReservationCancellationService {
         audit.record(booking, ReservationAuditAction.REFUND, "Cho phép thử lại khoản " + r.getRefundCode() + ". " + reason);
     }
 
+    private boolean canManageRecipientContact(Reservation booking, PaymentRefund refund, String payoutBlocker) {
+        return (booking.getStatus() == ReservationStatus.CANCELLED || refund.isRecipientContactPaused()) && refund.getCancellationId() != null
+                && refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER
+                && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO && refund.getRecipient() == null
+                && !refund.isVoidedByRestoration() && !refund.isRecipientLocked()
+                && refund.getManualTransferredAt() == null && payoutBlocker == null;
+    }
+
+    public void changeRecipientContact(long bookingId, String refundId, long version, boolean paused, String reason) {
+        var booking = locked(bookingId);
+        if (refunds.findAggregateReservationId(refundId).filter(booking.getId()::equals).isEmpty())
+            throw new AppException(ErrorCode.RESOURCE_NOT_FOUND);
+        var refund = refunds.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        String blocker = payoutBlocker(refund);
+        if (!canManageRecipientContact(booking, refund, blocker))
+            throw new AppException(ErrorCode.RESERVATION_CORRECTION_CONFLICT, blocker != null ? blocker
+                    : "Khoản hoàn không còn chờ khách gửi tài khoản. Hãy xem lại hồ sơ.");
+        if (refund.isRecipientContactPaused() == paused) return;
+        if (!Objects.equals(refund.getVersion(), version))
+            throw new AppException(ErrorCode.RESERVATION_CORRECTION_CONFLICT, "Khoản hoàn vừa thay đổi. Hãy xem lại hồ sơ.");
+        String note = paused ? Objects.toString(reason, "").strip() : "Tiếp tục xử lý khoản hoàn.";
+        if (note.isEmpty() || note.length() > 500) throw invalid("Hãy ghi lý do tạm đóng, tối đa 500 ký tự.");
+        refund.setRecipientContactPaused(paused);
+        if (paused) {
+            // A later transfer must match the QR for the account the customer eventually supplies.
+            refund.setRecipientQrVersion(version + 1);
+            notices.supersede(bookingId, refundId);
+        }
+        audit.record(booking, "PAYMENT_REFUND", refundId, ReservationAuditAction.REFUND,
+                (paused ? "Tạm đóng khoản hoàn " : "Mở lại khoản hoàn ") + refund.getRefundCode() + ". " + note,
+                Map.of("recipientContactPaused", !paused), Map.of("recipientContactPaused", paused),
+                Map.of("refundCode", refund.getRefundCode(), "reason", note), null, null);
+    }
+
+    public record ContactAction(boolean paused, long version) {}
     public record Details(Long cancellationId, String kind, String previousStatus, String reason,
             String actor, Instant cancelledAt, boolean legacyPending, String blocker,
             ReservationRestoration restoration, Long replacementId, List<BookingNoticeService.DeliveryView> notices,
-            long totalPaid, Map<String, String> payoutStatuses, Instant noticesCheckedAt) {}
+            long totalPaid, Map<String, String> payoutStatuses, Instant noticesCheckedAt, Map<String, ContactAction> contactActions) {}
 
     private final BookingNoticeService notices;
 
@@ -382,9 +419,12 @@ public class ReservationCancellationService {
         var decision = decisions.findFirstByReservationIdOrderByIdDesc(id).orElse(null);
         var bookingRefunds = refunds.findByReservationId(id);
         var payoutStatuses = new LinkedHashMap<String, String>();
+        var contactActions = new LinkedHashMap<String, ContactAction>();
         String fundsBlocker = null;
         for (var refund : bookingRefunds) {
             String reason = payoutBlocker(refund);
+            if (canManageRecipientContact(booking, refund, reason))
+                contactActions.put(refund.getId(), new ContactAction(refund.isRecipientContactPaused(), refund.getVersion()));
             if (!refund.isVoidedByRestoration() && refund.getStatus() != RefundStatus.CANCELLED)
                 payoutStatuses.put(refund.getId(), reason != null ? reason : unstartedPayoutStatus(refund));
             if (reason != null && fundsBlocker == null && decision != null && belongsToDecision(refund, decision.getId()))
@@ -398,7 +438,7 @@ public class ReservationCancellationService {
                 catch (AppException error) { review = error.getMessage(); }
             }
             return new Details(null, null, null, booking.getCancellationReason(), null, null,
-                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), payoutStatuses, Instant.now());
+                    pending, review, null, null, List.of(), payments.totalAcceptedForBooking(id), payoutStatuses, Instant.now(), contactActions);
         }
         boolean cancellationRefundPaid = booking.getStatus() == ReservationStatus.CANCELLED
                 && bookingRefunds.stream().anyMatch(r -> belongsToDecision(r, decision.getId()) && r.disbursedAmount() > 0);
@@ -415,7 +455,7 @@ public class ReservationCancellationService {
         return new Details(decision.getId(), decision.getKind(), Objects.toString(decision.getPreviousStatus(), null),
                 decision.getReason(), decision.getActor(), decision.getDecidedAt(), false, blocker,
                 requests.findFirstByCancellationIdOrderByIdDesc(decision.getId()).orElse(null), decision.getReplacementId(),
-                notices.deliveries(id, checkedAt), payments.totalAcceptedForBooking(id), payoutStatuses, checkedAt);
+                notices.deliveries(id, checkedAt), payments.totalAcceptedForBooking(id), payoutStatuses, checkedAt, contactActions);
     }
 
     @Transactional(readOnly = true)

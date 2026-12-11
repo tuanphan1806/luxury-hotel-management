@@ -39,6 +39,8 @@ public class PaymentRefund {
     private Instant recipientCorrectionRequestedAt;
     private Long recipientQrVersion;
     @Column(nullable = false)
+    private boolean recipientContactPaused;
+    @Column(nullable = false)
     private boolean payoutReconciliationRequired;
 
     @Version

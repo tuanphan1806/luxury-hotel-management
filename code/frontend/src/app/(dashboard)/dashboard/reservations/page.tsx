@@ -297,6 +297,7 @@ interface ReservationAuditItem {
 }
 
 interface PendingRefund {
+  payoutReconciliationRequired?: boolean;
   cashStartRequired?: boolean;
   refundVersion?: number;
   refundId: string;
@@ -1412,7 +1413,9 @@ export default function ReservationsManagement() {
       if (operationsFilter === "RESTORE" && !operations.pending.includes(reservation.id)) return false;
       if (operationsFilter === "CONTACT" && !operations.contact.includes(reservation.id)) return false;
       if (operationsFilter === "LEGACY" && !reservation.cancellationRefundPending) return false;
-      if (operationsFilter === "WAITING" && !reservation.refunds?.some(r => r.status === "AWAITING_CUSTOMER_INFO")) return false;
+      if (operationsFilter === "PAUSED" && !reservation.refunds?.some(r => r.recipientContactPaused)) return false;
+      if (operationsFilter === "WAITING" && !reservation.refunds?.some(r =>
+        r.status === "AWAITING_CUSTOMER_INFO" && !r.recipientContactPaused && !r.payoutReconciliationRequired)) return false;
       if (operationsFilter === "READY" && !reservation.refunds?.some(r => r.status === "REQUESTED")) return false;
       return matchesStatus && matchesPayment && matchesStayDate && matchesTimeScope && matchesSearch && matchesLinkedReservation && matchesServiceQueue;
     });
@@ -2721,6 +2724,7 @@ export default function ReservationsManagement() {
       || Boolean(refund.recipientAccountMasked);
     const waitingForCustomer = isManualTransfer
       && (refund.status === "AWAITING_CUSTOMER_INFO" || (Boolean(refund.recipientRequired) && !hasSubmittedRecipient));
+    const unexpectedDebit = waitingForCustomer && refund.payoutReconciliationRequired;
     const canOpenManualDetails = isManualTransfer
       && !waitingForCustomer
       && ["READY_FOR_MANUAL_TRANSFER", "REQUESTED", "PROCESSING"].includes(refund.status);
@@ -2731,7 +2735,7 @@ export default function ReservationsManagement() {
         : ["READY_FOR_MANUAL_TRANSFER", "REQUESTED", "PROCESSING"].includes(refund.status)
           ? "bg-sky-100 text-sky-800"
           : "bg-amber-100 text-amber-800";
-    const statusLabel = refund.awaitingStaffConfirmation
+    const statusLabel = unexpectedDebit ? localize("Cần kiểm tra tiền đã chuyển", "Check outgoing transfer") : refund.awaitingStaffConfirmation
       ? localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed")
       : localize(...(refundStatusLabels[refund.status] ?? refundStatusLabels.MANUAL_REVIEW));
 
@@ -2751,7 +2755,7 @@ export default function ReservationsManagement() {
             </div>
             <p className="mt-2 text-sm font-semibold leading-5 text-[#66727C]">
               {isManualTransfer
-                ? waitingForCustomer
+                ? unexpectedDebit ? localize("Mở Hồ sơ hủy để kiểm tra giao dịch ngân hàng.", "Open the cancellation record to review the transfer.") : waitingForCustomer
                   ? localize("Chờ khách bổ sung tài khoản nhận tiền", "Waiting for customer bank details")
                   : [refund.recipientBankName || refund.recipientBankCode, refund.recipientAccountMasked].filter(Boolean).join(" · ") || localize("Thông tin người nhận đã được bảo vệ", "Recipient details are protected")
                 : refund.message || localize("Chờ giao tiền mặt và xác nhận phiếu nhận.", "Awaiting cash handover and receipt confirmation.")}
@@ -2777,7 +2781,7 @@ export default function ReservationsManagement() {
               }}
               className="min-h-10 rounded-lg bg-[#0F2A43] px-4 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {waitingForCustomer ? localize("Chờ khách bổ sung", "Awaiting customer") : refund.awaitingStaffConfirmation ? localize("Mở hồ sơ hoàn tiền", "Open refund record") : localize("Mở QR & theo dõi", "Open QR & track")}
+              {unexpectedDebit ? localize("Chờ kiểm tra giao dịch", "Awaiting transfer review") : waitingForCustomer ? localize("Chờ khách bổ sung", "Awaiting customer") : refund.awaitingStaffConfirmation ? localize("Mở hồ sơ hoàn tiền", "Open refund record") : localize("Mở QR & theo dõi", "Open QR & track")}
             </button>
           ) : isCashAtCounter ? (
             <button
@@ -3100,6 +3104,7 @@ export default function ReservationsManagement() {
           </DashboardSelectField>
           <DashboardSelectField id="reservation-operations" label={localize("Hủy và hoàn tiền", "Cancellations and refunds")} value={operationsFilter} onChange={event => setOperationsFilter(event.target.value)}>
             <option value="ALL">Tất cả</option><option value="LEGACY">Đơn cũ cần chốt hủy</option><option value="WAITING">Chờ thông tin khách</option>
+            <option value="PAUSED">Tạm đóng</option>
             <option value="READY">Chờ hoàn tiền</option><option value="RESTORE">Chờ duyệt khôi phục</option><option value="CONTACT">Quá hạn cần liên hệ</option>
           </DashboardSelectField>
           <DashboardSelectField

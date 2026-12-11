@@ -7,7 +7,7 @@ import RefundRecipientForm from "@/components/refunds/RefundRecipientForm";
 
 type Notice = {
   reservationId: number; reservationCode: string; status: string; refundStatus?: string;
-  amount?: number; canEdit: boolean; correctionRequested?: boolean; payoutStartedAt?: string; checkIn: string; checkOut: string;
+  amount?: number; canEdit: boolean; correctionRequested?: boolean; payoutStartedAt?: string; payoutReconciliationRequired?: boolean; checkIn: string; checkOut: string;
   recipient?: { bankName?: string; accountNumberMasked?: string };
 };
 const labels: Record<string, string> = {
@@ -51,7 +51,8 @@ export default function BookingNoticePage() {
     {notice && <section className="space-y-4 rounded-2xl border bg-white p-5 text-[#0F2A43]">
       <h2 className="text-lg font-bold">{notice.reservationCode} · {labels[notice.status] || notice.status}</h2>
       <p>{new Date(notice.checkIn).toLocaleString("vi-VN")} – {new Date(notice.checkOut).toLocaleString("vi-VN")}</p>
-      {notice.refundStatus && <p>Khoản hoàn {notice.amount?.toLocaleString("vi-VN")} đ · {notice.refundStatus === "CANCELLED" ? "Đã hủy yêu cầu hoàn" : labels[notice.refundStatus]}</p>}
+      {notice.refundStatus && <p>Khoản hoàn {notice.amount?.toLocaleString("vi-VN")} đ · {notice.refundStatus === "AWAITING_CUSTOMER_INFO" && notice.payoutReconciliationRequired
+        ? "Khách sạn đang kiểm tra giao dịch ngân hàng" : notice.refundStatus === "CANCELLED" ? "Đã hủy yêu cầu hoàn" : labels[notice.refundStatus]}</p>}
       {!notice.canEdit && notice.recipient && notice.refundStatus !== "CANCELLED" && <div className="rounded-xl bg-slate-50 p-4">
         <p>Tài khoản nhận hoàn · {notice.recipient.bankName} · {notice.recipient.accountNumberMasked}</p>
         <p className="mt-1 text-sm">{notice.payoutStartedAt && notice.refundStatus !== "SUCCEEDED"

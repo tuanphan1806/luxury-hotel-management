@@ -154,6 +154,51 @@ test("hồ sơ hủy đã hoàn tiền đóng được ngay, kể cả khi API c
   await expect(dialog).toHaveCount(0);
 });
 
+test("tạm đóng và mở lại một khoản trong hồ sơ hủy, giữ số tiền qua lần tải lại", async ({ page }) => {
+  let paused = false;
+  let version = 2;
+  const changes: boolean[] = [];
+  const other = { ...linked, refundId: "qa-second", refundCode: "RF-QA-OTHER", amount: 14_000 };
+  const refunds = () => [linked, other].map(r => ({ ...r, status: "AWAITING_CUSTOMER_INFO", channel: "MANUAL_BANK_TRANSFER",
+    recipientStatus: null, recipientAccountMasked: null, recipientContactPaused: r === linked && paused }));
+  const queue = await openDashboard(page, route => route.fulfill({ json: refunds().filter(r => !r.recipientContactPaused) }),
+    route => route.fulfill({ json: [{ ...booking, refunds: refunds() }] }));
+  await page.route("**/api/reservation-operations/71/cancellation", route => route.fulfill({ json: {
+    cancellationId: 9, totalPaid: 49_000, notices: [], legacyPending: false,
+    contactActions: { [linked.refundId]: { paused, version }, [other.refundId]: { paused: false, version: 2 } },
+  } }));
+  await page.route("**/api/reservation-operations/71/refunds/qa-linked/recipient-contact", route => {
+    const body = route.request().postDataJSON();
+    expect(body.version).toBe(version);
+    if (body.paused) expect(body.reason).toBe("Khách chưa phản hồi");
+    paused = body.paused;
+    changes.push(paused);
+    version++;
+    return route.fulfill({ status: 200, body: "" });
+  });
+  const dialog = page.getByRole("dialog", { name: "Hồ sơ hủy · " + booking.reservationCode });
+  const target = dialog.getByRole("group", { name: "Khoản hoàn " + linked.refundCode, exact: true });
+  const closeContact = "Tạm đóng – chờ khách gửi tài khoản";
+  const openRecord = () => page.getByRole("button", { name: "Hồ sơ hủy", exact: true }).click();
+  await openRecord();
+  await expect(target.getByRole("button", { name: closeContact })).toBeDisabled();
+  await target.getByLabel("Lý do tạm đóng").fill("Khách chưa phản hồi");
+  await target.getByRole("button", { name: closeContact }).click();
+  await expect(target.getByRole("button", { name: "Mở lại để hoàn tiền" })).toBeVisible();
+  await expect(dialog.getByRole("group", { name: "Khoản hoàn " + other.refundCode }).getByRole("button", { name: closeContact })).toBeVisible();
+  await page.reload();
+  await page.getByLabel("Hủy và hoàn tiền", { exact: true }).selectOption("PAUSED");
+  await expect(queue.getByRole("article")).toHaveCount(1);
+  await openRecord();
+  await expect(dialog.getByText("Đã hoàn 0 đ · Còn phải hoàn 49.000 đ")).toBeVisible();
+  await target.getByRole("button", { name: "Mở lại để hoàn tiền" }).click();
+  await expect(target.getByRole("button", { name: closeContact })).toBeVisible();
+  await dialog.getByRole("button", { name: "Đóng", exact: true }).click();
+  await expect(page.getByText("Không có đặt phòng phù hợp", { exact: true })).toBeVisible();
+  await expect(queue.getByRole("article")).toHaveCount(2);
+  expect(changes).toEqual([true, false]);
+});
+
 test("mở xử lý theo mã đơn khi danh sách đặt phòng còn chậm, cho thử lại nếu lỗi", async ({ page }) => {
   const ready = Promise.withResolvers<void>();
   const queue = await openDashboard(page, route => route.fulfill({ json: [linked] }), async route => {
