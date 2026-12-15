@@ -90,7 +90,7 @@ public class UserController {
             request.setType(currentUser.getType());
         }
 
-        userService.update(request,userId);
+        userService.update(request, userId, currentUser);
             
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("status", HttpStatus.OK.value());

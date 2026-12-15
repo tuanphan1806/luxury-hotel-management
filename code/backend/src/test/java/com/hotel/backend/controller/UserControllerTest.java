@@ -36,7 +36,7 @@ class UserControllerTest {
         userController.updateUser(10L, request, customer);
 
         ArgumentCaptor<UserUpdateRequest> captor = ArgumentCaptor.forClass(UserUpdateRequest.class);
-        verify(userService).update(captor.capture(), eq(10L));
+        verify(userService).update(captor.capture(), eq(10L), eq(customer));
         assertEquals(UserType.CUSTOMER, captor.getValue().getType());
     }
 
@@ -51,7 +51,7 @@ class UserControllerTest {
         userController.updateUser(10L, request, admin);
 
         ArgumentCaptor<UserUpdateRequest> captor = ArgumentCaptor.forClass(UserUpdateRequest.class);
-        verify(userService).update(captor.capture(), eq(10L));
+        verify(userService).update(captor.capture(), eq(10L), eq(admin));
         assertEquals(UserType.STAFF, captor.getValue().getType());
     }
 

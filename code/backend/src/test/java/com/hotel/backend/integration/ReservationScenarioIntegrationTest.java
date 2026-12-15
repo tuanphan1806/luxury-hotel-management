@@ -2644,6 +2644,26 @@ class ReservationScenarioIntegrationTest {
     @Autowired com.hotel.backend.service.CustomerProfileClaimService claims;
 
     @Test
+    void oldSessionCannotRestoreEmailOrRoleChangedWhileEditing() {
+        User current = customer();
+        User stale = staff();
+        stale.setId(current.getId());
+        current.invalidateSessions();
+        userRepository.saveAndFlush(current);
+        var edit = new com.hotel.backend.dto.request.UserUpdateRequest();
+        edit.setFullName(current.getFullName());
+        edit.setUsername(current.getUsername());
+        edit.setPhone(current.getPhone());
+        edit.setEmail(stale.getEmail());
+        String expectedEmail = current.getEmail();
+        var controller = new com.hotel.backend.controller.UserController(profileUsers);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> controller.updateUser(current.getId(), edit, stale));
+        assertEquals(UserType.CUSTOMER, current.getType());
+        assertEquals(expectedEmail, current.getEmail());
+    }
+
+    @Test
     void editedEmailRequiresFreshProofBeforeMatchingGuestHistory() {
         User u = customer();
         u.setEmailVerified(true);
@@ -2656,16 +2676,19 @@ class ReservationScenarioIntegrationTest {
         var foreign = customerProfileRepository.save(CustomerProfile.builder().fullName("Other")
                 .email(replacement).phone(uniquePhone()).source(CustomerProfileSource.ONLINE).build());
         long previous = u.getSecurityVersion();
+        var operator = admin();
+        operator.setPassword("test");
+        userRepository.saveAndFlush(operator);
         var edit = new com.hotel.backend.dto.request.UserUpdateRequest();
         edit.setFullName(u.getFullName());
         edit.setUsername(u.getUsername());
         edit.setPhone(u.getPhone());
         edit.setEmail(u.getEmail().toUpperCase(java.util.Locale.ROOT));
-        profileUsers.update(edit, u.getId());
+        profileUsers.update(edit, u.getId(), operator);
         assertTrue(u.isEmailVerified());
         assertEquals(previous, u.getSecurityVersion());
         edit.setEmail(replacement);
-        profileUsers.update(edit, u.getId());
+        profileUsers.update(edit, u.getId(), operator);
         claims.claimForVerifiedUser(u.getId());
         reloadPersistenceContext();
         var after = userRepository.findById(u.getId()).orElseThrow();

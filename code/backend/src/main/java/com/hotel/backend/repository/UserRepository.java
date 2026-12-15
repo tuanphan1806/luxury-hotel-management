@@ -34,6 +34,8 @@ public interface UserRepository extends JpaRepository<User,Long>{
     Optional<User> findByEmail(String email);
     Optional<User> findByEmailIgnoreCase(String email);
     @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    Optional<User> findLockedByEmailIgnoreCase(String email);
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
     Optional<User> findByPasswordResetTokenHashAndPasswordResetExpiresAtAfter(
             String passwordResetTokenHash,
             LocalDateTime now);
@@ -45,6 +47,7 @@ public interface UserRepository extends JpaRepository<User,Long>{
             LocalDateTime now);
     Optional<User> findByUsername(String username);
     Optional<User> findByUsernameIgnoreCase(String username);
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
     List<User> findByStatusAndEmailVerifiedFalseAndCreatedAtBefore(
             UserStatus status,
             LocalDateTime createdAt);

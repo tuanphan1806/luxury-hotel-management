@@ -156,15 +156,20 @@ public class EmailService {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,
             rollbackFor = Exception.class)
     public void emailVerification(Long userId) throws IOException {
-        User user = userRepository.findById(userId)
+        User user = userRepository.findLockedById(userId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy tài khoản"));
-        emailVerification(user.getEmail(), user.getFullName());
+        issueVerification(user, user.getEmail(), user.getFullName());
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void emailVerification(String to, String name) throws IOException {
-        User user = userRepository.findByEmail(to)
+        User user = userRepository.findLockedByEmailIgnoreCase(to)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy tài khoản"));
+        issueVerification(user, user.getEmail(), name);
+    }
+
+    private void issueVerification(User user, String to, String name) throws IOException {
+        if (user.isEmailVerified() || user.getStatus() != com.hotel.backend.constant.UserStatus.PENDING_VERIFICATION) return;
         String previousVerificationCode = user.getVerificationCode();
         LocalDateTime previousVerificationExpiry = user.getVerificationExpiresAt();
 

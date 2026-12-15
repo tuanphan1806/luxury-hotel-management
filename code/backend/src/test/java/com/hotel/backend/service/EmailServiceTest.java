@@ -81,7 +81,7 @@ class EmailServiceTest {
     void brevoStyleProviderUsesLocalVerificationDespiteLegacyTemplateId() throws Exception {
         useRenderedGateway();
         User user = User.builder().email("guest@example.com").fullName("Guest").build();
-        when(userRepository.findByEmail("guest@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findLockedByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
 
         emailService.emailVerification("guest@example.com", "Guest");
 
@@ -132,7 +132,7 @@ class EmailServiceTest {
         LocalDateTime previousExpiry = LocalDateTime.now().plusHours(1);
         User user = User.builder().email("guest@example.com").fullName("Guest")
                 .verificationCode("previous-hash").verificationExpiresAt(previousExpiry).build();
-        when(userRepository.findByEmail("guest@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findLockedByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
         org.mockito.Mockito.doThrow(new java.io.IOException("Brevo rejected email with HTTP 429"))
                 .when(renderedGateway).sendHtml(any(), any(), any(), any(), any(), any(), any());
         assertThatThrownBy(() -> emailService.emailVerification("guest@example.com", "Guest"))
@@ -172,7 +172,7 @@ class EmailServiceTest {
                 .phone("0900000000")
                 .status(UserStatus.PENDING_VERIFICATION)
                 .build();
-        when(userRepository.findByEmail("guest@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findLockedByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
         when(verificationSendGrid.api(any(Request.class))).thenReturn(new Response(202, "", null));
 
         emailService.emailVerification("guest@example.com", "Nguyen Van A");
@@ -272,7 +272,7 @@ class EmailServiceTest {
                 .verificationCode("previous-code-hash")
                 .verificationExpiresAt(previousExpiry)
                 .build();
-        when(userRepository.findByEmail("guest@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findLockedByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
         when(verificationSendGrid.api(any(Request.class))).thenReturn(new Response(500, "failed", null));
 
         assertThatThrownBy(() -> emailService.emailVerification("guest@example.com", "Nguyen Van A"))

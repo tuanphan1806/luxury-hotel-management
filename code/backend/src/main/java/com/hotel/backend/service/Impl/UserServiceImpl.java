@@ -185,9 +185,22 @@ public class UserServiceImpl implements UserService {
 
     @Override
     @Transactional(rollbackFor=Exception.class)
-    public void update(UserUpdateRequest req,Long id) {
-        User user = userRepository.findLockedById(id)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+    public void update(UserUpdateRequest req, Long id, User actor) {
+        // Recheck the principal after waiting for a concurrent address/role edit.
+        // Admin edits lock both users in a stable order.
+        Long actorId = actor.getId();
+        User first = lockedUser(Math.min(id, actorId));
+        User last = id.equals(actorId) ? first : lockedUser(Math.max(id, actorId));
+        User user = first.getId().equals(id) ? first : last;
+        User current = first.getId().equals(actorId) ? first : last;
+        if (!current.isEnabled() || current.getSecurityVersion() != actor.getSecurityVersion()
+                || current.getType() != actor.getType()
+                || (current.getType() != UserType.ADMIN && (!actorId.equals(id)
+                    || !UserIdentityNormalizer.email(req.getEmail()).equals(UserIdentityNormalizer.email(user.getEmail()))
+                    || (req.getType() != null && req.getType() != user.getType())))) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Tài khoản đã thay đổi. Hãy đăng nhập lại trước khi cập nhật.");
+        }
         validateUniqueFieldsForUpdate(req, id);
         //set data
         user.setFullName(req.getFullName());
@@ -260,7 +273,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void changePassword(UserPasswordRequest req) {
-        User user = getUserById(req.getId());
+        User user = lockedUser(req.getId());
         if (!passwordEncoder.matches(req.getCurrentPassword(), user.getPassword())) {
             throw new InvalidDataException("Mật khẩu hiện tại không đúng");
         }
@@ -275,7 +288,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
-        User user = getUserById(id);
+        User user = lockedUser(id);
         UserStatus previousStatus = user.getStatus();
         // Đây là soft-delete. Giữ avatar ACTIVE để audit/khôi phục tài
         // khoản không bị mất file; chỉ release khi có hard-delete thật sự.
@@ -295,6 +308,10 @@ public class UserServiceImpl implements UserService {
     }
 
 
+    private User lockedUser(Long id) {
+        return userRepository.findLockedById(id).orElseThrow(() -> new ResourceNotFoundException("User not found"));
+    }
+
     private User getUserById(Long id){
         return userRepository.findById(id).orElseThrow(()->new ResourceNotFoundException("User not found"));
     }
@@ -305,7 +322,7 @@ public class UserServiceImpl implements UserService {
         if (!request.getPassword().equals(request.getConfirmPassword())) {
             throw new InvalidDataException("Mật khẩu và xác nhận mật khẩu không khớp");
         }
-        User user = getUserById(userId);
+        User user = lockedUser(userId);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         invalidateSessions(user);
         userRepository.save(user);
