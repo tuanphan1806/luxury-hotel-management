@@ -23,10 +23,12 @@ test('only a desk operator can abandon checkout instructions, including on retry
 
 test('deposit cancellation requires the correct guest proof or owner, and preserves the hold on denial', async ({request})=>{
   const user=await desk(request,'customer1');
+  const unrelated=await desk(request,'customer2');
   const guest=await reserveDeposit(request);
   const account=await reserveDeposit(request,user.token);
   for (const r of [guest,account]) {
     const url=r.path+'/abandon';
+    expect.soft((await request.post(url,{headers:{Authorization:'Bearer '+unrelated.token}})).status()).toBe(403);
     expect.soft((await request.post(url)).status()).toBe(403);
     expect.soft((await request.post(url,{headers:{'X-Guest-Token':'other'}})).status()).toBe(403);
     if (r===guest) expect.soft((await request.post(url,{headers:account.headers})).status()).toBe(403);
@@ -59,4 +61,15 @@ test('simultaneous refresh attempts consume a cookie exactly once', async ({requ
   expect(responses.filter(r=>r.status()===200)).toHaveLength(1);
   expect(responses.filter(r=>r.status()>=400 && r.status()<500)).toHaveLength(1);
   expect((await rotate()).ok()).toBe(false);
+});
+
+test('an old tab cannot log out the next employee using a different refresh cookie',async({request})=>{
+  const first=await desk(request,'staff1');
+  const second=await desk(request,'staff2');
+  const mixed=await request.post(process.env.E2E_QA_API+'/auth/logout',{headers:{Authorization:'Bearer '+first.token}});
+  expect.soft(mixed.status()).toBeGreaterThanOrEqual(400);
+  expect.soft(mixed.status()).toBeLessThan(500);
+  const rotated=await request.post(process.env.E2E_QA_API+'/auth/refresh-token');
+  expect(rotated.status()).toBe(200);
+  expect((await rotated.json()).accessToken).not.toBe(second.token);
 });

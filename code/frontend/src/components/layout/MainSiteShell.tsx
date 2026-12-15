@@ -1,5 +1,6 @@
 "use client";
 
+import Toast from "@/components/UI/Toast";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -52,6 +53,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
   const { t, localize, locale, setLocale } = useLanguage();
   const { favoriteCount } = useFavorites();
   const [mounted, setMounted] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   const [chatReady, setChatReady] = useState(false);
   const [user, setUser] = useState<MainAccount | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -244,8 +246,9 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
     setAccountMenuOpen(false);
     try {
       await apiClient.post("/auth/logout");
-    } catch (error) {
-      console.warn("Logout request failed, clearing local session", error);
+    } catch {
+      setLogoutFailed(true);
+      return;
     }
     authSession.clear();
     setUser(null);
@@ -292,6 +295,9 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
 
   return (
     <div className="guest-site home-color-story flex min-h-screen flex-col">
+      {logoutFailed && <Toast type="error" duration={10000} onClose={() => setLogoutFailed(false)}
+        message={localize("Chưa thể đăng xuất. Hãy kiểm tra kết nối và thử lại trước khi rời máy.",
+          "Could not confirm sign-out. Check your connection and try again before leaving.")} />}
       <a
         href="#main-content"
         className="fixed left-4 top-3 z-[90] -translate-y-24 rounded-lg bg-[#FBFAF6] px-4 py-3 text-sm font-bold text-[#0F2A43] shadow-lg transition-transform focus:translate-y-0 focus:outline-none focus:ring-2 focus:ring-[#B8944F]"

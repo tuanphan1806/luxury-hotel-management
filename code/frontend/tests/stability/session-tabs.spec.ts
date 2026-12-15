@@ -47,3 +47,41 @@ test('a QR opened by a cashier cannot keep the old desk after another tab signs 
   await expect(page).toHaveURL(/\/login/);
   expect((await s.balance()).acceptedAmount).toBe(0);
 });
+
+test('a failed logout must not indicate that a shared workstation is signed out',async({page})=>{
+  await openDesk(page,'/dashboard/rooms');
+  const menu=page.locator('[data-dashboard-account-menu] button[aria-expanded]:visible');
+  await menu.click();
+  const signOut=page.getByRole('button',{name:'Đăng xuất'});
+  const logout='**/backend_proxy/auth/logout';
+  await page.route(logout,route=>route.abort('internetdisconnected'));
+  await signOut.click();
+  await expect(page.getByRole('alert').filter({hasText:/chưa thể đăng xuất/i})).toBeVisible();
+  await expect(page).toHaveURL(/\/dashboard\/rooms/);
+  await page.unroute(logout);
+  if(!await signOut.isVisible()) await menu.click();
+  await signOut.click();
+  await expect(page).toHaveURL(/\/login/);
+  await page.goto('/dashboard/rooms');
+  await expect(page).toHaveURL(/\/login/);
+});
+
+test('lost connection before QR submission has no side effects and a retry settles once',async({page,request})=>{
+  const s=await stay(request);
+  await openDesk(page,s.url);
+  const button=(name:string)=>page.getByRole('button',{name,exact:true});
+  await button('Đối soát & trả phòng').click();
+  const endpoint='**/backend_proxy/api/payments/create';
+  await page.route(endpoint,route=>route.abort('internetdisconnected'));
+  await button('Tạo QR').click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toBeVisible();
+  expect((await s.balance()).acceptedAmount).toBe(0);
+  await page.unroute(endpoint);
+  await button('Tạo QR').click();
+  await page.waitForURL(/payment-result/);
+  const id=new URL(page.url()).searchParams.get('transactionId');
+  expect(id).toBeTruthy();
+  expect((await s.post('/api/payments/result/'+id+'/abandon',{})).status()).toBe(204);
+  const paid=await s.cash();
+  expect((await s.close()).grossPaidAmount).toBe(paid.acceptedAmount);
+});

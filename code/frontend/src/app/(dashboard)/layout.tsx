@@ -1,5 +1,6 @@
 "use client";
 
+import Toast from "@/components/UI/Toast";
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -83,6 +84,7 @@ export default function DashboardLayout({
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [user, setUser] = useState({ fullName: "Alexandre Martin", role: "General Manager", initials: "AM" });
   const [mounted, setMounted] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   const [accessChecked, setAccessChecked] = useState(false);
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
   const mobileDrawerRef = useRef<HTMLElement>(null);
@@ -230,8 +232,9 @@ export default function DashboardLayout({
   const handleSignOut = async () => {
     try {
       await apiClient.post("/auth/logout");
-    } catch (error) {
-      console.warn("Logout request failed, clearing local session", error);
+    } catch {
+      setLogoutFailed(true);
+      return;
     }
     authSession.clear();
     setIsAccountMenuOpen(false);
@@ -500,6 +503,9 @@ export default function DashboardLayout({
 
   return (
     <div className="dashboard-shell flex min-h-screen font-sans text-[#0F2A43]">
+      {logoutFailed && <Toast type="error" duration={10000} onClose={() => setLogoutFailed(false)}
+        message={localize("Chưa thể đăng xuất. Hãy kiểm tra kết nối và thử lại trước khi rời máy.",
+          "Could not confirm sign-out. Check your connection and try again before leaving.")} />}
       {/* Mobile Drawer Overlay */}
       {isMobileOpen && (
         <div
