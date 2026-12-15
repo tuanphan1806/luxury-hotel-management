@@ -3216,11 +3216,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             Reservation reservation,
             LocalDateTime now) {
         ProjectedCheckout projected = projectCheckout(reservation, now);
-        long acceptedAmount = getNetPaidAmount(reservation.getId());
-        long reservedRefundAmount = paymentRefundService
-                .getOutstandingReservedRefundAmount(reservation.getId());
-        long uncoveredRefundAmount = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservation.getId());
+        var funds = paymentRefundService.checkoutFunds(reservation.getId());
+        long acceptedAmount = funds.paid();
+        long reservedRefundAmount = funds.reserved();
+        long uncoveredRefundAmount = funds.uncovered();
         boolean paymentPending = paymentTransactionRepository
                 .existsByReservationIdAndPurposeAndStatus(
                         reservation.getId(), PaymentPurpose.FINAL_PAYMENT, PaymentStatus.PENDING)
@@ -3252,6 +3251,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .reservationId(reservation.getId())
                 .reservationCode(reservation.getReservationCode())
                 .calculatedAt(now)
+                .paymentRevision(funds.revision())
                 .requiredAmount(projected.totalAmount())
                 .acceptedAmount(acceptedAmount)
                 .reservedRefundAmount(reservedRefundAmount)

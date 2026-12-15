@@ -270,8 +270,11 @@ public class PaymentController {
                 "PAYMENT_TRANSACTION",
                 () -> paymentService.createCashPayment(request, httpRequest, currentUser),
                 PaymentResponse::getTransactionId,
-                transactionId -> paymentService.replayPaymentResponse(
-                        transactionId, currentUser, null));
+                transactionId -> {
+                    var receipt = paymentService.replayPaymentResponse(transactionId, currentUser, null);
+                    receipt.setReplayed(true);
+                    return receipt;
+                });
         return ResponseEntity.ok(response);
     }
 

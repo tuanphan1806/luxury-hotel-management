@@ -36,7 +36,7 @@ export async function cashier(request: APIRequestContext, admin: Awaited<ReturnT
   const user = await createShiftStaff(request, admin.token);
   const operator = await desk(request, user.username, user.password);
   const close = await openStaffShift(request, admin.token, operator.token);
-  return { ...operator, close };
+  return { ...operator, close, user };
 }
 
 export async function stay(request: APIRequestContext) {
@@ -86,11 +86,11 @@ export async function prepareRefund(s: Awaited<ReturnType<typeof stay>>, amount:
   return { ...s, paid, refund: rows[0] };
 }
 
-export async function openDesk(page: Page, url: string) {
+export async function openDesk(page: Page, url: string, user = { username: 'staff1', password: '123456' }) {
   requireIsolation();
   await page.goto('/login');
-  await page.locator('#login-email').fill('staff1');
-  await page.locator('#login-password').fill('123456');
+  await page.locator('#login-email').fill(user.username);
+  await page.locator('#login-password').fill(user.password);
   await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
   await page.waitForURL(/\/dashboard/);
   await page.goto(url);

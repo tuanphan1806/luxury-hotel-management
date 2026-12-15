@@ -244,6 +244,12 @@ public class PaymentService {
         validateNoPendingFinalPayment(reservation);
         PaymentBalanceCalculator.PaymentBalance balance = balanceCalculator.resolve(reservation);
         long amount = roomFolioAmount != null ? roomFolioAmount : balance.defaultAmount();
+        // The room-folio path already compares its own quote and cash tender under this lock.
+        if (roomFolioAmount == null && (!java.util.Objects.equals(request.getExpectedAmount(), amount)
+                || request.getPaymentRevision() != null && !request.getPaymentRevision().equals(balance.paymentRevision()))) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Số cần thu đã thay đổi. Hãy kiểm tra lại số tiền trước khi xác nhận.");
+        }
         validatePaymentAmount(amount, balance.remainingAmount());
 
         String txnRef = PaymentUtil.generateTxnRef("CASH-" + request.getBookingId());
@@ -273,7 +279,8 @@ public class PaymentService {
                 .build();
 
         transaction = transactionRepository.save(transaction);
-        cashierShiftService.recordCashPayment(transaction, currentUser);
+        cashierShiftService.recordCashPayment(transaction, currentUser,
+                httpRequest == null ? null : httpRequest.getHeader("X-Cashier-Shift"));
         financialJournalService.postPayment(transaction);
         reservationService.convertHoldsAfterPayment(reservation.getId());
         reservationAuditService.record(

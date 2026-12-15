@@ -175,6 +175,7 @@ interface WalkInPriceOverrideDraft {
 
 interface FinalPayment {
   reservationId: number;
+  paymentRevision?: string;
   calculatedAt?: string;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
   totalAmount: number;
@@ -256,6 +257,7 @@ interface CheckoutExtraGuestChargeLine {
 
 interface CheckoutReconciliationApi {
   reservationId: number;
+  paymentRevision?: string;
   calculatedAt?: string;
   requiredAmount: number;
   acceptedAmount: number;
@@ -800,7 +802,7 @@ function RefundBookingActions({ bookingId, booking, children }: {
 
 export default function ReservationsManagement() {
   const { locale, localeTag, localize } = useLanguage();
-  const { isAdmin, isStaff } = useDashboardRole();
+  const { isAdmin, isStaff, operatorScope } = useDashboardRole();
   const [reservations, setReservations] = useState<ReservationItem[]>([]);
   const [availableRooms, setAvailableRooms] = useState<RoomItem[]>([]);
   const [selectedReservation, setSelectedReservation] = useState<ReservationItem | null>(null);
@@ -1872,6 +1874,7 @@ export default function ReservationsManagement() {
       setFinalPayment({
         reservationId: reconciliation.reservationId,
         calculatedAt: reconciliation.calculatedAt,
+        paymentRevision: reconciliation.paymentRevision,
         pricingVersion: reconciliation.pricingVersion,
         totalAmount: reconciliation.requiredAmount,
         roomCharge,
@@ -1905,7 +1908,9 @@ export default function ReservationsManagement() {
         setRefundFeeError("");
         setIsRefundFeeOpen(true);
       }
+      return reconciliation;
     } catch (error: unknown) {
+      setFinalPayment(null);
       showToast(getApiErrorMessage(error, "Không thể tải đối soát checkout"), "error");
     } finally {
       setIsActionLoading(false);
@@ -1929,39 +1934,53 @@ export default function ReservationsManagement() {
   };
 
   const handleCashPayment = async () => {
-    if (!selectedReservation) return;
-    const operationScope = `payment:${selectedReservation.id}:CASH_FINAL`;
+    if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading
+      || finalPayment.reservationId !== selectedReservation.id || finalPayment.remainingAmount <= 0) return;
+    const operationScope = ["payment", operatorScope, selectedReservation.id, "CASH_FINAL",
+      finalPayment.paymentRevision, finalPayment.remainingAmount].join(":");
     setIsActionLoading(true);
     try {
-      if (!isAdmin) {
-        const currentShiftResponse = await apiClient.get("/api/accounting/cashier-shifts/current");
-        const currentShift = toData<{ id: number; status: string } | null>(currentShiftResponse);
-        if (!currentShift || currentShift.status !== "OPEN") {
-          setCashierShiftRequired(true);
-          showToast(
-            localize(
-              "Cần mở ca thu ngân của chính bạn trước khi nhận tiền mặt.",
-              "Open your own cashier shift before collecting cash.",
-            ),
-            "error",
-          );
-          return;
-        }
+      const shiftResponse = await apiClient.get("/api/accounting/cashier-shifts/current");
+      const shift = toData<{ id: number; status: string } | null>(shiftResponse);
+      if ((!shift && !isAdmin) || (shift && shift.status !== "OPEN")) {
+        setCashierShiftRequired(true);
+        showToast(localize("Cần mở ca thu ngân của chính bạn trước khi nhận tiền mặt.",
+          "Open your own cashier shift before collecting cash."), "error");
+        return;
       }
       setCashierShiftRequired(false);
-      await apiClient.post("/api/payments/cash", {
+      const { data: receipt } = await apiClient.post<{
+        transactionId: string; status: string; acceptedAmount: number; replayed?: boolean;
+      }>("/api/payments/cash", {
         bookingId: selectedReservation.id,
+        expectedAmount: finalPayment.remainingAmount,
+        paymentRevision: finalPayment.paymentRevision,
       }, {
         headers: {
+          "X-Desk-Operator": operatorScope,
+          "X-Cashier-Shift": String(shift?.id ?? 0),
           "Idempotency-Key": getOrCreateIdempotencyKey(operationScope),
         },
       });
       clearIdempotencyKey(operationScope);
-      showToast("Đã ghi nhận thanh toán tiền mặt", "success");
-      await openFinalPayment(selectedReservation);
+      const latest = await openFinalPayment(selectedReservation);
+      if (receipt?.transactionId && receipt.status === "SUCCESS" && !receipt.replayed
+        && receipt.acceptedAmount === finalPayment.remainingAmount
+        && latest?.acceptedAmount === finalPayment.paidAmount + receipt.acceptedAmount) {
+        showToast("Đã ghi nhận thanh toán tiền mặt", "success");
+      } else {
+        showToast("Hãy đối chiếu giao dịch đã ghi nhận trước khi thu tiếp.", "info");
+      }
     } catch (error: unknown) {
       if (getApiErrorCode(error) === 5090) setCashierShiftRequired(true);
-      showToast(getApiErrorMessage(error, "Không thể ghi nhận tiền mặt"), "error");
+      else {
+        const latest = await openFinalPayment(selectedReservation);
+        if (latest && latest.acceptedAmount > finalPayment.paidAmount) {
+          showToast("Số tiền đã thu vừa được cập nhật. Hãy đối chiếu trước khi thu tiếp.", "info");
+          return;
+        }
+      }
+      showToast(getApiErrorMessage(error, "Chưa rõ kết quả. Kiểm tra giao dịch trước khi nhận tiền."), "error");
     } finally {
       setIsActionLoading(false);
     }
@@ -3796,7 +3815,7 @@ export default function ReservationsManagement() {
                           </div>
                         </div>
                       ) : (
-                        <CheckoutTenderActions disabled={isActionLoading} onCash={handleCashPayment} onQr={handleOnlinePayment}/>
+                        <CheckoutTenderActions disabled={isActionLoading || !operatorScope} onCash={handleCashPayment} onQr={handleOnlinePayment}/>
                       )}
                     </div>
                   )}

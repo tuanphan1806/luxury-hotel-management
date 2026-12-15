@@ -86,7 +86,7 @@ class PaymentServiceTest {
         request.setPurpose(PaymentPurpose.DEPOSIT);
         when(reservationRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(reservation));
         when(balanceCalculator.resolve(reservation))
-                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 100_000L));
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 100_000L, false, null));
         when(sePayService.newExpiryTime()).thenReturn(LocalDateTime.now().plusMinutes(5));
         when(reservationRoomTypeRepository.countByReservationId(7L)).thenReturn(1L);
         when(roomHoldRepository.findByReservationId(7L)).thenReturn(List.of(hold));
@@ -111,12 +111,14 @@ class PaymentServiceTest {
         PaymentRequest request = new PaymentRequest();
         request.setBookingId(8L);
         request.setProvider(PaymentProvider.CASH);
+        request.setExpectedAmount(50_000L);
+        request.setPaymentRevision("revision");
         request.setPurpose(PaymentPurpose.FINAL_PAYMENT);
         MockHttpServletRequest httpRequest = new MockHttpServletRequest();
         when(clientIpResolver.resolve(httpRequest)).thenReturn("198.51.100.8");
         when(reservationRepository.findByIdForUpdate(8L)).thenReturn(Optional.of(reservation));
         when(balanceCalculator.resolve(reservation))
-                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 50_000L));
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 50_000L, false, "revision"));
         when(transactionRepository.save(any(PaymentTransaction.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -135,7 +137,7 @@ class PaymentServiceTest {
         verify(transactionRepository).save(argThat(transaction ->
                 "198.51.100.8".equals(transaction.getIpAddress())));
         verify(reservationService).convertHoldsAfterPayment(8L);
-        verify(cashierShiftService).recordCashPayment(any(PaymentTransaction.class), eq(staff));
+        verify(cashierShiftService).recordCashPayment(any(PaymentTransaction.class), eq(staff), org.mockito.ArgumentMatchers.isNull());
         verify(financialJournalService).postPayment(any(PaymentTransaction.class));
         verify(reservationAuditService).record(
                 eq(reservation),

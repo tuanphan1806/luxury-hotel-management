@@ -14,6 +14,8 @@ import com.hotel.backend.entity.PaymentTransaction;
 @Builder
 public class PaymentResponse {
     private String transactionId;   // ID giao dịch nội bộ
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+    private boolean replayed;
     private Long bookingId;
     private String reservationCode;
     private String transactionReference;

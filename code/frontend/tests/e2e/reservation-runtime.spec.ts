@@ -202,6 +202,7 @@ test.describe("isolated runtime reservation and cash settlement", () => {
 
     const paymentKey = randomUUID();
     const paymentPayload = {
+      expectedAmount: before.outstandingAmount,
       bookingId: reservationId,
       provider: "CASH",
       purpose: "FINAL_PAYMENT",

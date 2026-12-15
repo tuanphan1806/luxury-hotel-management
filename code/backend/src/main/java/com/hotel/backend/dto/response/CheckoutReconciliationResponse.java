@@ -18,6 +18,7 @@ public class CheckoutReconciliationResponse {
     private Long reservationId;
     private String reservationCode;
     private LocalDateTime calculatedAt;
+    private String paymentRevision;
     private Long requiredAmount;
     private Long acceptedAmount;
     private Long reservedRefundAmount;

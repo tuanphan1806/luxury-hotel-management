@@ -713,6 +713,10 @@ public class PaymentRefundService {
         if (reservationId == null) return 0L;
         List<PaymentTransaction> payments = transactionRepository.findByReservationId(reservationId);
         List<PaymentRefund> refunds = refundRepository.findByReservationId(reservationId);
+        return uncovered(payments, refunds);
+    }
+
+    private long uncovered(List<PaymentTransaction> payments, List<PaymentRefund> refunds) {
         long uncovered = 0L;
         for (PaymentTransaction payment : payments) {
             long required = value(payment.getRefundRequiredAmount());
@@ -1450,6 +1454,31 @@ public class PaymentRefundService {
         return getNetPaidAmount(
                 transactionRepository.findByReservationId(reservationId),
                 refundRepository.findByReservationId(reservationId));
+    }
+
+    // Equal balances can belong to different tenders. An unpaid, cancelled QR leaves the quote intact.
+    static String paymentRevision(List<PaymentTransaction> payments, List<PaymentRefund> refunds) {
+        var entries = new java.util.ArrayList<String>(payments.size() + refunds.size());
+        payments.stream().filter(row -> row.getStatus() != PaymentStatus.CANCELLED)
+                .forEach(row -> entries.add("P:" + row.getId() + ":" + row.getVersion() + ":" + row.getStatus()));
+        refunds.forEach(row -> entries.add("R:" + row.getId() + ":" + row.getVersion() + ":" + row.getStatus()));
+        entries.sort(String::compareTo);
+        return java.util.UUID.nameUUIDFromBytes(String.join("\n", entries)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    public record CheckoutFunds(long paid, long reserved, long uncovered, String revision) {
+        boolean blocked() { return reserved > 0 || uncovered > 0; }
+    }
+
+    /** Snapshot of the same payment and refund rows for quoting and validating a collection. */
+    @Transactional(readOnly = true)
+    public CheckoutFunds checkoutFunds(Long reservationId) {
+        var payments = transactionRepository.findByReservationId(reservationId);
+        var refunds = refundRepository.findByReservationId(reservationId);
+        return new CheckoutFunds(getNetPaidAmount(payments, refunds),
+                ledgerCalculator.getOutstandingReservedRefundAmount(refunds, RESERVED_STATUSES),
+                uncovered(payments, refunds), paymentRevision(payments, refunds));
     }
 
     public long getNetPaidAmount(

@@ -19,11 +19,14 @@ public class PaymentBalanceCalculator {
         long requiredTotal = reservation.getStatus() == ReservationStatus.CHECKED_IN
                 ? reservationService.getProjectedCheckoutTotal(reservation.getId())
                 : reservation.getTotalAmount().longValue();
-        long paidAmount = paymentRefundService.getNetPaidAmount(reservation.getId());
+        var ledger = reservation.getStatus() == ReservationStatus.CHECKED_IN
+                ? paymentRefundService.checkoutFunds(reservation.getId()) : null;
+        long paidAmount = ledger == null ? paymentRefundService.getNetPaidAmount(reservation.getId()) : ledger.paid();
         long remainingAmount = Math.max(0L, requiredTotal - paidAmount);
         long defaultAmount = reservation.getStatus() == ReservationStatus.PAYMENT_PENDING
                 ? getRequiredDepositAmount(reservation) : remainingAmount;
-        return new PaymentBalance(defaultAmount, remainingAmount);
+        return new PaymentBalance(defaultAmount, remainingAmount, ledger != null && ledger.blocked(),
+                ledger == null ? null : ledger.revision());
     }
 
     private long getRequiredDepositAmount(Reservation reservation) {
@@ -38,5 +41,6 @@ public class PaymentBalanceCalculator {
                 .longValue();
     }
 
-    public record PaymentBalance(long defaultAmount, long remainingAmount) {}
+    public record PaymentBalance(long defaultAmount, long remainingAmount, boolean refundPending,
+                                 String paymentRevision) {}
 }

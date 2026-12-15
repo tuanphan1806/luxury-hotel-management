@@ -152,6 +152,7 @@ class ReservationLifecycleIntegrationTest {
 
         PaymentRequest finalPayment = new PaymentRequest();
         finalPayment.setBookingId(reservation.getId());
+        finalPayment.setExpectedAmount(settlement.getRemainingAmount());
         finalPayment.setProvider(PaymentProvider.CASH);
         finalPayment.setPurpose(PaymentPurpose.FINAL_PAYMENT);
         assertEquals(PaymentStatus.SUCCESS,

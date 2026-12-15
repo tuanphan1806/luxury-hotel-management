@@ -62,7 +62,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     const before = await get<{ requiredAmount: number; acceptedAmount: number; outstandingAmount: number }>(base(stay) + "/checkout-reconciliation");
     expect(before.outstandingAmount).toEqual(before.requiredAmount - before.acceptedAmount);
     if (before.outstandingAmount > 0) {
-      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT" }));
+      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: before.outstandingAmount }));
       expect(payment.acceptedAmount).toBe(before.outstandingAmount);
     }
     await json(await patch("/api/reservations/check-out/" + stay.id, {}));
@@ -151,7 +151,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(payment.transactionId).not.toBe(cancelled.transactionId);
   await expect(page.getByRole("heading", {name: "Thanh toán phiếu phòng"})).toBeVisible();
   expect((await get<Slots>(departures)).occupied).toHaveLength(3);
-  expect((await post("/api/payments/cash", {bookingId: unit.id, purpose: "FINAL_PAYMENT"})).status()).toBe(400);
+  expect((await post("/api/payments/cash", {bookingId: unit.id, purpose: "FINAL_PAYMENT", expectedAmount: quote.cashDue})).status()).toBe(400);
   expect((await get<{roomFolioInProgress: boolean}>(path + "/checkout-reconciliation")).roomFolioInProgress).toBe(true);
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await post(departures + "/quote", {slotIds: [options.occupied[1].id], selection})).status()).toBe(400);

@@ -58,7 +58,8 @@ class PaymentBalanceCalculatorTest {
                 ReservationStatus.CHECKED_IN,
                 BigDecimal.valueOf(100_000L));
         when(reservationService.getProjectedCheckoutTotal(71L)).thenReturn(130_000L);
-        when(paymentRefundService.getNetPaidAmount(71L)).thenReturn(50_000L);
+        when(paymentRefundService.checkoutFunds(71L))
+                .thenReturn(new PaymentRefundService.CheckoutFunds(50_000L, 0L, 0L, "revision"));
 
         PaymentBalanceCalculator.PaymentBalance balance = calculator.resolve(reservation);
 

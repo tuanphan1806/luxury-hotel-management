@@ -402,6 +402,12 @@ public class CashierShiftService {
     /** Records a successful CASH payment in the caller's transaction. */
     @Transactional
     public void recordCashPayment(PaymentTransaction payment, User currentUser) {
+        recordCashPayment(payment, currentUser, null);
+    }
+
+    // A zero identifies an administrator confirming outside a shift. Older clients omit the field.
+    @Transactional
+    public void recordCashPayment(PaymentTransaction payment, User currentUser, String expectedShift) {
         if (payment == null || payment.getProvider() != PaymentProvider.CASH) return;
         User actor = requireOperator(currentUser);
         BigDecimal amount = BigDecimal.valueOf(
@@ -412,6 +418,9 @@ public class CashierShiftService {
                 .findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
                 .filter(activeShift -> activeShift.getStatus() == CashierShiftStatus.OPEN)
                 .orElse(null);
+        if (expectedShift != null && !expectedShift.equals(shift == null ? "0" : shift.getId().toString())) {
+            throw new AppException(ErrorCode.CASHIER_SHIFT_CHANGED);
+        }
         // STAFF physically operates a cashier drawer, so an open shift remains
         // mandatory. ADMIN can resolve a reservation without opening a front-desk
         // shift; the caller still persists the payment, financial journal and
