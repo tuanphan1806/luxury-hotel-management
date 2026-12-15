@@ -1,12 +1,13 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import { takeNoticeDestination } from "@/lib/booking-notice";
 
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
-import { authSession, getApiErrorMessage, getApiErrorStatus, publicApiClient } from "@/lib/api";
+import { authSession, getApiErrorMessage, getApiErrorStatus, publicApiClient, requireAccountSignal } from "@/lib/api";
 
 type AccountRole = "CUSTOMER" | "STAFF" | "ADMIN";
 type SafeOAuthErrorCode =
@@ -99,6 +100,7 @@ function OAuthCallbackContent() {
         if (!ticket) throw new Error("Missing OAuth exchange ticket");
         window.history.replaceState({}, "", window.location.pathname);
 
+        requireAccountSignal();
         const exchangeResponse = await publicApiClient.post<RefreshTokenResponse>(
           "/auth/oauth/exchange",
           { ticket },
@@ -112,7 +114,7 @@ function OAuthCallbackContent() {
 
         const role = normalizeRole(profile.type || profile.role);
         const username = profile.username?.trim() || "customer";
-        localStorage.setItem("user", JSON.stringify({
+        browserLocal.setItem("user", JSON.stringify({
           fullName: profile.fullName?.trim() || username,
           username,
           imageUrl: profile.imageUrl || "",

@@ -310,6 +310,14 @@ describe('session coordination in the browser and on the server', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('fails closed when no cross-tab lock is available', async () => {
+    vi.stubGlobal('navigator', {});
+    vi.stubGlobal('window', { get indexedDB() { throw new Error('denied'); } });
+    const action = vi.fn();
+    await expect(withSessionLock(action)).rejects.toThrow('Không thể đồng bộ phiên đăng nhập');
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('still serializes rotations when browser storage is unavailable', async () => {
     const request = vi.fn((_name, run) => run());
     vi.stubGlobal('navigator', { locks: { request } });

@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import React, { useState, useEffect, useRef, Suspense } from "react";
 import axios from "axios";
 import ProgressiveImage from "@/components/UI/ProgressiveImage";
@@ -371,7 +372,7 @@ function BookingFormContent() {
     // đồng bộ lại từ /api/user/me. Không lọc role: CUSTOMER, STAFF và ADMIN
     // dùng cùng một contract hồ sơ khi tự đặt phòng trên trang public.
     try {
-      const cachedProfile = window.localStorage.getItem("user");
+      const cachedProfile = browserLocal.getItem("user");
       if (cachedProfile) applyProfile(JSON.parse(cachedProfile) as CurrentUserProfile);
     } catch {
       // Cache chỉ là tối ưu hiển thị; backend vẫn là nguồn xác thực cuối cùng.
@@ -814,7 +815,14 @@ function BookingFormContent() {
       if (!paymentResultUrl) {
         throw new Error("Backend không trả về đường dẫn hoặc mã giao dịch QR hợp lệ");
       }
-      window.location.assign(paymentResultUrl);
+      // A hard navigation loses an anonymous guest's in-memory proof when
+      // sessionStorage is blocked. The internal QR page shares this document.
+      const destination = new URL(paymentResultUrl, window.location.href);
+      if (destination.origin === window.location.origin && destination.pathname === "/booking/payment-result") {
+        router.push(destination.pathname + destination.search);
+      } else {
+        window.location.assign(paymentResultUrl);
+      }
     } catch (error: unknown) {
       console.error("Booking error:", error);
       const errorCode = getApiErrorCode(error);

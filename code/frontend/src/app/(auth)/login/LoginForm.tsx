@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -79,7 +80,7 @@ export default function LoginForm() {
       const role = String(profile?.type || "CUSTOMER").replace("ROLE_", "").toUpperCase();
       const fullName = profile?.fullName?.trim() || username;
 
-      localStorage.setItem("user", JSON.stringify({
+      browserLocal.setItem("user", JSON.stringify({
         fullName: fullName,
         username: username,
         role: role

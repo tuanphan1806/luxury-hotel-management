@@ -1,6 +1,7 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
+import { browserSession } from '@/lib/browser-storage';
 import React, { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -124,7 +125,7 @@ function PaymentResultContent() {
 
         paymentRef.current = payment;
         setVerification({ state: "verified", payment });
-        const fromRoomFolio = sessionStorage.getItem("staff_room_folio_transaction") === transactionId;
+        const fromRoomFolio = browserSession.getItem("staff_room_folio_transaction") === transactionId;
         setStaffRoomFolio(fromRoomFolio);
 
         const normalizedStatus = payment.status.toUpperCase();
@@ -141,13 +142,13 @@ function PaymentResultContent() {
 
         const bookingId = String(payment.bookingId);
         if (fromRoomFolio) {
-          sessionStorage.removeItem("staff_room_folio_transaction");
+          browserSession.removeItem("staff_room_folio_transaction");
           router.replace(`/dashboard/reservations?roomFolioId=${encodeURIComponent(bookingId)}`);
           return;
         }
-        const staffFinalPaymentId = sessionStorage.getItem("staff_final_payment_reservation_id");
+        const staffFinalPaymentId = browserSession.getItem("staff_final_payment_reservation_id");
         if (staffFinalPaymentId === bookingId) {
-          sessionStorage.removeItem("staff_final_payment_reservation_id");
+          browserSession.removeItem("staff_final_payment_reservation_id");
           router.replace(`/dashboard/reservations?finalPaymentId=${bookingId}`);
           return;
         }
@@ -300,7 +301,7 @@ function PaymentResultContent() {
         await apiClient.post(path);
       }
       if (staffRoomFolio && paymentRef.current) {
-        sessionStorage.removeItem("staff_room_folio_transaction");
+        browserSession.removeItem("staff_room_folio_transaction");
         router.replace(`/dashboard/reservations?roomFolioId=${paymentRef.current.bookingId}`);
       } else router.replace("/rooms");
     } catch {

@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import Toast from "@/components/UI/Toast";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
@@ -71,7 +72,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
     setMounted(true);
     let active = true;
     const loadCachedUser = () => {
-      const storedUser = localStorage.getItem("user");
+      const storedUser = browserLocal.getItem("user");
       if (!storedUser) {
         setUser(null);
         return false;
@@ -102,7 +103,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
       }
 
       try {
-        localStorage.setItem(
+        browserLocal.setItem(
           "user",
           JSON.stringify({
             fullName: profile.fullName,

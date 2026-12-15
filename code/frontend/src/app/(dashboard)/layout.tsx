@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import Toast from "@/components/UI/Toast";
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
@@ -110,7 +111,7 @@ export default function DashboardLayout({
         const profile = response.data?.data;
         if (!active) return;
         const role = applyUser(profile || {});
-        localStorage.setItem("user", JSON.stringify({
+        browserLocal.setItem("user", JSON.stringify({
           fullName: profile?.fullName,
           username: profile?.username,
           imageUrl: profile?.imageUrl,

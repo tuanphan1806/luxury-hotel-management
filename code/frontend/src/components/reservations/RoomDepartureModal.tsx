@@ -1,5 +1,6 @@
 "use client";
 
+import { browserSession } from '@/lib/browser-storage';
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
@@ -89,7 +90,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   }
 
   function openQr(transactionId: string) {
-    sessionStorage.setItem("staff_room_folio_transaction", transactionId);
+    browserSession.setItem("staff_room_folio_transaction", transactionId);
     router.push("/booking/payment-result?transactionId=" + encodeURIComponent(transactionId));
   }
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAccessibility } from "@/components/accessibility/AccessibilityProvider";
@@ -45,7 +46,7 @@ const normalizeProfile = (value: Partial<UserProfile> | null | undefined): UserP
 });
 
 const cacheProfile = (nextProfile: UserProfile) => {
-  localStorage.setItem("user", JSON.stringify({
+  browserLocal.setItem("user", JSON.stringify({
     fullName: nextProfile.fullName,
     username: nextProfile.username,
     email: nextProfile.email,
