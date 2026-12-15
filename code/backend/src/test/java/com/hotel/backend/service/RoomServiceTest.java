@@ -4,6 +4,8 @@ import com.hotel.backend.constant.AssignStatus;
 import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.dto.request.RoomMaintenanceRequest;
+import com.hotel.backend.entity.Reservation;
+import com.hotel.backend.entity.ReservationRoomType;
 import com.hotel.backend.entity.ReservationRoom;
 import com.hotel.backend.entity.Room;
 import com.hotel.backend.entity.RoomMaintenanceLog;
@@ -107,6 +109,13 @@ class RoomServiceTest {
                 .status(AssignStatus.CHECKED_IN)
                 .build();
         activeStay.setId(10L);
+        var stay = new Reservation();
+        stay.setId(7L);
+        var line = new ReservationRoomType();
+        line.setReservation(stay);
+        activeStay.setReservationRoomType(line);
+        when(reservationRoomRepository.findActiveReservationIdByRoomId(1L)).thenReturn(Optional.of(7L));
+        when(reservationRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(stay));
 
         when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(source));
         when(roomRepository.findByIdForUpdate(2L)).thenReturn(Optional.of(target));

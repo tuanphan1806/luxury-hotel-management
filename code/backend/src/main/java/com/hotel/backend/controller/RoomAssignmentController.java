@@ -4,7 +4,13 @@ import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.dto.request.TransferRoomRequest;
 import com.hotel.backend.dto.response.RoomResponse;
+import com.hotel.backend.entity.User;
+import com.hotel.backend.service.IdempotencyService;
 import com.hotel.backend.service.RoomAssignmentUseCases;
+import com.hotel.backend.service.RoomCatalogUseCases;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.RequestHeader;
+import java.util.function.Supplier;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -27,6 +33,19 @@ import java.util.Map;
 public class RoomAssignmentController {
 
     private final RoomAssignmentUseCases roomAssignment;
+    private final RoomCatalogUseCases roomCatalog;
+    private final IdempotencyService idempotency;
+
+    private record RoomChange(Long id, Object value, Long expectedVersion, Long targetVersion) {}
+
+    private ResponseEntity<RoomResponse> change(User user, String key, String operation, RoomChange command,
+                                                Supplier<RoomResponse> action) {
+        // Older clients send neither header nor version. Preserve their existing operation.
+        if (key == null) return ResponseEntity.ok(action.get());
+        return ResponseEntity.ok(idempotency.execute(key, operation, idempotency.actorScope(user, null),
+                command, "ROOM", action, room -> room.getId().toString(),
+                id -> roomCatalog.getById(Long.valueOf(id))));
+    }
 
     @Operation(summary = "Get available Rooms for reservation", description = "API retrieve available rooms for a reservation")
     @GetMapping("/available-for-reservation")
@@ -42,8 +61,13 @@ public class RoomAssignmentController {
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<RoomResponse> updateStatus(
             @PathVariable Long id,
-            @RequestParam RoomStatus status) {
-        return ResponseEntity.ok(roomAssignment.updateStatus(id, status));
+            @RequestParam RoomStatus status,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @AuthenticationPrincipal User user,
+            @RequestParam(required = false) Long expectedVersion) {
+        return change(user, key, "ROOM_STATUS",
+                new RoomChange(id, status, expectedVersion, null),
+                () -> roomAssignment.updateStatus(id, status, expectedVersion));
     }
 
     @Operation(summary = "Update Room cleaning status", description = "API update room cleaning status by id")
@@ -51,8 +75,13 @@ public class RoomAssignmentController {
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<RoomResponse> updateCleaningStatus(
             @PathVariable Long id,
-            @RequestParam CleaningStatus cleaningStatus) {
-        return ResponseEntity.ok(roomAssignment.updateCleaningStatus(id, cleaningStatus));
+            @RequestParam CleaningStatus cleaningStatus,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @AuthenticationPrincipal User user,
+            @RequestParam(required = false) Long expectedVersion) {
+        return change(user, key, "ROOM_CLEANING",
+                new RoomChange(id, cleaningStatus, expectedVersion, null),
+                () -> roomAssignment.updateCleaningStatus(id, cleaningStatus, expectedVersion));
     }
 
     @Operation(summary = "Transfer checked-in room", description = "Move the active stay and its guests to another available clean room")
@@ -60,9 +89,14 @@ public class RoomAssignmentController {
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<RoomResponse> transferCheckedInRoom(
             @PathVariable Long sourceRoomId,
-            @Valid @RequestBody TransferRoomRequest request) {
-        return ResponseEntity.ok(
-                roomAssignment.transferCheckedInRoom(sourceRoomId, request.getTargetRoomId()));
+            @Valid @RequestBody TransferRoomRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @AuthenticationPrincipal User user,
+            @RequestParam(required = false) Long expectedVersion,
+            @RequestParam(required = false) Long targetVersion) {
+        return change(user, key, "ROOM_TRANSFER",
+                new RoomChange(sourceRoomId, request.getTargetRoomId(), expectedVersion, targetVersion),
+                () -> roomAssignment.transferCheckedInRoom(sourceRoomId, request.getTargetRoomId(), expectedVersion, targetVersion));
     }
 
     @Operation(summary = "Get active reservation by room", description = "Resolve the checked-in reservation currently occupying a room")

@@ -5,7 +5,8 @@ import React, { useCallback, useState, useEffect, useLayoutEffect, useMemo, useR
 import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { apiClient, cachedGet } from "@/lib/api";
+import { apiClient, cachedGet, getApiErrorStatus, invalidateGetCache } from "@/lib/api";
+import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import Toast from "@/components/UI/Toast";
 import Button from "@/components/UI/Button";
 import ViewportModal from "@/components/UI/ViewportModal";
@@ -40,6 +41,7 @@ interface RoomType {
 }
 
 interface RoomItem {
+  version?: number;
   id: number;
   roomName: string;
   floor: number;
@@ -145,7 +147,7 @@ const ROOM_OPERATIONAL_STYLES: Record<RoomOperationalState, {
 export default function RoomsManagement() {
   const router = useRouter();
   const { localeTag, localize } = useLanguage();
-  const { isAdmin } = useDashboardRole();
+  const { isAdmin, operatorScope } = useDashboardRole();
   const [rooms, setRooms] = useState<RoomItem[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [confirmedReservations, setConfirmedReservations] = useState<ConfirmedReservation[]>([]);
@@ -474,10 +476,39 @@ export default function RoomsManagement() {
   };
 
   // Update Status directly
-  const handleStatusUpdate = async (roomId: number, status: RoomItem["status"]) => {
+  const changeRoom = async (room: RoomItem, path: string, target?: RoomItem) => {
+    const scope = [operatorScope, room.id, room.version, path, target?.id, target?.version].join(":");
     try {
-      const response = await apiClient.patch(`/api/rooms/${roomId}/status?status=${status}`);
-      const updatedRoom = response.data;
+      const result = await apiClient.patch<RoomItem>(`/api/rooms/${room.id}/${path}`,
+        target ? { targetRoomId: target.id } : undefined, {
+          params: { expectedVersion: room.version, targetVersion: target?.version },
+          headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) },
+        });
+      clearIdempotencyKey(scope);
+      return result.data;
+    } catch (error) {
+      const status = getApiErrorStatus(error);
+      if (status === 409 || !status || status >= 500) {
+        invalidateGetCache("/api/rooms");
+        await fetchData();
+        setConfirmCleanOpen(false);
+        setIsSwapOpen(false);
+        if (status !== 409) {
+          throw new Error("Chưa nhận được kết quả. Hãy kiểm tra lại trạng thái phòng trước khi thử lại.");
+        }
+      }
+      throw error;
+    }
+  };
+
+  const handleStatusUpdate = async (room: RoomItem, status: RoomItem["status"]) => {
+    try {
+      const roomId = room.id;
+      const updatedRoom = await changeRoom(room, `status?status=${status}`);
+      if (updatedRoom.status !== status) {
+        await fetchData();
+        throw new Error("Trạng thái phòng đã thay đổi. Hãy kiểm tra lại danh sách.");
+      }
       setRooms((current) => current.map((room) => room.id === roomId ? { ...room, ...updatedRoom } : room));
       showToast(`Đã chuyển phòng sang ${status === "AVAILABLE" ? "Trống" : status === "BOOKED" ? "Đã đặt" : status === "MAINTENANCE" ? "Bảo trì" : "Đang có khách"}.`, "success");
       return true;
@@ -494,7 +525,7 @@ export default function RoomsManagement() {
 
     setIsSwapLoading(true);
     try {
-      await apiClient.patch(`/api/rooms/${swapSourceRoom.id}/transfer`, { targetRoomId: targetRoom.id });
+      await changeRoom(swapSourceRoom, "transfer", targetRoom);
       setIsSwapOpen(false);
       setSwapTargetRoomName("");
       showToast(`Đã chuyển khách từ phòng #${swapSourceRoom.roomName} sang #${targetRoom.roomName}.`, "success");
@@ -536,10 +567,14 @@ export default function RoomsManagement() {
     }
   };
 
-  const handleCleaningStatusUpdate = async (roomId: number, cleaningStatus: RoomCleaningStatus) => {
+  const handleCleaningStatusUpdate = async (room: RoomItem, cleaningStatus: RoomCleaningStatus) => {
     try {
-      const res = await apiClient.patch(`/api/rooms/${roomId}/cleaning-status?cleaningStatus=${cleaningStatus}`);
-      const updatedRoom = res.data;
+      const roomId = room.id;
+      const updatedRoom = await changeRoom(room, `cleaning-status?cleaningStatus=${cleaningStatus}`);
+      if (updatedRoom.cleaningStatus !== cleaningStatus) {
+        await fetchData();
+        throw new Error("Tình trạng vệ sinh đã thay đổi. Hãy kiểm tra lại danh sách.");
+      }
       setRooms(prev =>
         prev.map(r =>
           r.id === roomId
@@ -584,7 +619,7 @@ export default function RoomsManagement() {
 
   const handleConfirmCleanSubmit = async () => {
     if (!cleanTargetRoom) return;
-    const updated = await handleCleaningStatusUpdate(cleanTargetRoom.id, cleanTargetStatus);
+    const updated = await handleCleaningStatusUpdate(cleanTargetRoom, cleanTargetStatus);
     if (updated) {
       setConfirmCleanOpen(false);
     }
@@ -1047,7 +1082,7 @@ export default function RoomsManagement() {
                                   handleOpenMaintenanceForm(room);
                                   return;
                                 }
-                                void handleStatusUpdate(room.id, nextStatus);
+                                void handleStatusUpdate(room, nextStatus);
                               }}
                               aria-label={localize(`Trạng thái phòng ${room.roomName}`, `Room ${room.roomName} status`)}
                               title={localize("Đổi trạng thái phòng", "Change room status")}
@@ -1155,7 +1190,7 @@ export default function RoomsManagement() {
                         onChange={(event) => {
                           const nextStatus = event.target.value as RoomItem["status"];
                           if (nextStatus === "MAINTENANCE") handleOpenMaintenanceForm(room);
-                          else void handleStatusUpdate(room.id, nextStatus);
+                          else void handleStatusUpdate(room, nextStatus);
                         }}
                         aria-label={localize(`Trạng thái phòng ${room.roomName}`, `Room ${room.roomName} status`)}
                         className={`min-h-10 rounded-lg border px-2.5 text-[10px] font-bold focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] ${operationalStyle.control}`}

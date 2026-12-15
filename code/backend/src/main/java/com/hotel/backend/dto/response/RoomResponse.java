@@ -15,6 +15,7 @@ import java.util.List;
 public class RoomResponse {
 
     private Long id;
+    private Long version;
     private String roomName;
     private Integer floor;
     private RoomStatus status;
@@ -57,6 +58,7 @@ public class RoomResponse {
     public static RoomResponse summary(Room room) {
         RoomResponseBuilder builder = RoomResponse.builder()
                 .id(room.getId())
+                .version(room.getVersion())
                 .roomName(room.getRoomName())
                 .floor(room.getFloor())
                 .status(room.getStatus())
