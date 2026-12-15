@@ -89,6 +89,12 @@ test('P2-03 successful partial refund must be described as paid on the invoice',
   const s = await excess(request);
   expect(await qaData(await s.complete(await s.begin(s.refund)))).toMatchObject({ status: 'SUCCEEDED' });
   expect(await s.close()).toMatchObject({ completedRefundAmount: 100000, grossPaidAmount: s.paid });
+  const snapshot = await s.read<{ payments: unknown[] }>('/api/reservations/' + s.booking.id + '/invoice');
+  expect(snapshot.payments).toHaveLength(1);
+  expect(snapshot.payments[0]).toMatchObject({
+    status: 'SUCCESS', completedRefundAmount: 100000, refundOutstandingAmount: 0,
+    completedRefundByChannel: { CASH_AT_COUNTER: 100000 },
+  });
   const invoice = await openInvoice(page, s.url);
   await expect(invoice.getByText('Đã hoàn', { exact: true })).toBeVisible();
   expect(await invoice.innerText()).not.toContain('Yêu cầu hoàn chưa thành công');

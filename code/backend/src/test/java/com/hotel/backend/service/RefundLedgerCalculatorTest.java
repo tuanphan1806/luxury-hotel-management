@@ -94,6 +94,21 @@ class RefundLedgerCalculatorTest {
     }
 
     @Test
+    void receiptSplitsCompletedAmountsByChannelWithoutClaimingOutstandingOrCancelledMoney() {
+        var now = LocalDateTime.now();
+        var totals = calculator.summarize(List.of(
+                refund("cash", RefundStatus.SUCCEEDED, 10_000L, RefundChannel.CASH_AT_COUNTER, now),
+                refund("cash2", RefundStatus.SUCCEEDED, 5_000L, RefundChannel.CASH_AT_COUNTER, now),
+                refund("bank", RefundStatus.SUCCEEDED, 7_000L, RefundChannel.MANUAL_BANK_TRANSFER, now),
+                refund("pending", RefundStatus.PROCESSING, 2_000L, RefundChannel.CASH_AT_COUNTER, now),
+                refund("cancel", RefundStatus.CANCELLED, 3_000L, RefundChannel.CASH_AT_COUNTER, now)), RESERVED);
+        assertEquals(22_000L, totals.completedAmount());
+        assertEquals(2_000L, totals.outstandingAmount());
+        assertEquals(java.util.Map.of("CASH_AT_COUNTER", 15_000L, "MANUAL_BANK_TRANSFER", 7_000L),
+                totals.completedByChannel());
+    }
+
+    @Test
     void outstandingReservedExcludesSucceededAndCancelledRows() {
         PaymentRefund processing = refund(
                 "processing", RefundStatus.PROCESSING, 30_000L,

@@ -105,6 +105,9 @@ public class ReservationInvoiceResponse {
         private Long amount;
         private Long receivedAmount;
         private Long refundAmount;
+        private Long completedRefundAmount;
+        private java.util.Map<String, Long> completedRefundByChannel;
+        private Long refundOutstandingAmount;
         private String refundProvider;
         private RefundChannel refundChannel;
         private LocalDateTime paidAt;

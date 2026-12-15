@@ -39,11 +39,11 @@ export async function cashier(request: APIRequestContext, admin: Awaited<ReturnT
   return { ...operator, close, user };
 }
 
-export async function stay(request: APIRequestContext) {
+export async function stay(request: APIRequestContext, roomCount = 1) {
   const admin = await desk(request);
-  const [room] = await admin.rooms();
-  expect(room).toBeDefined();
-  const booking = await createFolioStay(admin.post, [room], 'QA Settlement');
+  const chosen = (await admin.rooms()).slice(0, roomCount);
+  expect(chosen).toHaveLength(roomCount);
+  const booking = await createFolioStay(admin.post, chosen, 'QA Settlement');
   const path = '/api/reservations/' + booking.id;
   const checkout = '/api/reservations/check-out/' + booking.id;
   const balance = () => admin.read<Balance>(path + '/checkout-reconciliation');

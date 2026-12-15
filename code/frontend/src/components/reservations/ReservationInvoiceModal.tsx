@@ -1,5 +1,6 @@
 "use client";
 
+import { legacyRefundsSettled, receiptRefund } from "@/lib/invoice-refund";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationServiceItem } from "@/lib/add-on-services";
@@ -55,6 +56,9 @@ export interface ReservationInvoice {
     amount: number;
     receivedAmount?: number | null;
     refundAmount?: number;
+    completedRefundAmount?: number;
+    completedRefundByChannel?: Record<string, number>;
+    refundOutstandingAmount?: number;
     refundProvider?: string;
     refundChannel?: string;
     paidAt?: string;
@@ -133,19 +137,27 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
     const normalizedValue = value?.toUpperCase() || "";
     return labels[normalizedValue]?.[locale] || value || localize("Không xác định", "Unknown");
   };
-  const refundLabel = (status: string) => {
-    if (status === "REFUNDED") return localize("Đã hoàn", "Refunded");
-    if (status === "REFUND_PENDING") return localize("Đang hoàn", "Refund in progress");
-    return localize("Yêu cầu hoàn chưa thành công", "Refund request not completed");
+  const legacySettled = legacyRefundsSettled(invoice);
+  const refundLine = (payment: ReservationInvoice["payments"][number]) => {
+    const { completed, outstanding, full, channels, unverified } = receiptRefund(payment, legacySettled);
+    const channel = channels.length === 1 ? refundChannelLabel(channels[0][0])
+      : channels.length > 1 ? "" : refundChannelLabel(payment.refundChannel, payment.refundProvider);
+    return <>
+      {completed > 0 && <p className="mt-1 text-xs font-bold text-emerald-800">
+        {full ? localize("Đã hoàn đủ", "Fully refunded") : localize("Đã hoàn một phần", "Partially refunded")} · {money(completed)}{channel && " · " + channel}
+      </p>}
+      {channels.length > 1 && <ul className="mt-1 space-y-1 text-xs text-emerald-800">
+        {channels.map(([key, value]) => <li className="flex flex-wrap justify-between gap-x-3" key={key}>
+          <span>{refundChannelLabel(key)}</span><b className="tabular-nums">{money(value)}</b>
+        </li>)}
+      </ul>}
+      {outstanding > 0 && <p className="mt-1 text-xs font-bold text-amber-800">{localize("Chờ hoàn", "Refund pending")} · {money(outstanding)}</p>}
+      {unverified > 0 && <p className="mt-1 text-xs">{localize("Khoản hoàn cần đối soát", "Refund to reconcile")} · {money(unverified)}</p>}
+    </>;
   };
-  const refundTone = (status: string) =>
-    status === "REFUNDED"
-      ? "text-emerald-700"
-      : status === "REFUND_PENDING"
-        ? "text-amber-700"
-        : "text-rose-700";
   const refundChannelLabel = (channel?: string, provider?: string) => {
     const labels: Record<string, { vi: string; en: string }> = {
+      OTHER: { vi: "Kênh khác", en: "Other" },
       MANUAL_BANK_TRANSFER: { vi: "Chuyển khoản ngân hàng", en: "Bank transfer" },
       CASH_AT_COUNTER: { vi: "Tiền mặt tại quầy", en: "Cash at front desk" },
       SEPAY: { vi: "SePay VietQR", en: "SePay VietQR" },
@@ -332,7 +344,7 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                   <div key={payment.transactionId} className="border-b border-[#0F2A43]/10 pb-3 text-sm last:border-0">
                     <div className="flex justify-between gap-3"><span className="font-semibold">{paymentProviderLabel(payment.provider)} · {purposeLabel(payment.purpose)}</span><span className="font-bold tabular-nums">{money(payment.receivedAmount ?? payment.amount)}</span></div>
                     <div className="mt-1 flex justify-between gap-3 text-xs text-[#6B7280]"><span>{payment.transactionReference} · {statusLabel(payment.status)}</span><span>{dateTime(payment.paidAt || payment.createdAt)}</span></div>
-                    {(payment.refundAmount || 0) > 0 && <p className={`mt-1 text-xs font-bold ${refundTone(payment.status)}`}>{refundLabel(payment.status)}: {money(payment.refundAmount)}{refundChannelLabel(payment.refundChannel, payment.refundProvider) ? ` · ${localize("qua", "via")} ${refundChannelLabel(payment.refundChannel, payment.refundProvider)}` : ""}</p>}
+                    {refundLine(payment)}
                   </div>
                 ))}
               </div>
@@ -356,7 +368,7 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                 {creditAfterIssue > 0 && <div>{localize("Giảm trừ sau khi lập phiếu", "Credit after folio issue")} · − {money(creditAfterIssue)}</div>}
                 <div>{localize("Phần thanh toán chung", "Shared bill")} · {money(groupTotal)}</div>
               </div>}
-              {(invoice.refundedAmount || 0) > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(invoice.refundedAmount)}</span></div>}
+              {(invoice.completedRefundAmount ?? invoice.refundedAmount ?? 0) > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(invoice.completedRefundAmount ?? invoice.refundedAmount)}</span></div>}
               <div className="flex justify-between font-bold"><span>{localize("Thanh toán ròng", "Net paid")}</span><span>{money(invoice.netPaidAmount)}</span></div>
             </div>
           </section>

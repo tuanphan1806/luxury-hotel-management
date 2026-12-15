@@ -1524,13 +1524,14 @@ public class PaymentRefundService {
                 response, refunds, payments, recipients);
     }
 
+    // One read for the complete invoice. The payment's SUCCESS state is not a refund outcome.
     @Transactional(readOnly = true)
-    public RefundChannel latestChannelForPayment(String paymentTransactionId) {
-        return refundRepository.findByPaymentTransactionId(paymentTransactionId).stream()
-                .max(Comparator.comparing(PaymentRefund::getUpdatedAt,
-                        Comparator.nullsLast(Comparator.naturalOrder())))
-                .map(PaymentRefund::getChannel)
-                .orElse(null);
+    public Map<String, RefundLedgerCalculator.RefundSummary> receiptSummaries(Long reservationId) {
+        return refundRepository.findByReservationId(reservationId).stream()
+                .filter(row -> row.getPaymentTransaction() != null && row.getStatus() != RefundStatus.CANCELLED)
+                .collect(java.util.stream.Collectors.groupingBy(row -> row.getPaymentTransaction().getId(),
+                        java.util.stream.Collectors.collectingAndThen(java.util.stream.Collectors.toList(),
+                                list -> ledgerCalculator.summarize(list, RESERVED_STATUSES))));
     }
 
     @Transactional(readOnly = true)

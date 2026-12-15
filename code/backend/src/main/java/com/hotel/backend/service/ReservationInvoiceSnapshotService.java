@@ -125,10 +125,14 @@ public class ReservationInvoiceSnapshotService {
                         : transaction.getAmount() != null ? transaction.getAmount() : 0L)
                 .sum();
         long netPaid = paymentRefundService.getNetPaidAmount(reservation.getId());
-        long refunded = Math.max(0L, grossPaid - netPaid);
+        var refundsByReceipt = paymentRefundService.receiptSummaries(reservation.getId());
         long balance = total.longValue() - netPaid;
-        boolean refundPending = transactions.stream()
-                .anyMatch(transaction -> transaction.getStatus() == PaymentStatus.REFUND_PENDING);
+        boolean refundPending = transactions.stream().anyMatch(t -> t.getStatus() == PaymentStatus.REFUND_PENDING)
+                || refundsByReceipt.values().stream().anyMatch(r -> r.outstandingAmount() > 0);
+        // A reserved amount reduces the available balance but is not a completed payout.
+        long refunded = refundPending
+                ? refundsByReceipt.values().stream().mapToLong(RefundLedgerCalculator.RefundSummary::completedAmount).sum()
+                : Math.max(0L, grossPaid - netPaid);
 
         CustomerProfile customer = reservation.getCustomerProfile();
         var hotelZone = java.time.ZoneId.of("Asia/Ho_Chi_Minh");
@@ -162,7 +166,9 @@ public class ReservationInvoiceSnapshotService {
                 .roomTypes(pricing.roomTypeLines())
                 .services(services)
                 .payments(transactions.stream()
-                        .map(transaction -> ReservationInvoiceResponse.PaymentLine.builder()
+                        .map(transaction -> {
+                            var refund = refundsByReceipt.get(transaction.getId());
+                            return ReservationInvoiceResponse.PaymentLine.builder()
                                 .transactionId(transaction.getId())
                                 .transactionReference(transaction.getTxnRef())
                                 .provider(transaction.getProvider().name())
@@ -173,11 +179,15 @@ public class ReservationInvoiceSnapshotService {
                                 .refundAmount(transaction.getRefundAmount())
                                 .refundProvider(transaction.getRefundProvider() != null
                                         ? transaction.getRefundProvider().name() : null)
-                                .refundChannel(paymentRefundService.latestChannelForPayment(transaction.getId()))
+                                .completedRefundAmount(refund == null ? null : refund.completedAmount())
+                                .refundOutstandingAmount(refund == null ? null : refund.outstandingAmount())
+                                .completedRefundByChannel(refund == null ? null : refund.completedByChannel())
+                                .refundChannel(refund == null || refund.completedByChannel().size() > 1 ? null : refund.latestChannel())
                                 .paidAt(transaction.getPaidAt())
                                 .paidAtUtc(transaction.getPaidAtUtc())
                                 .createdAt(transaction.getCreatedAt())
-                                .build())
+                                .build();
+                        })
                         .toList())
                 .plannedRoomCharge(plannedRoomCharge)
                 .roomCharge(roomCharge)
