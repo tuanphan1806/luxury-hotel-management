@@ -19,6 +19,8 @@ import com.hotel.backend.repository.WorkScheduleAssignmentRepository;
 import com.hotel.backend.repository.WorkShiftSessionRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -58,6 +60,7 @@ class WorkScheduleServiceTest {
     @Mock CashierShiftService cashierShiftService;
     @Mock ReservationAuditService auditService;
 
+    @Mock PlatformTransactionManager transactions;
     private WorkScheduleService service;
     private User admin;
     private User staff;
@@ -71,7 +74,7 @@ class WorkScheduleServiceTest {
                 userRepository,
                 dailyShiftService,
                 cashierShiftService,
-                auditService,
+                auditService, transactions,
                 Clock.fixed(NOW, ZoneOffset.UTC));
         admin = user(1L, "Quản trị viên", UserType.ADMIN);
         staff = user(7L, "Nhân viên lễ tân", UserType.STAFF);
@@ -317,13 +320,37 @@ class WorkScheduleServiceTest {
     }
 
     @Test
+    void orphanedCashierShiftCannotPreventTheNextAutomaticCheckout() {
+        var held = assignment(81L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
+        var ready = assignment(82L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
+        var first = activeSession(901L, held);
+        var second = activeSession(902L, ready);
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
+        when(sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE,
+                NOW.minusSeconds(7200), 0L, PageRequest.of(0, 100))).thenReturn(List.of(81L, 82L));
+        when(repository.findByIdForUpdate(81L)).thenReturn(Optional.of(held));
+        when(repository.findByIdForUpdate(82L)).thenReturn(Optional.of(ready));
+        when(sessionRepository.findByAssignmentIdForUpdate(81L)).thenReturn(Optional.of(first));
+        when(sessionRepository.findByAssignmentIdForUpdate(82L)).thenReturn(Optional.of(second));
+        when(cashierShiftService.closeForWorkSessionAutomatically(first))
+                .thenThrow(new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
+        when(cashierShiftService.closeForWorkSessionAutomatically(second)).thenReturn(true);
+        assertEquals(1, service.autoCloseForgottenAssignments(120));
+        assertEquals(WorkShiftSessionStatus.ACTIVE, first.getStatus());
+        assertEquals(WorkScheduleStatus.SCHEDULED, held.getStatus());
+        assertEquals(WorkShiftSessionStatus.AUTO_CLOSED, second.getStatus());
+        verify(sessionRepository).saveAll(List.of(second));
+    }
+
+    @Test
     void forgottenCheckoutLeavesAnActiveHandoverOpenAndClosesTheOtherDrawer() {
         var held = assignment(81L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
         var ready = assignment(82L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
         var first = activeSession(901L, held);
         var second = activeSession(902L, ready);
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         when(sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE,
-                NOW.minusSeconds(7200), PageRequest.of(0, 100))).thenReturn(List.of(81L, 82L));
+                NOW.minusSeconds(7200), 0L, PageRequest.of(0, 100))).thenReturn(List.of(81L, 82L));
         when(repository.findByIdForUpdate(81L)).thenReturn(Optional.of(held));
         when(repository.findByIdForUpdate(82L)).thenReturn(Optional.of(ready));
         when(sessionRepository.findByAssignmentIdForUpdate(81L)).thenReturn(Optional.of(first));
@@ -345,9 +372,10 @@ class WorkScheduleServiceTest {
                 NOW.minusSeconds(11 * 60 * 60L),
                 NOW.minusSeconds(3 * 60 * 60L));
         WorkShiftSession session = activeSession(901L, assignment);
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         when(sessionRepository.findExpiredAssignmentIds(
                 WorkShiftSessionStatus.ACTIVE,
-                NOW.minusSeconds(2 * 60 * 60L),
+                NOW.minusSeconds(2 * 60 * 60L), 0L,
                 PageRequest.of(0, 100)))
                 .thenReturn(List.of(81L));
         when(repository.findByIdForUpdate(81L)).thenReturn(Optional.of(assignment));
@@ -379,9 +407,10 @@ class WorkScheduleServiceTest {
         WorkShiftSession session = activeSession(901L, assignment);
         session.setStatus(WorkShiftSessionStatus.CLOSED);
         session.setActualCheckOutUtc(NOW.minusSeconds(30));
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         when(sessionRepository.findExpiredAssignmentIds(
                 WorkShiftSessionStatus.ACTIVE,
-                NOW.minusSeconds(2 * 60 * 60L),
+                NOW.minusSeconds(2 * 60 * 60L), 0L,
                 PageRequest.of(0, 100)))
                 .thenReturn(List.of(81L));
         when(repository.findByIdForUpdate(81L)).thenReturn(Optional.of(assignment));
@@ -394,6 +423,31 @@ class WorkScheduleServiceTest {
         verify(cashierShiftService, never()).closeForWorkSessionAutomatically(any());
         verify(sessionRepository, never()).saveAll(any());
         verify(repository, never()).saveAll(any());
+    }
+
+    @Test
+    void outstandingHandoversDoNotRollBackOtherShiftsOrStarveTheNextPage() {
+        var firstPage = java.util.stream.LongStream.rangeClosed(1, 100).boxed().toList();
+        var page = PageRequest.of(0, 100);
+        Instant cutoff = NOW.minusSeconds(7200);
+        when(sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE, cutoff, 0L, page))
+                .thenReturn(firstPage);
+        when(sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE, cutoff, 100L, page))
+                .thenReturn(List.of(101L));
+        when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
+        when(repository.findByIdForUpdate(any())).thenReturn(Optional.empty());
+        when(cashierShiftService.closeForWorkSessionAutomatically(any())).thenReturn(true);
+        for (long id : List.of(1L, 2L, 101L)) {
+            var shift = assignment(id, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(40000), NOW.minusSeconds(12000));
+            var session = activeSession(900L + id, shift);
+            when(repository.findByIdForUpdate(id)).thenReturn(Optional.of(shift));
+            when(sessionRepository.findByAssignmentIdForUpdate(id)).thenReturn(Optional.of(session));
+            if (id == 2L) when(cashierShiftService.closeForWorkSessionAutomatically(session))
+                    .thenThrow(new AppException(ErrorCode.DUPLICATE_RESOURCE));
+        }
+        assertEquals(2, service.autoCloseForgottenAssignments(120));
+        verify(transactions).rollback(any());
+        verify(sessionRepository, org.mockito.Mockito.times(2)).saveAll(any());
     }
 
     @Test
