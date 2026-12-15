@@ -76,6 +76,7 @@ interface ConfirmedReservation {
 }
 
 const getApiErrorMessage = (error: unknown, fallback: string) => {
+  if (error instanceof Error && !("response" in error)) return error.message || fallback;
   if (typeof error !== "object" || error === null || !("response" in error)) return fallback;
   const response = (error as { response?: { data?: { message?: unknown } } }).response;
   return typeof response?.data?.message === "string" ? response.data.message : fallback;
@@ -480,6 +481,13 @@ export default function RoomsManagement() {
 
   // Update Status directly
   const changeRoom = async (room: RoomItem, path: string, target?: RoomItem) => {
+    if (!Number.isSafeInteger(room.version) || (target && !Number.isSafeInteger(target.version))) {
+      invalidateGetCache("/api/rooms");
+      await fetchData();
+      setIsSwapOpen(false);
+      setConfirmCleanOpen(false);
+      throw new Error("Thiếu phiên bản phòng. Hãy tải lại trang và kiểm tra phiên bản ứng dụng.");
+    }
     const scope = [operatorScope, room.id, room.version, path, target?.id, target?.version].join(":");
     try {
       const result = await apiClient.patch<RoomItem>(`/api/rooms/${room.id}/${path}`,
