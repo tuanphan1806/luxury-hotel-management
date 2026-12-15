@@ -118,5 +118,5 @@ test('P2-04 one-room A4 invoice must not contain a blank page', async ({ page, r
   expect(pages.length).toBeGreaterThan(0);
   expect(content[0]).toBe(true);
   expect(content, 'Every printed invoice page should have content, including the last').not.toContain(false);
-  expect(pages.length).toBeLessThanOrEqual(2);
+  expect(pages).toHaveLength(1);
 });
