@@ -1,6 +1,42 @@
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { randomInt, randomUUID } from 'node:crypto';
 import { expect, type APIRequestContext } from '@playwright/test';
-import { requireIsolation } from './require-isolation';
+import { requireIsolation, verifiedQaPostgres } from './require-isolation';
+
+// Completed assignments still reserve their scheduled time. Each run owns its
+// employee so we can repeat the test without rewriting attendance or cash history.
+export async function createShiftStaff(request: APIRequestContext, adminToken: string) {
+  const database = verifiedQaPostgres();
+  const username = 'qa_shift_' + randomUUID().replaceAll('-', '').slice(0, 16);
+  const email = username + '@example.invalid';
+  const password = randomUUID();
+  const created = await request.post(process.env.E2E_QA_API + '/api/user', {
+    headers: { Authorization: 'Bearer ' + adminToken },
+    data: {
+      username, password, email, type: 'STAFF', fullName: 'QA Cashier',
+      phone: '09' + randomInt(10_000_000, 100_000_000),
+    },
+  });
+  expect(created.status()).toBe(201);
+  const { data: employeeId } = await created.json();
+  expect(Number.isSafeInteger(employeeId) && employeeId > 0).toBe(true);
+
+  // The isolated compose network has no email delivery. Complete the fixture
+  // only for the newly created QA account, then sign in through the normal UI/API.
+  const activated = execFileSync('docker', [
+    'exec', '-i', database, 'psql', '-XAtq', '-U', 'hotel_qa', '-d', 'hotel_qa',
+    '-v', 'ON_ERROR_STOP=1', '-v', 'employee=' + employeeId, '-v', 'login=' + username, '-v', 'email=' + email,
+  ], {
+    encoding: 'utf8',
+    input: `UPDATE users SET status = 'ACTIVE', email_verified = TRUE,
+                  verification_code = NULL, verification_expires_at = NULL
+            WHERE id = :'employee'::bigint AND username = :'login' AND email = :'email'
+              AND type = 'STAFF' AND status = 'PENDING_VERIFICATION'
+            RETURNING id;`,
+  });
+  expect(activated.trim()).toBe(String(employeeId));
+  return { username, password };
+}
 
 export async function openStaffShift(request: APIRequestContext, adminToken: string, staffToken: string) {
   requireIsolation();
@@ -45,7 +81,7 @@ export async function openStaffShift(request: APIRequestContext, adminToken: str
   expect(current.status()).toBe(200);
   const cashierShift = (await current.json()).data;
   expect(cashierShift.status).toBe('OPEN');
-  return async (currentToken = staffToken) => {
+  const close = async (currentToken = staffToken) => {
     const closingHeaders = { Authorization: `Bearer ${currentToken}` };
     await post(`/api/work-schedules/assignments/${assignment.id}/check-out`, { note: 'QA verification completed' }, currentToken);
     const closed = await request.get(`${api}/api/accounting/cashier-shifts/current`, { headers: closingHeaders });
@@ -55,4 +91,5 @@ export async function openStaffShift(request: APIRequestContext, adminToken: str
     expect(shift.status()).toBe(200);
     expect((await shift.json()).data.status).toBe('CLOSED');
   };
+  return Object.assign(close, { assignmentId: assignment.id as number, shiftId: cashierShift.id as number });
 }

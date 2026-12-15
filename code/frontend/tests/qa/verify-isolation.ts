@@ -30,5 +30,8 @@ export default function verifyIsolation() {
   const [proxy] = JSON.parse(execFileSync('docker', ['inspect', 'hotel-isolated-qa-proxy-1'], { encoding: 'utf8' }));
   assert.equal(proxy.Config.Labels['com.docker.compose.project'], 'hotel-isolated-qa');
   assert.deepEqual(proxy.HostConfig.PortBindings['8080/tcp'], [{ HostIp: '127.0.0.1', HostPort: '19080' }]);
+  // Bind SQL fixtures to the inspected container, even if its name is reused later.
+  assert.match(database.Id, /^[0-9a-f]{64}$/);
+  process.env.E2E_QA_POSTGRES_ID = database.Id;
   process.env.E2E_ISOLATION_VERIFIED = 'hotel-isolated-qa';
 }
