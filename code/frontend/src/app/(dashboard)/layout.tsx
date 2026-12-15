@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { apiClient, authSession, cachedGet } from "@/lib/api";
+import { apiClient, authSession, cachedGet, watchAccountChange } from "@/lib/api";
 import { LanguageSwitcher, useLanguage } from "@/components/i18n/LanguageProvider";
 import HotelBrand from "@/components/HotelBrand";
 import { shouldConserveData } from "@/lib/performance";
@@ -106,6 +106,7 @@ export default function DashboardLayout({
         // Backend là nguồn xác thực role; localStorage chỉ dùng để hiển thị nhanh.
         const response = await cachedGet("/api/user/me", { ttlMs: 5_000 });
         const profile = response.data?.data;
+        if (!active) return;
         const role = applyUser(profile || {});
         localStorage.setItem("user", JSON.stringify({
           fullName: profile?.fullName,
@@ -126,11 +127,14 @@ export default function DashboardLayout({
     };
 
     void validateDashboardAccess();
-    const handleStorage = () => void validateDashboardAccess();
-    window.addEventListener("storage", handleStorage);
+    const unwatch = watchAccountChange(() => {
+      active = false;
+      setAccessChecked(false);
+      router.replace("/login");
+    });
     return () => {
       active = false;
-      window.removeEventListener("storage", handleStorage);
+      unwatch();
     };
   }, [router]);
 

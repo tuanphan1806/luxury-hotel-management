@@ -1,5 +1,6 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
+import { useRouter } from "next/navigation";
 import { createSearchMatcher } from "@/lib/search-text";
 import { suggestReadyRooms } from "@/lib/check-in-room-options";
 
@@ -807,6 +808,7 @@ function RefundBookingActions({ bookingId, booking, children }: {
 }
 
 export default function ReservationsManagement() {
+  const router = useRouter();
   const { locale, localeTag, localize } = useLanguage();
   const { isAdmin, isStaff, operatorScope } = useDashboardRole();
   const [reservations, setReservations] = useState<ReservationItem[]>([]);
@@ -2039,7 +2041,7 @@ export default function ReservationsManagement() {
         && payment.bookingId === selectedReservation.id && payment.expectedAmount === finalPayment.remainingAmount
         && payment.expiresAtUtc && Date.parse(payment.expiresAtUtc) > Date.now()) {
         sessionStorage.setItem("staff_final_payment_reservation_id", String(selectedReservation.id));
-        window.location.href = `/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`;
+        router.push(`/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`);
         return;
       }
       throw new Error("Invalid checkout QR");
@@ -2675,7 +2677,8 @@ export default function ReservationsManagement() {
             : "");
         if (!paymentUrl) throw new Error("Backend không trả về paymentUrl");
         sessionStorage.setItem("staff_final_payment_reservation_id", String(createdReservation.id));
-        window.location.assign(paymentUrl);
+        if (paymentUrl.startsWith("/booking/payment-result?")) router.push(paymentUrl);
+        else window.location.assign(paymentUrl);
         return;
       }
 

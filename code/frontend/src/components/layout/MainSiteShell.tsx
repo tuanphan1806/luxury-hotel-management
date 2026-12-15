@@ -9,7 +9,7 @@ import FavoriteRoomsMenu from "@/components/favorites/FavoriteRoomsMenu";
 import { useFavorites } from "@/components/favorites/FavoritesProvider";
 import BotanicalLineArt from "@/components/decor/BotanicalLineArt";
 import HotelBrand from "@/components/HotelBrand";
-import { apiClient, authSession } from "@/lib/api";
+import { apiClient, authSession, watchAccountChange } from "@/lib/api";
 import { shouldConserveData } from "@/lib/performance";
 import { siteConfig } from "@/lib/siteConfig";
 import CatalogConnectionNotice from "@/components/guest/CatalogConnectionNotice";
@@ -67,6 +67,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
 
   useEffect(() => {
     setMounted(true);
+    let active = true;
     const loadCachedUser = () => {
       const storedUser = localStorage.getItem("user");
       if (!storedUser) {
@@ -92,6 +93,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
 
     const syncCurrentUser = async () => {
       const profile = await authSession.getCurrentUser<CurrentUserProfile>(false);
+      if (!active) return;
       if (!profile) {
         setUser(null);
         return;
@@ -118,9 +120,17 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
 
     const hasCachedUser = loadCachedUser();
     if (hasCachedUser) void syncCurrentUser();
-    window.addEventListener("storage", loadCachedUser);
-    return () => window.removeEventListener("storage", loadCachedUser);
-  }, []);
+    const unwatch = watchAccountChange(() => {
+      active = false;
+      setUser(null);
+      if (window.location.pathname.startsWith("/booking/payment-result")) router.replace("/login");
+      else window.location.reload();
+    });
+    return () => {
+      active = false;
+      unwatch();
+    };
+  }, [router]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setChatReady(true), 1_200);

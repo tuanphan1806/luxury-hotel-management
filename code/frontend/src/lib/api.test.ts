@@ -154,6 +154,133 @@ describe('authentication response interceptor', () => {
     expect(adapter).toHaveBeenCalledTimes(4);
   });
 
+  it.each(['ADMIN', 'STAFF'])('keeps public availability separate from %s desk changes', async role => {
+    const observed: unknown[] = [];
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/api/user/me') return okResponse(config, { data: { role, id: 12 } });
+      observed.push(config.headers.get('X-Desk-Operator'));
+      return okResponse(config, {});
+    };
+    await apiClient.get('/api/user/me');
+    await apiClient.get('/api/reservations/availability', { params: { checkIn: '2027-01-10' } });
+    await apiClient.get('/api/reservations/availability?checkIn=2027-01-10');
+    await apiClient.get('/api/rooms/available?date=2027-01-10');
+    await apiClient.post('/api/reservations/lookup', {});
+    await apiClient.get('/api/rooms/available-for-reservation?reservationId=3');
+    await apiClient.post('/api/payments/cash', {});
+    expect(observed).toEqual([undefined, undefined, undefined, undefined, `${role}:12`, `${role}:12`]);
+  });
+
+  it.each([
+    '/api/payments/create',
+    '/api/payments/cash',
+    '/api/reservations/17/room-departures/payments',
+    '/api/payments/result/qa/abandon',
+    '/api/reservations/check-out/17/refund',
+    '/api/payments/refund/ref/cash-complete',
+  ])('blocks %s when the shared cookie now belongs to another operator', async path => {
+    const refresh = vi.spyOn(axios, 'post').mockResolvedValue({ data: { accessToken: 'admin-access' } });
+    vi.spyOn(axios, 'get').mockResolvedValue({ data: { data: { type: 'ADMIN', id: 2 } } });
+    let submissions = 0;
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/api/user/me') return okResponse(config, { data: { role: 'ROLE_STAFF', id: 1 } });
+      submissions++;
+      expect(config.headers.get('X-Desk-Operator')).toBe('STAFF:1');
+      const unauthorized = axiosError(401, {});
+      unauthorized.config = config;
+      throw unauthorized;
+    };
+    await apiClient.get('/api/user/me');
+    await expect(apiClient.post(path, {})).rejects.toThrow('Tài khoản đã đổi');
+    await expect(apiClient.get('/api/user/me')).rejects.toThrow('Tài khoản đã đổi');
+    expect(submissions).toBe(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains operator, drawer and idempotency key when refreshing the same cashier', async () => {
+    const profile = { data: { type: 'STAFF', id: 8 } };
+    vi.spyOn(axios, 'post').mockResolvedValue({ data: { accessToken: 'new' } });
+    vi.spyOn(axios, 'get').mockResolvedValue({ data: profile });
+    let attempts = 0;
+    apiClient.defaults.adapter = async config => {
+      if (config.url === '/api/user/me') return okResponse(config, profile);
+      expect(config.headers.get('X-Desk-Operator')).toBe('STAFF:8');
+      expect(config.headers.get('X-Cashier-Shift')).toBe('31');
+      expect(config.headers.get('Idempotency-Key')).toBe('same');
+      if (++attempts === 1) {
+        const unauthorized = axiosError(401, {});
+        unauthorized.config = config;
+        throw unauthorized;
+      }
+      return okResponse(config, 'paid');
+    };
+    await apiClient.get('/api/user/me');
+    const result = await apiClient.post('/api/payments/cash', {}, {
+      headers: { 'X-Cashier-Shift': 31, 'Idempotency-Key': 'same' },
+    });
+    expect(result.data).toBe('paid');
+    expect(attempts).toBe(2);
+  });
+
+  it('ignores a late 401 for an already replaced token', async () => {
+    authSession.setAccessToken('old');
+    let release!: () => void;
+    const gate = new Promise<void>(done => { release = done; });
+    const refresh=vi.spyOn(axios, 'post').mockResolvedValue({ data:{ accessToken:'new' } });
+    apiClient.defaults.adapter=async config=>{
+      if(config.headers.Authorization==='Bearer new') return okResponse(config,{});
+      if(config.url==='/late') await gate;
+      const expired=axiosError(401,{});
+      expired.config=config;
+      throw expired;
+    };
+    const delayed=apiClient.get('/late');
+    await apiClient.get('/first');
+    release();
+    await delayed;
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('separates cached and pending reads across account changes',async()=>{
+    authSession.setAccessToken('first');
+    let release!: () => void;
+    const gate=new Promise<void>(done=>{release=done;});
+    apiClient.defaults.adapter=async config=>{
+      const token=config.headers.Authorization;
+      if(token==='Bearer first') await gate;
+      return okResponse(config,token);
+    };
+    const old=cachedGet('/api/user/me');
+    await new Promise(done=>setTimeout(done,0));
+    authSession.setAccessToken('second');
+    const latest=cachedGet('/api/user/me');
+    release();
+    expect((await latest).data).toBe('Bearer second');
+    await expect(old).rejects.toThrow('Tài khoản đã đổi');
+  });
+
+  it('cannot replay an old mutation after a login during refresh',async()=>{
+    let release!: () => void;
+    const gate=new Promise<void>(done=>{release=done;});
+    const refresh=vi.spyOn(axios,'post').mockImplementation(async()=>{
+      await gate;
+      return {data:{accessToken:'obsolete'}};
+    });
+    const adapter=vi.fn(async(config: InternalAxiosRequestConfig)=>{
+      if(config.headers.Authorization) return okResponse(config,'replayed');
+      const expired=axiosError(401,{});
+      expired.config=config;
+      throw expired;
+    });
+    apiClient.defaults.adapter=adapter;
+    const old=apiClient.post('/api/payments/cash',{});
+    await vi.waitFor(()=>expect(refresh).toHaveBeenCalledTimes(1));
+    authSession.setAccessToken('second');
+    release();
+    await expect(old).rejects.toThrow('Tài khoản đã đổi');
+    expect(adapter).toHaveBeenCalledTimes(1);
+  });
+
   it('does not try to refresh a rejected login request', async () => {
     const refresh = vi.spyOn(axios, 'post');
     apiClient.defaults.adapter = async (config) => {

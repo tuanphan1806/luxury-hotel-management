@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
@@ -21,6 +22,7 @@ const button = "min-h-10 rounded-lg border border-[#0f2a43]/20 px-4 py-2 text-sm
 const vnd = (n: number) => new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND" }).format(n);
 
 export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditFee, feeEditorOpen }: Props) {
+  const router = useRouter();
   const { localize: t } = useLanguage();
   const [options, setOptions] = useState<Options | null>(null);
   const [slotIds, setSlotIds] = useState<number[]>([]);
@@ -88,7 +90,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   function openQr(transactionId: string) {
     sessionStorage.setItem("staff_room_folio_transaction", transactionId);
-    window.location.assign("/booking/payment-result?transactionId=" + encodeURIComponent(transactionId));
+    router.push("/booking/payment-result?transactionId=" + encodeURIComponent(transactionId));
   }
 
   async function collect(provider: "CASH" | "SEPAY") {

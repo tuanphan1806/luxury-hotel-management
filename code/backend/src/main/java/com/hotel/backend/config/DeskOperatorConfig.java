@@ -21,6 +21,12 @@ public class DeskOperatorConfig implements WebMvcConfigurer {
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
                 String expected = request.getHeader("X-Desk-Operator");
                 if (expected == null) return true;
+                // The JWT filter intentionally skips these public operations, even for signed-in desks.
+                String path = request.getServletPath();
+                if (path.isEmpty()) path = request.getRequestURI();
+                if ("GET".equals(request.getMethod()) && ("/api/reservations/availability".equals(path)
+                        || "/api/rooms/available".equals(path))) return true;
+                if ("POST".equals(request.getMethod()) && "/api/reservations/lookup".equals(path)) return true;
                 var authentication = SecurityContextHolder.getContext().getAuthentication();
                 if (authentication == null || !(authentication.getPrincipal() instanceof User actor)
                         || !expected.equals(actor.getType().name() + ":" + actor.getId())) {
@@ -28,7 +34,6 @@ public class DeskOperatorConfig implements WebMvcConfigurer {
                 }
                 return true;
             }
-        }).addPathPatterns("/api/payments/create", "/api/payments/cash", "/api/payments/refund/*/cash-complete",
-                "/api/reservation-operations/refunds/*/begin-cash", "/api/reservation-operations/refunds/*/release-cash");
+        }).addPathPatterns("/api/**");
     }
 }

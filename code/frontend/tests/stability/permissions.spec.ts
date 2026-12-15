@@ -36,3 +36,27 @@ test('deposit cancellation requires the correct guest proof or owner, and preser
     expect((await qaData<Payment>(await request.get(r.path))).status).toBe('CANCELLED');
   }
 });
+
+test('a stale desk cannot cancel a payment under a different authenticated operator', async ({request})=>{
+  const s=await stay(request);
+  const qr=await qaData<Payment>(await s.post('/api/payments/create',s.tender(await s.balance())));
+  const path='/api/payments/result/'+qr.transactionId;
+  const headers={Authorization:'Bearer '+s.token,'X-Desk-Operator':'STAFF:42'};
+  expect.soft((await request.post(process.env.E2E_QA_API+path+'/abandon',{headers})).status()).toBe(409);
+  expect.soft((await s.read<Payment>(path)).status).toBe('PENDING');
+  expect((await s.post(path+'/abandon',{})).status()).toBe(204);
+  await s.cash();
+  await s.close();
+});
+
+test('simultaneous refresh attempts consume a cookie exactly once', async ({request})=>{
+  await desk(request,'staff1');
+  const cookie=(await request.storageState()).cookies.find(c=>c.name==='refreshToken');
+  expect(Boolean(cookie)).toBe(true);
+  const url=process.env.E2E_QA_API+'/auth/refresh-token';
+  const rotate=()=>request.post(url,{headers:{Cookie:'refreshToken='+cookie!.value}});
+  const responses=await Promise.all([rotate(),rotate()]);
+  expect(responses.filter(r=>r.status()===200)).toHaveLength(1);
+  expect(responses.filter(r=>r.status()>=400 && r.status()<500)).toHaveLength(1);
+  expect((await rotate()).ok()).toBe(false);
+});
