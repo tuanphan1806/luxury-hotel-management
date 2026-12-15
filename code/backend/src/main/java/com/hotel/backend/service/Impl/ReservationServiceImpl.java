@@ -2178,7 +2178,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         applyCheckoutPricing(reservation, now, true);
         // Bắt buộc đã thanh toán đủ tổng tiền sau khi đã cộng phụ phí trả muộn.
         long totalAmount = reservation.getTotalAmount().longValue();
-        long outstandingRefund = paymentRefundService.getOutstandingReservedRefundAmount(reservationId);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        long outstandingRefund = funds.reserved();
         if (outstandingRefund > 0L) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     String.format("Còn %,d VND đang chờ hoàn tiền thực tế trước khi check-out",
@@ -2186,9 +2187,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         }
         // Sau đối soát, giao dịch có thể là REFUND_PENDING. Phần tiền không hoàn
         // vẫn là tiền khách đã thanh toán hợp lệ để hoàn tất check-out.
-        long paidAmount = getNetPaidAmount(reservationId);
-        long uncoveredRequiredRefund = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservationId);
+        long paidAmount = funds.paid();
+        long uncoveredRequiredRefund = funds.uncovered();
         if (uncoveredRequiredRefund > 0L) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     String.format("Còn %,d VND nghĩa vụ hoàn chưa được tạo lại trước khi check-out",
@@ -2204,7 +2204,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     String.format("Phải hoàn %,d VND tiền thừa trước khi check-out", refundableAmount));
         }
         CheckoutReconciliationResponse reconciliation = buildCheckoutReconciliation(
-                reservation, now);
+                reservation, now, funds);
         if (reconciliation.getStatus()
                 != com.hotel.backend.constant.CheckoutReconciliationStatus.MATCHED) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -2682,10 +2682,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         ensureCanAccessReservation(currentUser, reservation);
         ProjectedCheckout projected = projectCheckout(reservation, LocalDateTime.now());
         long totalAmount = projected.totalAmount();
-        long paidAmount = getNetPaidAmount(reservationId);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        long paidAmount = funds.paid();
         long remaining = Math.max(0, totalAmount - paidAmount);
-        long refundable = Math.max(0, paidAmount - totalAmount)
-                + paymentRefundService.getUncoveredRequiredRefundAmount(reservationId);
+        long refundable = Math.max(0, paidAmount - totalAmount) + funds.uncovered();
         long lateCheckoutFee = projected.lateCheckoutFee();
         long checkoutAdditionalFee = projected.checkoutAdditionalFee();
         long addOnServiceAmount = projected.addOnServiceAmount();
@@ -2708,7 +2708,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .refundableAmount(refundable)
                 .earlyCheckoutAdjustment(earlyCheckoutAdjustment)
                 .checkoutAdditionalFee(checkoutAdditionalFee)
-                .fullyPaid(remaining <= 0)
+                .refundPending(funds.blocked())
+                .fullyPaid(remaining <= 0 && !funds.blocked())
                 .build();
     }
 
@@ -2720,7 +2721,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         Reservation reservation = reservationRepository.findByIdWithDetails(reservationId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         ensureCanAccessReservation(currentUser, reservation);
-        return buildCheckoutReconciliation(reservation, LocalDateTime.now());
+        return buildCheckoutReconciliation(reservation, LocalDateTime.now(), paymentRefundService.checkoutFunds(reservationId));
     }
 
     @Override
@@ -3214,9 +3215,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
 
     private CheckoutReconciliationResponse buildCheckoutReconciliation(
             Reservation reservation,
-            LocalDateTime now) {
+            LocalDateTime now,
+            PaymentRefundService.CheckoutFunds funds) {
         ProjectedCheckout projected = projectCheckout(reservation, now);
-        var funds = paymentRefundService.checkoutFunds(reservation.getId());
         long acceptedAmount = funds.paid();
         long reservedRefundAmount = funds.reserved();
         long uncoveredRefundAmount = funds.uncovered();
@@ -3238,10 +3239,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             blockers.add("Còn dịch vụ đang REQUESTED hoặc CONFIRMED");
         }
         if (paymentPending) blockers.add("Còn payment cuối đang PENDING");
-        if (outstandingAmount > 0L) blockers.add("Còn thiếu " + outstandingAmount + " VND");
+        if (!funds.blocked() && outstandingAmount > 0L) blockers.add("Còn thiếu " + outstandingAmount + " VND");
         if (deltaAmount > 0L) blockers.add("Còn thừa " + deltaAmount + " VND cần hoàn");
         if (reservedRefundAmount > 0L) {
-            blockers.add("Còn " + reservedRefundAmount + " VND refund chưa hoàn tất");
+            blockers.add("Còn " + reservedRefundAmount + " VND đang chờ hoàn tiền");
         }
         if (uncoveredRefundAmount > 0L) {
             blockers.add("Còn " + uncoveredRefundAmount + " VND nghĩa vụ hoàn chưa được tạo lại");
@@ -3272,7 +3273,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .addOnServiceAmount(projected.addOnServiceAmount())
                 .paymentPending(paymentPending)
                 .roomFolioInProgress(roomFolioInProgress)
-                .refundPending(reservedRefundAmount > 0L || uncoveredRefundAmount > 0L)
+                .refundPending(funds.blocked())
                 .status(matched
                         ? com.hotel.backend.constant.CheckoutReconciliationStatus.MATCHED
                         : com.hotel.backend.constant.CheckoutReconciliationStatus.MISMATCH)

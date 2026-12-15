@@ -331,7 +331,7 @@ public class RoomDepartureService {
         if (calculation.quote().total() > calculation.remainingGroupTotal()) {
             throw invalid("Phần tách vượt tổng còn lại sau giảm giá của đoàn. Hãy dùng hóa đơn chung hoặc kiểm tra lại phân bổ.");
         }
-        if (refunds.getOutstandingReservedRefundAmount(id) > 0 || refunds.getUncoveredRequiredRefundAmount(id) > 0) {
+        if (refunds.checkoutFunds(id).blocked()) {
             throw invalid("Hãy đối soát phần hoàn tiền đang chờ trước khi tách hóa đơn.");
         }
     }

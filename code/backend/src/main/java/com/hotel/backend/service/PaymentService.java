@@ -107,7 +107,7 @@ public class PaymentService {
 
         // Số tiền và mục đích phải khớp với phiên cũ trước khi cho
         // phép idempotent reuse; không trả nhầm QR đã cũ khi phụ phí thay đổi.
-        PaymentBalanceCalculator.PaymentBalance balance = balanceCalculator.resolve(reservation);
+        var balance = collectibleBalance(reservation);
         long amount = folioAmount == null ? balance.defaultAmount() : folioAmount;
         validatePaymentAmount(amount, balance.remainingAmount());
         PaymentPurpose purpose = resolvePaymentPurpose(reservation, request.getPurpose());
@@ -181,7 +181,7 @@ public class PaymentService {
                     "Chỉ tạo SePay walk-in sau khi reservation đã CHECKED_IN");
         }
 
-        PaymentBalanceCalculator.PaymentBalance balance = balanceCalculator.resolve(reservation);
+        var balance = collectibleBalance(reservation);
         long amount = requestedAmount != null ? requestedAmount : balance.defaultAmount();
         validatePaymentAmount(amount, balance.remainingAmount());
         PaymentTransaction reusable = findReusablePendingPayment(
@@ -242,7 +242,7 @@ public class PaymentService {
         validateCashPaymentAllowed(reservation);
         validateCollectionScope(reservation, collectionId);
         validateNoPendingFinalPayment(reservation);
-        PaymentBalanceCalculator.PaymentBalance balance = balanceCalculator.resolve(reservation);
+        var balance = collectibleBalance(reservation);
         long amount = roomFolioAmount != null ? roomFolioAmount : balance.defaultAmount();
         // The room-folio path already compares its own quote and cash tender under this lock.
         if (roomFolioAmount == null && (!java.util.Objects.equals(request.getExpectedAmount(), amount)
@@ -470,6 +470,17 @@ public class PaymentService {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Mục đích thanh toán không phù hợp trạng thái reservation");
         }
         return expected;
+    }
+
+    // Only guard the creation of a new collection. Provider receipts already in flight
+    // still go through normal allocation and reconciliation, including excess refunds.
+    private PaymentBalanceCalculator.PaymentBalance collectibleBalance(Reservation reservation) {
+        var balance = balanceCalculator.resolve(reservation);
+        if (balance.refundPending()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Hãy xử lý khoản hoàn đang chờ trước khi thu tiền.");
+        }
+        return balance;
     }
 
     private void validatePaymentAmount(Long amount, long remainingAmount) {

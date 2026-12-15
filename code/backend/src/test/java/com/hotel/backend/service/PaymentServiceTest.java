@@ -100,6 +100,26 @@ class PaymentServiceTest {
     }
 
     @Test
+    void pendingRefundBlocksEveryNewTenderBeforeAnyPaymentIsSaved() {
+        Reservation reservation = Reservation.builder().status(ReservationStatus.CHECKED_IN).build();
+        reservation.setId(8L);
+        User staff = User.builder().type(UserType.STAFF).build();
+        var http = new MockHttpServletRequest();
+        PaymentRequest request = new PaymentRequest();
+        request.setBookingId(8L);
+        request.setExpectedAmount(50_000L);
+        when(reservationRepository.findByIdForUpdate(8L)).thenReturn(Optional.of(reservation));
+        when(balanceCalculator.resolve(reservation))
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 50_000L, true, "revision"));
+        assertThrows(AppException.class, () -> paymentService.createCashPayment(request, http, staff));
+        assertThrows(AppException.class, () -> paymentService.createPayment(request, http, staff, null));
+        assertThrows(AppException.class, () -> paymentService.createWalkInSePayPayment(8L, 50_000L, http, staff));
+        verify(balanceCalculator, times(3)).resolve(reservation);
+        verify(transactionRepository, never()).save(any());
+        verifyNoInteractions(cashierShiftService, financialJournalService);
+    }
+
+    @Test
     void cashFinalPaymentUsesReservationLockAndCollectsRemainingBalance() {
         Reservation reservation = Reservation.builder()
                 .reservationCode("RSV-CASH")

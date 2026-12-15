@@ -1468,7 +1468,7 @@ public class PaymentRefundService {
     }
 
     public record CheckoutFunds(long paid, long reserved, long uncovered, String revision) {
-        boolean blocked() { return reserved > 0 || uncovered > 0; }
+        public boolean blocked() { return reserved > 0 || uncovered > 0; }
     }
 
     /** Snapshot of the same payment and refund rows for quoting and validating a collection. */
