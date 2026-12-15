@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
-import { qaData } from '../qa/room-folio-stay';
+import { qaData, walkInBody } from '../qa/room-folio-stay';
 import { settleThroughSignedWebhook } from '../qa/sepay-fixture';
-import { desk, openDesk, stay, type Payment } from './settlement';
+import { desk, openDesk, stay, type Balance, type Payment } from './settlement';
 
 const create = '/api/payments/create';
 const result = '/api/payments/result/';
@@ -111,4 +111,34 @@ test('P2-01 lost QR response then explicit cancellation permits one replacement 
   expect((await s.post(result + calls[1].id + '/abandon', {})).status()).toBe(204);
   await s.cash();
   await s.close();
+});
+
+test('P2-01 a partial walk-in QR stays live on reload and command replay', async ({ request }) => {
+  const a = await desk(request);
+  const [room] = await a.rooms();
+  const command = { ...walkInBody([room], 'QA Partial QR'), paymentOption: 'SEPAY', paymentAmount: 20000 };
+  const key = randomUUID();
+  const createStay = () => a.post('/api/reservations/walk-in/v2', command, key)
+    .then(response => qaData<{ reservation: { id: number }; paymentInstructions: Qr }>(response));
+  const issued = await createStay();
+  const id = issued.reservation.id;
+  const qr = issued.paymentInstructions;
+  const readBalance = () => a.read<Balance>('/api/reservations/' + id + '/checkout-reconciliation');
+  const original = await readBalance();
+  expect(original.outstandingAmount).toBeGreaterThan(20000);
+  expect(qr.qrCodeUrl).toBeTruthy();
+  for (const current of [await a.read<Qr>(result + qr.transactionId), (await createStay()).paymentInstructions]) {
+    expect(current).toMatchObject({ status: 'PENDING', expectedAmount: 20000, transactionId: qr.transactionId });
+    expect.soft(Boolean(current.qrCodeUrl)).toBe(true);
+  }
+  await settleThroughSignedWebhook(request, qr, 2103);
+  const balance = await readBalance();
+  expect(balance.outstandingAmount).toBe(original.outstandingAmount - 20000);
+  expect(balance.acceptedAmount).toBe(20000);
+  await qaData(await a.post('/api/payments/cash', {
+    bookingId: id, expectedAmount: balance.outstandingAmount, paymentRevision: balance.paymentRevision,
+  }));
+  await qaData(await a.patch('/api/reservations/check-out/' + id, {}));
+  expect(await a.read('/api/reservations/' + id + '/invoice'))
+    .toMatchObject({ grossPaidAmount: original.outstandingAmount, balanceAmount: 0 });
 });

@@ -47,8 +47,11 @@ public class PaymentBalanceCalculator {
             return !paymentRefundService.checkoutFunds(reservation.getId()).blocked();
         }
         var balance = resolve(reservation);
-        return !balance.refundPending() && balance.defaultAmount() > 0
-                && java.util.Objects.equals(payment.effectiveExpectedAmount(), balance.defaultAmount());
+        Long amount = payment.effectiveExpectedAmount();
+        if (balance.refundPending() || amount == null || amount <= 0) return false;
+        // A walk-in can pay only part on arrival. A checkout settles the entire balance.
+        return payment.getPurpose() == PaymentPurpose.WALK_IN
+                ? amount <= balance.remainingAmount() : amount == balance.defaultAmount();
     }
 
     private long getRequiredDepositAmount(Reservation reservation) {
