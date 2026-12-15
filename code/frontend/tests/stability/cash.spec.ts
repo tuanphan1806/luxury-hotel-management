@@ -34,6 +34,11 @@ test('P1-01 concurrent desks, account switch and equal balance with different re
   expect(await replay.json()).toMatchObject({ transactionId: first.transactionId, replayed: true });
   expect((await other.post(path, command, key)).status()).toBe(400);
   expect((await winner.post(path, command)).status()).toBe(400);
+  // A caller that strips the stale revision must not be able to debit the same amount twice.
+  for (const paymentRevision of [undefined, null, '']) {
+    expect((await winner.post(path, { ...command, paymentRevision })).status()).toBe(400);
+  }
+  expect(await s.balance()).toMatchObject({ outstandingAmount: command.expectedAmount, paymentRevision: latest.paymentRevision });
   await s.cash();
   expect(await s.close()).toMatchObject({ grossPaidAmount: 2 * command.expectedAmount });
   for (const operator of [a, b]) {

@@ -49,8 +49,8 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
     }
   }
   async function closeAndClean() {
-    const balance = await api.read<{outstandingAmount: number}>(path + "/checkout-reconciliation");
-    if (balance.outstandingAmount) await qaData(await api.post("/api/payments/cash", {bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: balance.outstandingAmount}));
+    const balance = await api.read<{outstandingAmount: number; paymentRevision: string}>(path + "/checkout-reconciliation");
+    if (balance.outstandingAmount) await qaData(await api.post("/api/payments/cash", {bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: balance.outstandingAmount, paymentRevision: balance.paymentRevision}));
     await qaData(await api.patch("/api/reservations/check-out/" + stay.id, {}));
     const bill = await api.read<Invoice>(path + "/invoice");
     expect(bill.balanceAmount).toBe(0);

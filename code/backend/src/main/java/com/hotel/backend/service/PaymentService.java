@@ -261,7 +261,7 @@ public class PaymentService {
         long amount = roomFolioAmount != null ? roomFolioAmount : balance.defaultAmount();
         // The room-folio path already compares its own quote and cash tender under this lock.
         if (roomFolioAmount == null && (!java.util.Objects.equals(request.getExpectedAmount(), amount)
-                || request.getPaymentRevision() != null && !request.getPaymentRevision().equals(balance.paymentRevision()))) {
+                || !hasText(request.getPaymentRevision()) || !request.getPaymentRevision().equals(balance.paymentRevision()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Số cần thu đã thay đổi. Hãy kiểm tra lại số tiền trước khi xác nhận.");
         }

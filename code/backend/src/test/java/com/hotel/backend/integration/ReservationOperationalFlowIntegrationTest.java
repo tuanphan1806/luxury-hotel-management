@@ -666,6 +666,7 @@ class ReservationOperationalFlowIntegrationTest {
         request.setBookingId(reservationId);
         if (reservationRepository.findById(reservationId).orElseThrow().getStatus() == ReservationStatus.CHECKED_IN) {
             request.setExpectedAmount(reservationService.calculateFinalPayment(reservationId, cashier).getRemainingAmount());
+            request.setPaymentRevision(reservationService.getCheckoutReconciliation(reservationId, cashier).getPaymentRevision());
         }
         request.setProvider(PaymentProvider.CASH);
         request.setPurpose(purpose);

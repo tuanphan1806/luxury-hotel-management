@@ -45,6 +45,7 @@ type Reconciliation = {
   requiredAmount: number;
   acceptedAmount: number;
   outstandingAmount: number;
+  paymentRevision: string;
   status: "MATCHED" | "MISMATCH";
   blockingReasons: string[];
 };
@@ -203,6 +204,7 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     const paymentKey = randomUUID();
     const paymentPayload = {
       expectedAmount: before.outstandingAmount,
+      paymentRevision: before.paymentRevision,
       bookingId: reservationId,
       provider: "CASH",
       purpose: "FINAL_PAYMENT",

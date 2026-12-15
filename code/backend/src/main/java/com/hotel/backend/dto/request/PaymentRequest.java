@@ -22,6 +22,7 @@ public class PaymentRequest {
     @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using = WholeDongDeserializer.class)
     private Long expectedAmount;
 
+    /** Mandatory for a new whole-stay cash collection, including an unchanged net amount. */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private String paymentRevision;
 

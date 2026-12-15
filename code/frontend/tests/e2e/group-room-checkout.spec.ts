@@ -59,10 +59,10 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     additionalFee: fee, reasonCode: "QA_EXTRA_FEE", reason: "Kiểm thử phân bổ phụ phí của đoàn",
   });
   const payRemaining = async (stay: Stay) => {
-    const before = await get<{ requiredAmount: number; acceptedAmount: number; outstandingAmount: number }>(base(stay) + "/checkout-reconciliation");
+    const before = await get<{ requiredAmount: number; acceptedAmount: number; outstandingAmount: number; paymentRevision: string }>(base(stay) + "/checkout-reconciliation");
     expect(before.outstandingAmount).toEqual(before.requiredAmount - before.acceptedAmount);
     if (before.outstandingAmount > 0) {
-      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: before.outstandingAmount }));
+      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: before.outstandingAmount, paymentRevision: before.paymentRevision }));
       expect(payment.acceptedAmount).toBe(before.outstandingAmount);
     }
     await json(await patch("/api/reservations/check-out/" + stay.id, {}));
