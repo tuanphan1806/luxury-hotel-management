@@ -849,24 +849,106 @@ public class PaymentRefundService {
         return getManualDetails(refundId);
     }
 
+    private void checkRefundCapacity(PaymentRefund refund) {
+        var payment = refund.getPaymentTransaction();
+        if (payment == null) return;
+        var pool = refund.getSourceType() == null ? RefundSourceType.LEGACY : refund.getSourceType();
+        long used = refundRepository.findByPaymentTransactionId(payment.getId()).stream()
+                .filter(other -> !Objects.equals(other.getId(), refund.getId()))
+                .filter(other -> RESERVED_STATUSES.contains(other.getStatus()) && sameRefundPool(other.getSourceType(), pool))
+                .mapToLong(other -> value(other.getAmount())).sum();
+        if (legacyCompletedGap(payment) > 0 || value(refund.getAmount()) <= 0
+                || value(refund.getAmount()) > refundableBase(payment, pool) - used) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hạn mức hoàn của biên nhận đã thay đổi. Hãy đối soát lại.");
+        }
+    }
+
     @Transactional
     public PaymentRefundResponse beginCashPayout(String refundId, Long version, User user) {
+        requireRefundOperator(user);
         lockRefundAggregate(refundId);
         var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
-        if (refund.getChannel() != RefundChannel.CASH_AT_COUNTER || refund.getStatus() != RefundStatus.REQUESTED)
+        if (!refund.requiresCashClaim() || refund.getStatus() != RefundStatus.REQUESTED || refund.isVoidedByRestoration()
+                || refund.isPayoutReconciliationRequired() || refund.getCompletionProviderEvent() != null
+                || refund.getActualRefundAmount() != null || refund.getManualTransferredAtUtc() != null)
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không sẵn sàng giao tiền mặt");
+        user = cashierShiftService.lockCashOperator(user);
+        checkRefundCapacity(refund);
         if (refund.getPayoutStartedAt() != null) {
-            if (!user.getUsername().equals(refund.getPayoutStartedBy()))
+            if (!user.getId().equals(refund.getCashClaimUserId()))
                 throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Nhân viên khác đã bắt đầu giao tiền");
         } else {
             if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi");
+        }
+        Long shiftId = cashierShiftService.requireCashRefundDrawer(user);
+        if (refund.getPayoutStartedAt() != null && !Objects.equals(refund.getCashClaimShiftId(), shiftId))
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca giao tiền đã thay đổi. Hãy kiểm tra lại khoản hoàn.");
+        if (refund.getPayoutStartedAt() == null) {
+            refund.setCashClaimUserId(user.getId());
+            refund.setCashClaimShiftId(shiftId);
             refund.setPayoutStartedAt(Instant.now());
-            cashierShiftService.requireCashRefundDrawer(user);
             refund.setPayoutStartedBy(user.getUsername());
             refundRepository.saveAndFlush(refund);
             auditRefund(refund, ReservationAuditAction.REFUND, "Bắt đầu giao tiền mặt, chặn khôi phục trong khi chờ xác nhận");
         }
-        return PaymentRefundResponse.from(refund);
+        return operationalRefund(refund);
+    }
+
+    @Transactional
+    public PaymentRefundResponse releaseCashPayout(String refundId, Long version, String reason,
+                                                    boolean confirmedUnpaid, User admin) {
+        requireRefundAdmin(admin);
+        if (!confirmedUnpaid || !hasText(reason) || reason.length() > 500)
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy xác minh khách chưa nhận tiền và ghi căn cứ bàn giao.");
+        lockRefundAggregate(refundId);
+        var refund = refundRepository.findByIdForUpdate(refundId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        admin = cashierShiftService.lockCashOperator(admin);
+        if (version == null || !version.equals(refund.getVersion()))
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi. Hãy tải lại trước khi bàn giao.");
+        if (!canReleaseCash(refund))
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Không thể bàn giao. Hãy kiểm tra trạng thái khoản hoàn và chứng từ đã chi.");
+        String details = "Xác minh chưa giao tiền, chuyển lại hàng chờ. Người phụ trách " + refund.getPayoutStartedBy()
+                + " (ID " + refund.getCashClaimUserId() + "), ca " + refund.getCashClaimShiftId()
+                + ". Người xác minh " + admin.getUsername() + ". Căn cứ " + reason.trim();
+        refund.setCashClaimUserId(null);
+        refund.setCashClaimShiftId(null);
+        refund.setPayoutStartedAt(null);
+        refund.setPayoutStartedBy(null);
+        refundRepository.saveAndFlush(refund);
+        auditRefund(refund, ReservationAuditAction.REFUND, details);
+        return operationalRefund(refund);
+    }
+
+    private boolean canReleaseCash(PaymentRefund refund) {
+        boolean unmatched = refund.getSourceType() == RefundSourceType.UNMATCHED_TRANSFER
+                && refund.getReservation() == null && refund.getPaymentTransaction() == null
+                && refund.getProviderEvent() != null;
+        var stay = refund.getReservation() != null ? refund.getReservation()
+                : refund.getPaymentTransaction() == null ? null : refund.getPaymentTransaction().getReservation();
+        boolean inStay = stay != null && stay.getStatus() == ReservationStatus.CHECKED_IN;
+        // Cancelled stays retain their existing verify-unpaid / resume process.
+        return refund.requiresCashClaim() && refund.getStatus() == RefundStatus.REQUESTED
+                && refund.getPayoutStartedAt() != null && !refund.isVoidedByRestoration()
+                && (inStay || unmatched)
+                && refund.getActualRefundAmount() == null && refund.getManualTransferredAt() == null
+                && refund.getManualTransferredAtUtc() == null && refund.getProofAsset() == null
+                && refund.getCompletionProviderEvent() == null && refund.getProviderRefundTxnId() == null
+                && !refund.isPayoutReconciliationRequired() && !refund.isManualFallbackOpen();
+    }
+
+    private PaymentRefundResponse operationalRefund(PaymentRefund refund) {
+        var response = PaymentRefundResponse.from(refund);
+        if (refund.requiresCashClaim() && refund.getPayoutStartedAt() != null) {
+            response.setCashClaimedBy(refund.getPayoutStartedBy());
+            response.setCashReleaseAllowed(canReleaseCash(refund));
+            var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+            if (auth == null || !(auth.getPrincipal() instanceof User actor)
+                    || !Objects.equals(actor.getId(), refund.getCashClaimUserId())) {
+                response.setCanCompleteCash(false);
+            }
+        }
+        return response;
     }
 
     @Transactional(readOnly = true)
@@ -1046,6 +1128,7 @@ public class PaymentRefundService {
             String refundId,
             CashRefundCompleteRequest request,
             User currentUser) {
+        requireRefundOperator(currentUser);
         lockRefundAggregate(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
@@ -1054,20 +1137,34 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Yêu cầu hoàn này không dùng tiền mặt tại quầy");
         }
+        currentUser = cashierShiftService.lockCashOperator(currentUser);
+        String operator = currentUser.getUsername();
         if (refund.getStatus() == RefundStatus.SUCCEEDED) {
-            finalizeReservationAfterCancellationRefund(refund);
+            if (!currentUser.getId().equals(refund.getCashClaimUserId())) {
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                        "Khoản hoàn đã được người khác xác nhận. Không giao thêm tiền.");
+            }
             return PaymentRefundResponse.from(refund);
         }
-        if (refund.getStatus() != RefundStatus.REQUESTED || !request.isConfirmed()) {
+        if (refund.getStatus() != RefundStatus.REQUESTED || !request.isConfirmed()
+                || refund.isVoidedByRestoration() || refund.isPayoutReconciliationRequired()
+                || refund.getCompletionProviderEvent() != null || refund.getActualRefundAmount() != null) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Khoản hoàn tiền mặt chưa được xác nhận hợp lệ");
         }
 
-        String operator = currentUser != null && hasText(currentUser.getUsername())
-                ? currentUser.getUsername() : "hotel_system";
-        if (refund.getCancellationId() != null && (refund.getPayoutStartedAt() == null
-                || !Objects.equals(operator, refund.getPayoutStartedBy())))
-            throw new AppException(ErrorCode.INVALID_REQUEST, "Cần bắt đầu giao tiền bằng tài khoản nhân viên chịu trách nhiệm");
+        if (refund.getPayoutStartedAt() == null) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy nhận xử lý khoản hoàn trước khi giao tiền.");
+        }
+        if (request.getVersion() == null || !request.getVersion().equals(refund.getVersion()))
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Phiếu giao tiền đã thay đổi. Hãy kiểm tra lại.");
+        if (!currentUser.getId().equals(refund.getCashClaimUserId())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Nhân viên khác đang phụ trách khoản hoàn này.");
+        }
+        if (!Objects.equals(cashierShiftService.requireCashRefundDrawer(currentUser), refund.getCashClaimShiftId())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca giao tiền đã thay đổi. Hãy đối chiếu trước khi tiếp tục.");
+        }
+        checkRefundCapacity(refund);
         LocalDateTime refundedAt = request.getRefundedAt() != null
                 ? request.getRefundedAt() : LocalDateTime.now(HOTEL_ZONE);
         if (refundedAt.isAfter(LocalDateTime.now(HOTEL_ZONE))) {
@@ -1083,7 +1180,7 @@ public class PaymentRefundService {
         refund = completeRefund(
                 refund,
                 RefundCompletionMethod.CASH_HANDOVER,
-                "Staff/Admin đã xác nhận hoàn tiền mặt tại quầy",
+                "Nhân viên đã xác nhận hoàn tiền mặt tại quầy.",
                 "Xác nhận đã giao tiền mặt " + refund.getAmount() + " VND trực tiếp cho khách");
         cashierShiftService.recordCashRefund(refund, currentUser);
         return PaymentRefundResponse.from(refund);
@@ -1402,7 +1499,7 @@ public class PaymentRefundService {
                                 RefundStatus.READY_FOR_MANUAL_TRANSFER,
                                 RefundStatus.REQUESTED, RefundStatus.PROCESSING,
                                 RefundStatus.FAILED, RefundStatus.MANUAL_REVIEW))
-                .stream().map(PaymentRefundResponse::from).toList();
+                .stream().map(this::operationalRefund).toList();
     }
 
     @Transactional(readOnly = true)

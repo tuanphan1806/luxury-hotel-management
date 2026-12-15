@@ -430,7 +430,7 @@ public class WorkScheduleService {
                 continue;
             }
             assignment.setWorkShiftSession(session);
-            cashierShiftService.closeForWorkSessionAutomatically(session);
+            if (!cashierShiftService.closeForWorkSessionAutomatically(session)) continue;
             assignment.setStatus(WorkScheduleStatus.FULFILLED);
             // Effective attendance ends at the scheduled boundary. The separate
             // flag makes it explicit that this is a system fallback, not a staff action.

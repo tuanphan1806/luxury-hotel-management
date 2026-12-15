@@ -49,6 +49,9 @@ public interface WorkShiftSessionRepository extends JpaRepository<WorkShiftSessi
             join session.assignment assignment
             where session.status = :status
               and assignment.scheduledEndUtc < :cutoff
+              and not exists (select r.id from PaymentRefund r
+                  where r.channel = 'CASH_AT_COUNTER' and r.status = 'REQUESTED'
+                    and r.payoutStartedAt is not null and r.cashClaimShiftId = session.cashierShift.id)
             order by assignment.scheduledEndUtc asc, session.id asc
             """)
     List<Long> findExpiredAssignmentIds(

@@ -466,12 +466,26 @@ class ReservationLifecycleIntegrationTest {
         CashRefundCompleteRequest completeRequest = new CashRefundCompleteRequest();
         completeRequest.setConfirmed(true);
         completeRequest.setRefundedAt(LocalDateTime.now());
+        User colleague = userRepository.save(staff("refund-colleague-" + suffix));
+        openCashierShift(colleague);
+        var claims = runConcurrently(
+                () -> paymentRefundService.beginCashPayout(refund.getId(), refund.getVersion(), staff),
+                () -> paymentRefundService.beginCashPayout(refund.getId(), refund.getVersion(), colleague));
+        assertEquals(1, claims.successes(), claims.failures().toString());
+        var claimed = paymentRefundRepository.findById(refund.getId()).orElseThrow();
+        User owner = staff.getUsername().equals(claimed.getPayoutStartedBy()) ? staff : colleague;
+        User other = owner == staff ? colleague : staff;
+        completeRequest.setVersion(claimed.getVersion());
+        assertThrows(com.hotel.backend.exception.AppException.class,
+                () -> paymentRefundService.completeCashAtCounter(refund.getId(), completeRequest, other));
         ConcurrentResult result = runConcurrently(
                 () -> paymentRefundService.completeCashAtCounter(
-                        refund.getId(), completeRequest, staff),
+                        refund.getId(), completeRequest, owner),
                 () -> paymentRefundService.completeCashAtCounter(
-                        refund.getId(), completeRequest, staff));
+                        refund.getId(), completeRequest, owner));
 
+        assertThrows(com.hotel.backend.exception.AppException.class,
+                () -> paymentRefundService.completeCashAtCounter(refund.getId(), completeRequest, other));
         assertEquals(2, result.successes(),
                 () -> "The second completion must replay the completed ledger row safely; failures="
                         + result.failures());

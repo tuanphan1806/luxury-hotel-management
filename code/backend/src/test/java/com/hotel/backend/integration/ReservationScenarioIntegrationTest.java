@@ -1569,7 +1569,7 @@ class ReservationScenarioIntegrationTest {
         openCashierShift(operator);
         CashRefundCompleteRequest completion = new CashRefundCompleteRequest();
         completion.setConfirmed(true);
-        paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), operator);
+        completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), operator).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), completion, operator);
         reloadPersistenceContext();
 
@@ -2077,6 +2077,9 @@ class ReservationScenarioIntegrationTest {
                 .stream().findFirst().orElseThrow();
         CashRefundCompleteRequest cashComplete = new CashRefundCompleteRequest();
         cashComplete.setConfirmed(true);
+        assertThrows(com.hotel.backend.exception.AppException.class,
+                () -> paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff));
+        cashComplete.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 
@@ -2195,6 +2198,7 @@ class ReservationScenarioIntegrationTest {
 
         CashRefundCompleteRequest complete = new CashRefundCompleteRequest();
         complete.setConfirmed(true);
+        complete.setVersion(paymentRefundService.beginCashPayout(pending.getId(), pending.getVersion(), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(pending.getId(), complete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 

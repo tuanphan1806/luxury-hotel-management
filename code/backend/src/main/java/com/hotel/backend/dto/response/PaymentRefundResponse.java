@@ -19,6 +19,8 @@ public class PaymentRefundResponse {
     private String refundId;
     private Long refundVersion;
     private boolean cashStartRequired;
+    private String cashClaimedBy;
+    private boolean cashReleaseAllowed;
     private java.time.Instant payoutStartedAt;
     private String transactionId;
     private String transactionReference;
@@ -82,7 +84,7 @@ public class PaymentRefundResponse {
         return PaymentRefundResponse.builder()
                 .refundId(refund.getId())
                 .refundVersion(refund.getVersion())
-                .cashStartRequired(refund.getCancellationId() != null && refund.getChannel() == RefundChannel.CASH_AT_COUNTER
+                .cashStartRequired(refund.requiresCashClaim()
                         && refund.getStatus() == RefundStatus.REQUESTED && refund.getPayoutStartedAt() == null)
                 .payoutStartedAt(refund.getPayoutStartedAt())
                 .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())

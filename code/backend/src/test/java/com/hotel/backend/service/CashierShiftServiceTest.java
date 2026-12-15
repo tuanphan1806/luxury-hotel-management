@@ -258,6 +258,7 @@ class CashierShiftServiceTest {
         PaymentTransaction payment = cashPayment(91L, 120_000L);
         PaymentRefund refund = PaymentRefund.builder()
                 .id("refund-cash-1")
+                .payoutStartedAt(java.time.Instant.now()).cashClaimUserId(staff.getId()).cashClaimShiftId(shift.getId())
                 .paymentTransaction(payment)
                 .reservation(payment.getReservation())
                 .provider(PaymentProvider.CASH)
@@ -303,6 +304,7 @@ class CashierShiftServiceTest {
         PaymentTransaction payment = cashPayment(93L, 80_000L);
         PaymentRefund refund = PaymentRefund.builder()
                 .id("refund-admin-cash")
+                .payoutStartedAt(java.time.Instant.now()).cashClaimUserId(admin.getId())
                 .paymentTransaction(payment)
                 .reservation(payment.getReservation())
                 .provider(PaymentProvider.CASH)

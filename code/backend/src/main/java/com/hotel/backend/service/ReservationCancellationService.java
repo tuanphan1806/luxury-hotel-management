@@ -344,6 +344,8 @@ public class ReservationCancellationService {
         refund.setPayoutReconciliationRequired(false);
         refund.setNoPayoutVerifiedAt(Instant.now());
         refund.setPayoutStartedAt(null);
+        refund.setCashClaimUserId(null);
+        refund.setCashClaimShiftId(null);
         audit.record(booking, ReservationAuditAction.REFUND, "Đã xác minh giao dịch không chi tiền, khoản " + refund.getRefundCode()
                 + ". Người đối soát " + actor + ". Căn cứ " + evidence);
     }

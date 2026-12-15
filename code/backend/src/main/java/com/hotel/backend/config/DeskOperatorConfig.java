@@ -28,6 +28,7 @@ public class DeskOperatorConfig implements WebMvcConfigurer {
                 }
                 return true;
             }
-        }).addPathPatterns("/api/payments/cash");
+        }).addPathPatterns("/api/payments/cash", "/api/payments/refund/*/cash-complete",
+                "/api/reservation-operations/refunds/*/begin-cash", "/api/reservation-operations/refunds/*/release-cash");
     }
 }

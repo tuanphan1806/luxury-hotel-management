@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "47";
+    private static final String LATEST_VERSION = "47.1";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -57,6 +57,9 @@ class FlywayPostgresMigrationIT {
             assertTableExists(connection, "reservation_cancellations");
             assertColumn(connection, "payment_refunds", "recipient_correction_requested_at");
             assertColumn(connection, "payment_refunds", "recipient_qr_version");
+            assertColumn(connection, "payment_refunds", "cash_claim_user_id");
+            assertColumn(connection, "payment_refunds", "cash_claim_shift_id");
+            assertIndex(connection, "ix_refund_cash_custody");
             assertColumnDefault(connection, "payment_refunds", "recipient_contact_paused", "false");
             assertTableExists(connection, "reservation_restorations");
             assertIndex(connection, "uq_current_reservation_cancellation");

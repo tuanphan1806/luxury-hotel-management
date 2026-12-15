@@ -317,6 +317,27 @@ class WorkScheduleServiceTest {
     }
 
     @Test
+    void forgottenCheckoutLeavesAnActiveHandoverOpenAndClosesTheOtherDrawer() {
+        var held = assignment(81L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
+        var ready = assignment(82L, WorkScheduleStatus.SCHEDULED, NOW.minusSeconds(39600), NOW.minusSeconds(10800));
+        var first = activeSession(901L, held);
+        var second = activeSession(902L, ready);
+        when(sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE,
+                NOW.minusSeconds(7200), PageRequest.of(0, 100))).thenReturn(List.of(81L, 82L));
+        when(repository.findByIdForUpdate(81L)).thenReturn(Optional.of(held));
+        when(repository.findByIdForUpdate(82L)).thenReturn(Optional.of(ready));
+        when(sessionRepository.findByAssignmentIdForUpdate(81L)).thenReturn(Optional.of(first));
+        when(sessionRepository.findByAssignmentIdForUpdate(82L)).thenReturn(Optional.of(second));
+        when(cashierShiftService.closeForWorkSessionAutomatically(first)).thenReturn(false);
+        when(cashierShiftService.closeForWorkSessionAutomatically(second)).thenReturn(true);
+        assertEquals(1, service.autoCloseForgottenAssignments(120));
+        assertEquals(WorkShiftSessionStatus.ACTIVE, first.getStatus());
+        assertEquals(WorkScheduleStatus.SCHEDULED, held.getStatus());
+        assertEquals(WorkShiftSessionStatus.AUTO_CLOSED, second.getStatus());
+        verify(sessionRepository).saveAll(List.of(second));
+    }
+
+    @Test
     void forgottenCheckoutClosesSessionAndCashierAtScheduledBoundary() {
         WorkScheduleAssignment assignment = assignment(
                 81L,
@@ -333,6 +354,7 @@ class WorkScheduleServiceTest {
         when(sessionRepository.findByAssignmentIdForUpdate(81L))
                 .thenReturn(Optional.of(session));
 
+        when(cashierShiftService.closeForWorkSessionAutomatically(session)).thenReturn(true);
         int count = service.autoCloseForgottenAssignments(120);
 
         assertEquals(1, count);

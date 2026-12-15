@@ -133,6 +133,16 @@ public class ReservationRecoveryController {
         return refunds.beginBankPayout(refundId, body.version(), user.getUsername());
     }
 
+    public record CashRelease(@NotNull Long version, @NotBlank @Size(max=500) String reason,
+                              @AssertTrue boolean confirmedUnpaid) {}
+
+    @PostMapping("/refunds/{refundId}/release-cash")
+    @PreAuthorize("hasRole('ADMIN')")
+    public com.hotel.backend.dto.response.PaymentRefundResponse releaseCash(@PathVariable String refundId,
+            @Valid @RequestBody CashRelease body, @AuthenticationPrincipal User user) {
+        return refunds.releaseCashPayout(refundId, body.version(), body.reason(), body.confirmedUnpaid(), user);
+    }
+
     @PostMapping("/refunds/{refundId}/begin-cash")
     public com.hotel.backend.dto.response.PaymentRefundResponse beginCash(@PathVariable String refundId,
             @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {

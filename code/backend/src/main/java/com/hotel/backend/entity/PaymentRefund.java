@@ -35,6 +35,13 @@ public class PaymentRefund {
 
     private Instant payoutStartedAt;
     private String payoutStartedBy;
+    private Long cashClaimUserId;
+    private Long cashClaimShiftId;
+
+    public boolean requiresCashClaim() {
+        return channel == RefundChannel.CASH_AT_COUNTER;
+    }
+
     private Instant noPayoutVerifiedAt;
     private Instant recipientCorrectionRequestedAt;
     private Long recipientQrVersion;

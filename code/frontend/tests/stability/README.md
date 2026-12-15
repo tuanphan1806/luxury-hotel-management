@@ -11,7 +11,7 @@ Từ code/frontend trong PowerShell, với pnpm đã cài theo lockfile và Chro
 $env:BACKEND_INTERNAL_URL='http://127.0.0.1:19080'
 $env:NEXT_PUBLIC_BACKEND_URL='http://localhost:19080'
 pnpm.cmd run build
-pnpm.cmd exec playwright test --config=playwright.stability.config.ts p1.spec.ts
+pnpm.cmd exec playwright test --config=playwright.stability.config.ts -g P1-
 pnpm.cmd exec playwright test --config=playwright.stability.config.ts known-p2.spec.ts
 ```
 

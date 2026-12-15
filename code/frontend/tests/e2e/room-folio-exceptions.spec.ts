@@ -119,10 +119,13 @@ for (const separate of [false, true]) test("refunded folio keeps its net allocat
   const setFee = (fee: number) => d.api.patch(checkout + "/additional-fee", {additionalFee:fee, reasonCode:"QA_ADJUSTMENT", reason:"Điều chỉnh phụ phí chung trên QA"}).then(qaData);
   await setFee(0);
   await qaData(await d.api.patch(checkout + "/refund", {refundChannel:"CASH_AT_COUNTER"}));
-  const refunds = await d.api.read<{bookingId: number; refundId: string; amount: number}[]>("/api/payments/refunds/pending");
+  const refunds = await d.api.read<{bookingId: number; refundId: string; refundVersion: number; amount: number}[]>("/api/payments/refunds/pending");
   const refund = refunds.find(r => r.bookingId === d.stay.id)!;
   expect(refund.amount).toBe(50000);
-  await qaData(await d.api.patch("/api/payments/refund/" + refund.refundId + "/cash-complete", {confirmed:true}));
+  const claim = await qaData<{refundVersion: number}>(await d.api.post(
+    "/api/reservation-operations/refunds/" + refund.refundId + "/begin-cash", {version:refund.refundVersion}));
+  await qaData(await d.api.patch("/api/payments/refund/" + refund.refundId + "/cash-complete",
+    {confirmed:true, version:claim.refundVersion}));
   if (!separate) await qaData(await d.api.post(d.folios, {slotIds:b,command:{...d.command(100000),billingMode:"GROUP"}}));
   await setFee(100000);
   if (separate) {

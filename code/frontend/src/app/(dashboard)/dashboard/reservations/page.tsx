@@ -300,7 +300,8 @@ interface ReservationAuditItem {
 
 interface PendingRefund {
   payoutReconciliationRequired?: boolean;
-  cashStartRequired?: boolean;
+  cashClaimedBy?: string;
+  cashReleaseAllowed?: boolean;
   refundVersion?: number;
   refundId: string;
   transactionId: string;
@@ -378,7 +379,7 @@ type ConfirmAction =
   | { kind: "CONFIRM_RESERVATION"; reservation: ReservationItem }
   | { kind: "CANCELLATION_DECISION"; reservation: ReservationItem; decision: CancellationDecision }
   | { kind: "NO_SHOW"; reservation: ReservationItem }
-  | { kind: "CASH_REFUND"; refund: PendingRefund };
+  | { kind: "CASH_REFUND"; refund: PendingRefund; claimed?: boolean; error?: string };
 
 type ManualRefundTarget = Pick<PendingRefund, "refundId" | "refundCode" | "refundChannel" | "reservationCode" | "bookingId" | "amount">;
 
@@ -2173,22 +2174,70 @@ export default function ReservationsManagement() {
     await executeCheckoutRefund();
   };
 
+  const releaseCashRefund = async (refund: PendingRefund, event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!operatorScope || !isAdmin || !refund.cashReleaseAllowed || isActionLoading) return;
+    const form = new FormData(event.currentTarget);
+    const reason = String(form.get("reason") || "").trim();
+    if (!reason || !form.has("confirmedUnpaid")) {
+      showToast(localize("Hãy xác minh khách chưa nhận tiền và ghi căn cứ.", "Confirm no payout and record the evidence."), "error");
+      return;
+    }
+    setIsActionLoading(true);
+    try {
+      await apiClient.post("/api/reservation-operations/refunds/" + refund.refundId + "/release-cash",
+        { version: refund.refundVersion, reason, confirmedUnpaid: true }, { headers: { "X-Desk-Operator": operatorScope } });
+      showToast(localize("Đã đưa khoản hoàn về hàng chờ. Thu ngân tiếp theo cần nhận xử lý trước khi giao tiền.",
+        "Refund returned to the queue. The next cashier must claim it before payout."), "success");
+    } catch (error) {
+      showToast(getApiErrorMessage(error, localize("Chưa xác minh được bàn giao. Hãy kiểm tra lại trước khi chi.", "Refresh before payout.")), "error");
+    } finally {
+      setIsActionLoading(false);
+      await loadPendingRefunds();
+    }
+  };
+
   const completeCashRefund = async (refund: PendingRefund) => {
-    const operationScope = `refund:${refund.refundId}:CASH_COMPLETE`;
+    if (!operatorScope || isActionLoading) return false;
+    const operationScope = `refund:${operatorScope}:${refund.refundId}:CASH_COMPLETE:${refund.refundVersion}`;
     setIsActionLoading(true);
     try {
       await apiClient.patch(`/api/payments/refund/${refund.refundId}/cash-complete`, {
+        version: refund.refundVersion,
         confirmed: true,
       }, {
-        headers: { "Idempotency-Key": getOrCreateIdempotencyKey(operationScope) },
+        headers: { "X-Desk-Operator": operatorScope, "Idempotency-Key": getOrCreateIdempotencyKey(operationScope) },
       });
       clearIdempotencyKey(operationScope);
       showToast("Đã xác nhận hoàn tiền mặt tại quầy", "success");
       await Promise.all([loadPendingRefunds(), loadReservations()]);
+      if (selectedReservation && finalPayment && selectedReservation.id === refund.bookingId) {
+        await openFinalPayment(selectedReservation);
+      }
     } catch (error: unknown) {
-      showToast(getApiErrorMessage(error, "Không thể xác nhận hoàn tiền mặt"), "error");
+      setConfirmAction({ kind: "CASH_REFUND", refund, claimed: true,
+        error: getApiErrorMessage(error, "Chưa rõ kết quả. Hãy kiểm tra lịch sử trước khi xác nhận lại. Không giao tiền lần nữa.") });
+      void loadPendingRefunds();
+      return false;
     } finally {
       setIsActionLoading(false);
+    }
+  };
+
+  const claimCashRefund = async (refund: PendingRefund) => {
+    if (!operatorScope || isActionLoading) return;
+    setIsActionLoading(true);
+    try {
+      const response = await apiClient.post<PendingRefund>(
+        "/api/reservation-operations/refunds/" + refund.refundId + "/begin-cash",
+        { version: refund.refundVersion }, { headers: { "X-Desk-Operator": operatorScope } });
+      setConfirmAction({ kind: "CASH_REFUND", refund: response.data, claimed: true });
+    } catch (error) {
+      setConfirmAction({ kind: "CASH_REFUND", refund,
+        error: getApiErrorMessage(error, "Chưa thể nhận xử lý. Không giao tiền khi chưa có xác nhận.") });
+    } finally {
+      setIsActionLoading(false);
+      void loadPendingRefunds();
     }
   };
 
@@ -2202,16 +2251,11 @@ export default function ReservationsManagement() {
     } else if (action.kind === "NO_SHOW") {
       await handleMarkNoShow(action.reservation);
     } else {
-      if (action.refund.cashStartRequired) {
-        setIsActionLoading(true);
-        try {
-          const response = await apiClient.post<PendingRefund>("/api/reservation-operations/refunds/" + action.refund.refundId + "/begin-cash", { version: action.refund.refundVersion });
-          setConfirmAction({ kind: "CASH_REFUND", refund: response.data });
-        } catch (error) { showToast(getApiErrorMessage(error, "Chưa thể bắt đầu giao tiền."), "error"); }
-        finally { setIsActionLoading(false); }
+      if (!action.claimed) {
+        await claimCashRefund(action.refund);
         return;
       }
-      await completeCashRefund(action.refund);
+      if (await completeCashRefund(action.refund) === false) return;
     }
     setConfirmAction(null);
   };
@@ -2765,6 +2809,9 @@ export default function ReservationsManagement() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="mb-2 break-words text-sm font-bold text-[#0F2A43]">{refundReference(refund)}</p>
+            {refund.cashClaimedBy && <p className="mb-2 break-words text-sm text-[#0F2A43]">
+              {localize("Người phụ trách giao tiền", "Cash handover assigned to")} · {refund.cashClaimedBy}
+            </p>}
             {refund.bookingId != null && refund.refundCode && (pendingRefundsByReservation.get(refund.bookingId)?.length ?? 0) > 1 && (
               <p className="mb-2 break-all text-xs text-[#66727C]">{localize("Mã hoàn tiền", "Refund code")} {refund.refundCode}</p>
             )}
@@ -2805,17 +2852,40 @@ export default function ReservationsManagement() {
               {unexpectedDebit ? localize("Chờ kiểm tra giao dịch", "Awaiting transfer review") : waitingForCustomer ? localize("Chờ khách bổ sung", "Awaiting customer") : refund.awaitingStaffConfirmation ? localize("Mở hồ sơ hoàn tiền", "Open refund record") : localize("Mở QR & theo dõi", "Open QR & track")}
             </button>
           ) : isCashAtCounter ? (
+            <div className="grid min-w-0 gap-2">
             <button
               type="button"
-              disabled={isActionLoading || !refund.canCompleteCash}
+              disabled={!operatorScope || isActionLoading || !refund.canCompleteCash}
               onClick={() => {
                 setRefundReservationTarget(null);
-                setConfirmAction({ kind: "CASH_REFUND", refund });
+                void claimCashRefund(refund);
               }}
               className="min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {localize("Xác nhận đã trả tiền mặt", "Confirm cash refund")}
+              {refund.cashClaimedBy
+                ? refund.canCompleteCash ? localize("Tiếp tục xử lý", "Resume handover") : localize("Đã có người xử lý", "Already claimed")
+                : localize("Nhận xử lý hoàn tiền", "Claim cash refund")}
             </button>
+            {isAdmin && refund.cashClaimedBy && refund.cashReleaseAllowed && (
+              <details key={refund.refundVersion} className="max-w-sm rounded-lg border border-amber-300 bg-amber-50 px-3 text-left text-sm">
+                <summary className="cursor-pointer py-3 font-bold">{localize("Bàn giao khoản hoàn", "Reassign cash refund")}</summary>
+                <form className="space-y-3 pb-3" onSubmit={event => void releaseCashRefund(refund, event)}>
+                  <p>{localize("Kiểm quỹ với người đang xử lý. Nếu chưa rõ khách đã nhận tiền hay chưa, hãy dừng tại đây.",
+                    "Check the drawer with the current cashier. Stop if the payout is uncertain.")}</p>
+                  <label className="block font-semibold">{localize("Căn cứ bàn giao", "Evidence for handover")}
+                    <textarea required name="reason" maxLength={500} rows={2} className="mt-1 block w-full rounded border p-2"/>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" name="confirmedUnpaid" required className="mt-1 size-4 shrink-0"/>
+                    {localize("Tôi đã kiểm quỹ và xác minh khách chưa nhận tiền.", "I checked the drawer and verified no cash was paid.")}
+                  </label>
+                  <button disabled={isActionLoading} className="min-h-11 rounded-lg bg-[#0F2A43] px-3 font-bold text-white">
+                    {localize("Đưa về hàng chờ hoàn tiền", "Return to refund queue")}
+                  </button>
+                </form>
+              </details>
+            )}
+            </div>
           ) : (
             <span className="inline-flex min-h-10 items-center rounded-lg border border-amber-200 bg-amber-50 px-4 text-xs font-bold text-amber-800">
               {localize("Chờ cập nhật trạng thái", "Awaiting status update")}
@@ -3427,16 +3497,22 @@ export default function ReservationsManagement() {
             : confirmAction.kind === "NO_SHOW"
               ? { eyebrow: localize("Không đến", "No-show"), title: localize("Đánh dấu khách không đến?", "Mark guest as no-show?"), description: localize(`Đơn ${reservation?.reservationCode} sẽ được xử lý theo chính sách no-show và không thể check-in.`, `Reservation ${reservation?.reservationCode} will follow the no-show policy and cannot be checked in.`), action: localize("Xác nhận không đến", "Confirm no-show"), tone: "bg-orange-700 hover:bg-orange-800" }
               : confirmAction.kind === "CASH_REFUND"
-                ? refund?.cashStartRequired
-                  ? { eyebrow: "Hoàn tiền mặt", title: "Bắt đầu giao tiền tại quầy?", description: "Bước này ghi nhận người phụ trách khoản chi và khóa khôi phục. Chỉ giao tiền khi hệ thống đã chấp nhận.", action: "Bắt đầu giao tiền", tone: "bg-[#0F2A43]" }
-                  : { eyebrow: localize("Hoàn tiền mặt", "Cash refund"), title: localize("Xác nhận đã giao tiền mặt cho khách?", "Confirm the cash handover?"), description: localize(`Chỉ xác nhận sau khi đã giao trực tiếp ${formatVND(refund?.amount || 0)} cho khách. Không cần ảnh minh chứng hoặc mã giao dịch. Đặt phòng đã hủy vẫn được giải phóng.`, `Confirm only after ${formatVND(refund?.amount || 0)} has been handed directly to the guest. No proof image or transaction code is required. A cancelled reservation stays released.`), action: localize("Xác nhận đã giao tiền mặt", "Confirm cash handover"), tone: "bg-emerald-700 hover:bg-emerald-800" }
+                ? !confirmAction.claimed
+                  ? { eyebrow: localize("Hoàn tiền mặt", "Cash refund"), title: localize("Nhận xử lý khoản hoàn tại quầy?", "Claim this cash refund?"), description: localize("Chỉ giao tiền sau khi hệ thống xác nhận bạn phụ trách. Nếu đã giao, kiểm tra lại trước khi hoàn tất.", "Only hand over cash once you have claimed this refund. Check any prior handover before confirming."), action: localize("Bắt đầu giao tiền", "Start cash handover"), tone: "bg-[#0F2A43]" }
+                  : { eyebrow: localize("Hoàn tiền mặt", "Cash refund"), title: localize("Xác nhận đã giao tiền mặt cho khách?", "Confirm the cash handover?"),
+                      description: localize(`Bạn phụ trách khoản hoàn này. Chỉ xác nhận sau khi đã giao đủ ${formatVND(refund?.amount || 0)} cho khách. Nếu đã giao, không giao thêm lần nữa.`, `You are handling this refund. Confirm only after handing over ${formatVND(refund?.amount || 0)}. Do not pay again.`),
+                      action: localize("Xác nhận đã giao tiền mặt", "Confirm cash handover"), tone: "bg-emerald-700 hover:bg-emerald-800" }
                 : confirmAction.decision === "reject"
                   ? { eyebrow: localize("Yêu cầu hủy", "Cancellation request"), title: localize("Từ chối yêu cầu hủy?", "Reject cancellation request?"), description: localize(`Đơn ${reservation?.reservationCode} sẽ giữ nguyên và quyết định được lưu audit.`, `Reservation ${reservation?.reservationCode} remains active and the decision is audited.`), action: localize("Từ chối hủy", "Reject cancellation"), tone: "bg-[#0F2A43] hover:bg-[#091E30]" }
                   : { eyebrow: localize("Yêu cầu hủy", "Cancellation request"), title: localize("Hủy không hoàn tiền?", "Cancel without refund?"), description: localize(`Đơn ${reservation?.reservationCode} sẽ bị hủy và số tiền đã trả được ghi nhận theo chính sách không hoàn.`, `Reservation ${reservation?.reservationCode} will be cancelled without creating a refund.`), action: localize("Hủy không hoàn", "Cancel without refund"), tone: "bg-rose-700 hover:bg-rose-800" };
           return (
             <>
               <header className="border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-5 py-4 sm:px-6"><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#80632F]">{copy.eyebrow}</p><h2 id="dashboard-confirm-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{copy.title}</h2></header>
-              <div className="px-5 py-5 sm:px-6"><p id="dashboard-confirm-description" className="text-sm leading-6 text-[#66727C]">{copy.description}</p></div>
+              <div className="space-y-3 px-5 py-5 sm:px-6">
+                {refund && <p className="break-words text-sm font-semibold text-[#0F2A43]">{[refund.reservationCode, refund.refundCode || refund.refundId, formatVND(refund.amount)].filter(Boolean).join(" · ")}</p>}
+                <p id="dashboard-confirm-description" className="text-sm leading-6 text-[#66727C]">{copy.description}</p>
+                {confirmAction.kind === "CASH_REFUND" && confirmAction.error && <p role="alert" className="text-sm font-semibold text-rose-800">{confirmAction.error}</p>}
+              </div>
               <footer className="flex flex-col-reverse gap-2 border-t border-[#0F2A43]/10 px-5 py-4 sm:flex-row sm:justify-end sm:px-6"><button type="button" disabled={isActionLoading} onClick={() => setConfirmAction(null)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-50">{localize("Quay lại", "Go back")}</button><button type="button" disabled={isActionLoading} onClick={() => void executeConfirmAction()} className={`min-h-11 rounded-lg px-5 text-sm font-bold text-white disabled:opacity-50 ${copy.tone}`}>{isActionLoading ? localize("Đang xử lý...", "Processing...") : copy.action}</button></footer>
             </>
           );

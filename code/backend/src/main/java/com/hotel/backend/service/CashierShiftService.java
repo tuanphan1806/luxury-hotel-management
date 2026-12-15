@@ -103,8 +103,13 @@ public class CashierShiftService {
     @Transactional
     public CashierShiftResponse open(OpenCashierShiftRequest request, User currentUser) {
         User actor = requireOperator(currentUser);
+        lockAdminDrawerOwner(actor);
         if (shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES).isPresent()) {
             throw new AppException(ErrorCode.CASHIER_SHIFT_ALREADY_OPEN);
+        }
+        if (actor.getType() == UserType.ADMIN && shiftRepository.reservedForHandover(actor.getId(), null, actor.getUsername(), "") > 0) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Bạn đang xử lý hoàn tiền mặt ngoài ca. Hãy đối chiếu và hoàn tất giao tiền trước khi mở ca quỹ.");
         }
 
         Instant now = clock.instant();
@@ -341,20 +346,23 @@ public class CashierShiftService {
 
     /** System fallback for an employee who forgot to check out. */
     @Transactional
-    public CashierShiftResponse closeForWorkSessionAutomatically(
+    public boolean closeForWorkSessionAutomatically(
             WorkShiftSession session) {
         CashierShift shift = shiftRepository
                 .findByWorkShiftSessionIdForUpdate(session.getId())
                 .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
         if (shift.getStatus() == CashierShiftStatus.CLOSED) {
-            return toResponse(shift, true);
+            return true;
         }
         ensureOpen(shift);
-        return closeLocked(
+        // Defer this one drawer without rolling back the rest of the scheduler batch.
+        if (hasCashHandover(shift)) return false;
+        closeLocked(
                 shift,
                 null,
                 "Hệ thống tự động đóng vì nhân viên chưa checkout sau thời gian ân hạn",
                 "WORK_SCHEDULE_AUTO_CHECKOUT");
+        return true;
     }
 
     private CashierShiftResponse closeLocked(
@@ -363,6 +371,10 @@ public class CashierShiftService {
             String closeNote,
             String trackingMode) {
 
+        if (hasCashHandover(shift)) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Còn khoản hoàn tiền mặt đã nhận xử lý. Hãy đối chiếu và hoàn tất giao tiền trước khi đóng ca.");
+        }
         BigDecimal expected = expectedCash(shift.getId());
 
         Instant now = clock.instant();
@@ -453,11 +465,36 @@ public class CashierShiftService {
     }
 
     @Transactional
-    public void requireCashRefundDrawer(User currentUser) {
+    public Long requireCashRefundDrawer(User currentUser) {
+        CashierShift shift = refundDrawer(requireOperator(currentUser));
+        return shift == null ? null : shift.getId();
+    }
+
+    private boolean hasCashHandover(CashierShift shift) {
+        return shiftRepository.reservedForHandover(shift.getOpenedBy().getId(), shift.getId(),
+                shift.getOpenedBy().getUsername(), "") > 0;
+    }
+
+    private void lockAdminDrawerOwner(User actor) {
+        if (actor.getType() == UserType.ADMIN) lockCashOperator(actor);
+    }
+
+    User lockCashOperator(User currentUser) {
         User actor = requireOperator(currentUser);
-        if (actor.getType() != UserType.ADMIN && shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
-                .filter(s -> s.getStatus() == CashierShiftStatus.OPEN).isEmpty())
+        return shiftRepository.lockDrawerOwner(actor.getId())
+                .filter(u -> u.getStatus() == com.hotel.backend.constant.UserStatus.ACTIVE && u.getType() == actor.getType())
+                .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN,
+                        "Tài khoản hoặc quyền xử lý đã thay đổi. Hãy đăng nhập lại."));
+    }
+
+    private CashierShift refundDrawer(User actor) {
+        CashierShift shift = shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES).orElse(null);
+        // ADMIN may continue without a drawer only when there is no active shift.
+        if (shift == null && actor.getType() == UserType.ADMIN) return null;
+        if (shift == null || shift.getStatus() != CashierShiftStatus.OPEN) {
             throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+        }
+        return shift;
     }
 
     /** Records a completed counter CASH refund in the caller's transaction. */
@@ -471,17 +508,12 @@ public class CashierShiftService {
                 refund.getActualRefundAmount() != null
                         ? refund.getActualRefundAmount()
                         : refund.getAmount());
-        CashierShift shift = shiftRepository
-                .findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
-                .filter(activeShift -> activeShift.getStatus() == CashierShiftStatus.OPEN)
-                .orElse(null);
-        // STAFF must work inside a cashier shift. ADMIN may resolve an
-        // exceptional refund without opening a front-desk shift; the refund
-        // remains part of the canonical financial report.
-        if (shift == null) {
-            if (actor.getType() == UserType.ADMIN) return;
-            throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+        CashierShift shift = refundDrawer(actor);
+        if (refund.getPayoutStartedAt() == null || !actor.getId().equals(refund.getCashClaimUserId())
+                || !java.util.Objects.equals(shift == null ? null : shift.getId(), refund.getCashClaimShiftId())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Người phụ trách hoặc ca thu ngân đã thay đổi.");
         }
+        if (shift == null) return;
         CashMovement existing = movementRepository
                 .findBySourceTypeAndSourceIdAndMovementType(
                         CashMovementSourceType.PAYMENT_REFUND,
