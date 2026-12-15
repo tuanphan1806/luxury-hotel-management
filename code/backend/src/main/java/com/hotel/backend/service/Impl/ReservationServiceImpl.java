@@ -740,18 +740,17 @@ public class ReservationServiceImpl implements ReservationService {
 
         // Discover RoomType IDs without taking Room locks, then follow the
         // canonical lock order: RoomType ascending -> Room ascending.
-        Set<Long> discoveredRoomTypeIds = new HashSet<>();
-        for (Long roomId : requestedRoomIds.stream().sorted().toList()) {
-            Room room = roomRepository.findById(roomId)
-                    .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
-            if (room.getRoomType() == null || room.getRoomType().getId() == null) {
-                throw new AppException(ErrorCode.ROOM_WRONG_TYPE);
-            }
-            discoveredRoomTypeIds.add(room.getRoomType().getId());
+        Map<Long, Long> typeByRoom = new HashMap<>();
+        for (var key : roomRepository.findAssignmentKeys(requestedRoomIds)) {
+            if (key.getTypeId() == null) throw new AppException(ErrorCode.ROOM_WRONG_TYPE);
+            typeByRoom.put(key.getRoomId(), key.getTypeId());
+        }
+        if (!typeByRoom.keySet().equals(requestedRoomIds)) {
+            throw new AppException(ErrorCode.ROOM_NOT_FOUND);
         }
 
         Map<Long, RoomType> lockedRoomTypes = new LinkedHashMap<>();
-        for (Long roomTypeId : discoveredRoomTypeIds.stream().sorted().toList()) {
+        for (Long roomTypeId : typeByRoom.values().stream().distinct().sorted().toList()) {
             RoomType roomType = roomTypeRepository.findByIdForUpdate(roomTypeId)
                     .orElseThrow(() -> new AppException(ErrorCode.ROOM_TYPE_NOT_FOUND));
             requireSellableRoomType(roomType);
@@ -763,9 +762,9 @@ public class ReservationServiceImpl implements ReservationService {
             Room room = roomRepository.findByIdForUpdate(roomId)
                     .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
             Long roomTypeId = room.getRoomType() != null ? room.getRoomType().getId() : null;
-            if (roomTypeId == null || !lockedRoomTypes.containsKey(roomTypeId)) {
+            if (!typeByRoom.get(roomId).equals(roomTypeId)) {
                 throw new AppException(ErrorCode.INVALID_REQUEST,
-                        "Loại phòng đã thay đổi trong lúc tạo walk-in; vui lòng tải lại");
+                        "Hạng phòng đã thay đổi. Vui lòng tải lại danh sách phòng.");
             }
             if (!room.canReceiveGuest()) {
                 throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
@@ -821,7 +820,7 @@ public class ReservationServiceImpl implements ReservationService {
         Map<Long, WalkInPriceOverrideRequest> priceOverrides = new LinkedHashMap<>();
         if (request.getPriceOverrides() != null) {
             for (WalkInPriceOverrideRequest override : request.getPriceOverrides()) {
-                if (!discoveredRoomTypeIds.contains(override.getRoomTypeId())) {
+                if (!lockedRoomTypes.containsKey(override.getRoomTypeId())) {
                     throw new AppException(ErrorCode.INVALID_REQUEST,
                             "Chỉ được thay giá cho loại phòng đã chọn trong walk-in");
                 }
