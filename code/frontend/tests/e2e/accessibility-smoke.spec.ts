@@ -34,3 +34,28 @@ test.describe('public accessibility smoke', () => {
     });
   }
 });
+
+test('facilities labels and descriptions remain legible on the beige cards', async ({ page }) => {
+  await page.goto('/facilities');
+  const cards = page.locator('button.guest-media-lift').filter({ has: page.locator('p.text-sm') });
+  await expect(cards.nth(1)).toBeVisible({ timeout: 15000 });
+  const index = await cards.evaluateAll(nodes =>
+    nodes.findIndex(card => getComputedStyle(card).backgroundColor === 'rgb(234, 226, 210)'));
+  expect(index).toBeGreaterThanOrEqual(0);
+  const target = cards.nth(index);
+  await target.locator('p').last().scrollIntoViewIfNeeded();
+  const ratios = await target.evaluate(card => {
+    function luminance(rgb: string) {
+      return rgb.match(/[0-9]+/g)!.slice(0, 3).reduce((sum, v, i) => {
+        const c = Number(v) / 255;
+        return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      }, 0);
+    }
+    const background = luminance(getComputedStyle(card).backgroundColor);
+    return Array.from(card.querySelectorAll('p')).map(p =>
+      (background + 0.05) / (luminance(getComputedStyle(p).color) + 0.05));
+  });
+  console.log('facilities contrast', ratios);
+  expect(ratios.length).toBeGreaterThanOrEqual(2);
+  for (const ratio of ratios) expect(ratio).toBeGreaterThanOrEqual(4.5);
+});
