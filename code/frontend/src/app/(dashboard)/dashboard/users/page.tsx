@@ -24,7 +24,7 @@ interface UserItem {
   phone?: string | null;
   address?: string | null;
   type: "CUSTOMER" | "STAFF" | "ADMIN";
-  status: "ACTIVE" | "INACTIVE";
+  status: "ACTIVE" | "INACTIVE" | "PENDING_VERIFICATION";
   imageUrl?: string;
 }
 
@@ -269,6 +269,7 @@ export default function UsersManagement() {
             <DashboardSelectField id="user-status" label={localize("Trạng thái", "Status")} value={accountStatusFilter} onChange={(event) => setAccountStatusFilter(event.target.value as typeof accountStatusFilter)}>
               <option value="ALL">{localize("Tất cả trạng thái", "All statuses")}</option>
               <option value="ACTIVE">{localize("Đang hoạt động", "Active")}</option>
+              <option value="PENDING_VERIFICATION">{localize("Chờ xác minh email", "Pending email verification")}</option>
               <option value="INACTIVE">{localize("Đã khóa", "Inactive")}</option>
             </DashboardSelectField>
           </div>
@@ -309,6 +310,11 @@ export default function UsersManagement() {
                       }`}>
                         {user.type}
                       </span>
+                      {user.status === "PENDING_VERIFICATION" && (
+                        <span className="text-xs font-semibold text-amber-900">
+                          {localize("Chờ xác minh email", "Pending email verification")}
+                        </span>
+                      )}
                     </div>
 
                     <div className="mt-5 space-y-2 text-xs text-[#66727C] font-semibold">

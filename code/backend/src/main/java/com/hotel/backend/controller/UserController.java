@@ -43,6 +43,7 @@ import com.hotel.backend.dto.response.UserResponse;
 import com.hotel.backend.service.UserOperationsUseCases;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.constant.UserType;
+import com.hotel.backend.service.UserIdentityNormalizer;
 
 @RestController
 @RequestMapping("/api/user")
@@ -83,6 +84,9 @@ public class UserController {
             throw new AccessDeniedException("Bạn chưa đăng nhập");
         }
         if (!UserType.ADMIN.equals(currentUser.getType())) {
+            if (!UserIdentityNormalizer.email(request.getEmail()).equals(UserIdentityNormalizer.email(currentUser.getEmail()))) {
+                throw new AccessDeniedException("Vui lòng liên hệ quản trị viên để đổi địa chỉ email.");
+            }
             request.setType(currentUser.getType());
         }
 

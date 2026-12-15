@@ -152,7 +152,9 @@ public class EmailService {
                 "audit_alert");
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    // The registration or change of address has already committed in the event listener.
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,
+            rollbackFor = Exception.class)
     public void emailVerification(Long userId) throws IOException {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy tài khoản"));

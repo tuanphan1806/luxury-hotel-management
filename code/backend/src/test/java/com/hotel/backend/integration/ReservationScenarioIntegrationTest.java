@@ -2640,6 +2640,52 @@ class ReservationScenarioIntegrationTest {
                 .build());
     }
 
+    @Autowired com.hotel.backend.service.UserService profileUsers;
+    @Autowired com.hotel.backend.service.CustomerProfileClaimService claims;
+
+    @Test
+    void editedEmailRequiresFreshProofBeforeMatchingGuestHistory() {
+        User u = customer();
+        u.setEmailVerified(true);
+        u.setVerificationCode("old-proof");
+        u.setPasswordResetTokenHash("old-reset");
+        u.setPasswordResetExpiresAt(LocalDateTime.now().plusHours(1));
+        String replacement = "new-" + suffix() + "@example.invalid";
+        var own = customerProfileRepository.save(CustomerProfile.builder().fullName("Own").linkedUser(u)
+                .email(u.getEmail()).phone(u.getPhone()).source(CustomerProfileSource.ONLINE).build());
+        var foreign = customerProfileRepository.save(CustomerProfile.builder().fullName("Other")
+                .email(replacement).phone(uniquePhone()).source(CustomerProfileSource.ONLINE).build());
+        long previous = u.getSecurityVersion();
+        var edit = new com.hotel.backend.dto.request.UserUpdateRequest();
+        edit.setFullName(u.getFullName());
+        edit.setUsername(u.getUsername());
+        edit.setPhone(u.getPhone());
+        edit.setEmail(u.getEmail().toUpperCase(java.util.Locale.ROOT));
+        profileUsers.update(edit, u.getId());
+        assertTrue(u.isEmailVerified());
+        assertEquals(previous, u.getSecurityVersion());
+        edit.setEmail(replacement);
+        profileUsers.update(edit, u.getId());
+        claims.claimForVerifiedUser(u.getId());
+        reloadPersistenceContext();
+        var after = userRepository.findById(u.getId()).orElseThrow();
+        assertFalse(after.isEmailVerified());
+        assertEquals(UserStatus.PENDING_VERIFICATION, after.getStatus());
+        assertNull(after.getVerificationCode());
+        assertNull(after.getPasswordResetTokenHash());
+        assertNull(after.getPasswordResetExpiresAt());
+        assertTrue(after.getSecurityVersion() > previous);
+        assertNull(customerProfileRepository.findById(foreign.getId()).orElseThrow().getLinkedUser());
+        assertEquals(replacement, customerProfileRepository.findById(own.getId()).orElseThrow().getEmail());
+        after.setVerificationCode(com.hotel.backend.util.SecurityTokenHasher.sha256("fresh"));
+        after.setVerificationExpiresAt(LocalDateTime.now().plusHours(1));
+        userRepository.saveAndFlush(after);
+        profileUsers.verifyEmail("fresh");
+        claims.claimForVerifiedUser(after.getId());
+        reloadPersistenceContext();
+        assertEquals(after.getId(), customerProfileRepository.findById(foreign.getId()).orElseThrow().getLinkedUser().getId());
+    }
+
     private User customer() {
         String suffix = suffix();
         return userRepository.save(User.builder()

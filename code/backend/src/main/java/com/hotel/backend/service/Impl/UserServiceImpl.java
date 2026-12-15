@@ -49,6 +49,9 @@ import static com.hotel.backend.util.SecurityTokenHasher.sha256;
 public class UserServiceImpl implements UserService {
 
     // inject your repos/mappers here via constructor (Lombok handles it)
+    @org.springframework.beans.factory.annotation.Value("${app.email-verification-ttl-hours:48}")
+    private long verificationTtlHours;
+
     private final UserRepository userRepository;
     private final UserTokenRepository userTokenRepository;
     private final CustomerProfileLinkService customerProfileLinkService;
@@ -183,19 +186,33 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor=Exception.class)
     public void update(UserUpdateRequest req,Long id) {
-        //get user by id
-        User user = getUserById(id);
+        User user = userRepository.findLockedById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
         validateUniqueFieldsForUpdate(req, id);
         //set data
         user.setFullName(req.getFullName());
         user.setUsername(UserIdentityNormalizer.username(req.getUsername()));
-        user.setEmail(UserIdentityNormalizer.email(req.getEmail()));
+        String email = UserIdentityNormalizer.email(req.getEmail());
+        boolean emailChanged = !email.equals(UserIdentityNormalizer.email(user.getEmail()));
+        if (emailChanged) {
+            user.setEmail(email);
+            user.setEmailVerified(false);
+            user.setVerificationCode(null);
+            user.setVerificationExpiresAt(null);
+            user.setPasswordResetTokenHash(null);
+            user.setPasswordResetExpiresAt(null);
+            if (user.getStatus() != UserStatus.INACTIVE) {
+                user.setStatus(UserStatus.PENDING_VERIFICATION);
+                // The original creation date can precede this verification window by years.
+                user.setVerificationExpiresAt(java.time.LocalDateTime.now().plusHours(verificationTtlHours));
+            }
+        }
         UserType oldType = user.getType();
         boolean roleChanged = req.getType() != null && !req.getType().equals(oldType);
         if (roleChanged) {
             user.setType(req.getType());
-            invalidateSessions(user);
         }
+        if (roleChanged || emailChanged) invalidateSessions(user);
         user.setPhone(req.getPhone());
         user.setAddress(req.getAddress());
         if (req.getImageUrl() != null) {
@@ -209,6 +226,9 @@ public class UserServiceImpl implements UserService {
         //save to db
         userRepository.save(user);
         customerProfileLinkService.sync(user);
+        if (emailChanged && user.getStatus() == UserStatus.PENDING_VERIFICATION) {
+            eventPublisher.publishEvent(new UserRegisteredEvent(user.getId()));
+        }
         if (roleChanged) {
             reservationAuditService.recordTarget(
                     "USER", String.valueOf(user.getId()),
