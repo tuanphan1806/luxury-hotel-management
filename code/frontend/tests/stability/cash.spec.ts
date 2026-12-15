@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
-import { cashier, desk, openDesk, stay } from './settlement';
+import { qaData } from '../qa/room-folio-stay';
+import { cashier, desk, openDesk, stay, type Invoice } from './settlement';
 
 test('P1-01 concurrent desks, account switch and equal balance with different receipts', async ({ request }) => {
   const s = await stay(request);
@@ -82,4 +83,33 @@ test('P1-01 old tab reloads the quote and reconciles a lost cash response withou
   expect(await s.close()).toMatchObject({ grossPaidAmount: accepted });
   const renewed = await desk(request, operator.user.username, operator.user.password);
   await operator.close(renewed.token);
+});
+
+test('P1-01 admin can still collect outside a cashier shift', async ({ request, page }) => {
+  const s = await stay(request);
+  const before = await s.balance();
+  await openDesk(page, s.url, { username: 'admin', password: '123456' });
+  await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
+  await page.getByRole('button', { name: 'Thu tiền mặt', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Hoàn tất trả phòng' })).toBeVisible();
+  const admin = await desk(request);
+  await qaData(await admin.patch(s.checkout, {}));
+  expect(await admin.read<Invoice>('/api/reservations/' + s.booking.id + '/invoice'))
+    .toMatchObject({ grossPaidAmount: before.outstandingAmount, completedRefundAmount: 0, balanceAmount: 0 });
+});
+
+test('P1-01 staff without a shift must check in before taking cash', async ({ page, request }) => {
+  const s = await stay(request);
+  await openDesk(page, s.url);
+  await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
+  await page.getByRole('button', { name: 'Thu tiền mặt', exact: true }).click();
+  await expect(page.getByText('Bạn chưa check-in ca làm việc', { exact: true })).toBeVisible();
+  expect((await s.balance()).acceptedAmount).toBe(0);
+  const staff = await desk(request, 'staff1');
+  const blocked = await staff.post('/api/payments/cash', s.tender(await s.balance()));
+  expect(blocked.status()).toBe(409);
+  expect((await blocked.json()).message).toMatch(/ca thu ngân/);
+  expect((await s.balance()).acceptedAmount).toBe(0);
+  await s.cash();
+  await s.close();
 });

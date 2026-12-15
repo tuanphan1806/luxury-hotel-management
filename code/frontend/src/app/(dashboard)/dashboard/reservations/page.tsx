@@ -1941,8 +1941,15 @@ export default function ReservationsManagement() {
       finalPayment.paymentRevision, finalPayment.remainingAmount].join(":");
     setIsActionLoading(true);
     try {
-      const shiftResponse = await apiClient.get("/api/accounting/cashier-shifts/current");
-      const shift = toData<{ id: number; status: string } | null>(shiftResponse);
+      // ApiResponse omits a null data field when the operator has no active drawer.
+      const { data: current } = await apiClient.get<{
+        success: boolean; data?: { id: number; status: string } | null;
+      }>("/api/accounting/cashier-shifts/current");
+      if (current?.success !== true) {
+        showToast(localize("Không thể xác minh ca thu ngân. Hãy kiểm tra lại.", "Unable to verify the cashier shift."), "error");
+        return;
+      }
+      const shift = current.data;
       if ((!shift && !isAdmin) || (shift && shift.status !== "OPEN")) {
         setCashierShiftRequired(true);
         showToast(localize("Cần mở ca thu ngân của chính bạn trước khi nhận tiền mặt.",
