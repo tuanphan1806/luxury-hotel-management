@@ -38,3 +38,15 @@ export function receiptRefund(payment: Receipt, legacySettled: boolean) {
     unverified: Math.max(0, tracked - completed - outstanding),
   };
 }
+
+export function invoiceRefundTotals(invoice: Invoice) {
+  const legacySettled = legacyRefundsSettled(invoice);
+  const lines = invoice.payments.map(p => receiptRefund(p, legacySettled));
+  const outstanding = lines.reduce((sum, row) => sum + row.outstanding, 0);
+  const pending = invoice.settlementStatus === 'REFUND_PENDING' || outstanding > 0;
+  // Old pending snapshots used gross minus available funds as the refund
+  // total. That can include a reserve, so only count payouts backed by lines.
+  const completed = pending ? lines.reduce((sum, row) => sum + row.completed, 0)
+    : invoice.completedRefundAmount ?? invoice.refundedAmount;
+  return { legacySettled, pending, completed, outstanding };
+}

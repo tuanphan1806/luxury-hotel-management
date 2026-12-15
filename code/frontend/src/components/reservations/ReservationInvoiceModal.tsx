@@ -1,6 +1,6 @@
 "use client";
 
-import { legacyRefundsSettled, receiptRefund } from "@/lib/invoice-refund";
+import { invoiceRefundTotals, receiptRefund } from "@/lib/invoice-refund";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationServiceItem } from "@/lib/add-on-services";
@@ -137,9 +137,9 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
     const normalizedValue = value?.toUpperCase() || "";
     return labels[normalizedValue]?.[locale] || value || localize("Không xác định", "Unknown");
   };
-  const legacySettled = legacyRefundsSettled(invoice);
+  const refundTotals = invoiceRefundTotals(invoice);
   const refundLine = (payment: ReservationInvoice["payments"][number]) => {
-    const { completed, outstanding, full, channels, unverified } = receiptRefund(payment, legacySettled);
+    const { completed, outstanding, full, channels, unverified } = receiptRefund(payment, refundTotals.legacySettled);
     const channel = channels.length === 1 ? refundChannelLabel(channels[0][0])
       : channels.length > 1 ? "" : refundChannelLabel(payment.refundChannel, payment.refundProvider);
     return <>
@@ -185,7 +185,7 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
   const billableServices = (invoice.services || []).filter(
     (service) => service.status === "CONFIRMED" || service.status === "FULFILLED",
   );
-  const settled = invoice.settlementStatus === "PAID" && invoice.balanceAmount === 0;
+  const settled = !refundTotals.pending && invoice.settlementStatus === "PAID" && invoice.balanceAmount === 0;
   const isPricingV2 = invoice.pricingVersion === "MOTEL_PACKAGE_V2";
   const showActualRoomLines = isPricingV2 || Boolean(invoice.roomFolios?.length);
 
@@ -368,13 +368,14 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                 {creditAfterIssue > 0 && <div>{localize("Giảm trừ sau khi lập phiếu", "Credit after folio issue")} · − {money(creditAfterIssue)}</div>}
                 <div>{localize("Phần thanh toán chung", "Shared bill")} · {money(groupTotal)}</div>
               </div>}
-              {(invoice.completedRefundAmount ?? invoice.refundedAmount ?? 0) > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(invoice.completedRefundAmount ?? invoice.refundedAmount)}</span></div>}
-              <div className="flex justify-between font-bold"><span>{localize("Thanh toán ròng", "Net paid")}</span><span>{money(invoice.netPaidAmount)}</span></div>
+              {refundTotals.completed > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(refundTotals.completed)}</span></div>}
+              {refundTotals.outstanding > 0 && <div className="flex justify-between text-amber-800"><span>{localize("Chờ hoàn", "Refund pending")}</span><span>{money(refundTotals.outstanding)}</span></div>}
+              <div className="flex justify-between font-bold"><span>{refundTotals.pending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Thanh toán ròng", "Net paid")}</span><span>{money(invoice.netPaidAmount)}</span></div>
             </div>
           </section>
 
           <footer className="border-t-2 border-[#0F2A43] pt-5 text-center">
-            <p className={`inline-flex rounded-full px-4 py-2 text-sm font-extrabold ${settled ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{settled ? localize("Đã thanh toán đủ", "Paid in full") : `${localize("Cần kiểm tra đối soát", "Reconciliation required")}: ${money(invoice.balanceAmount)}`}</p>
+            <p className={`inline-flex rounded-full px-4 py-2 text-sm font-extrabold ${settled ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{refundTotals.pending ? localize("Đang chờ hoàn tiền", "Refund pending") : settled ? localize("Đã thanh toán đủ", "Paid in full") : `${localize("Cần kiểm tra đối soát", "Reconciliation required")}: ${money(invoice.balanceAmount)}`}</p>
             <p className="mt-4 text-xs text-[#6B7280]">{localize(`Cảm ơn quý khách đã sử dụng dịch vụ tại ${invoice.hotelName || "Luxury Hotel"}.`, `Thank you for staying at ${invoice.hotelName || "Luxury Hotel"}.`)}</p>
           </footer>
         </article>}
