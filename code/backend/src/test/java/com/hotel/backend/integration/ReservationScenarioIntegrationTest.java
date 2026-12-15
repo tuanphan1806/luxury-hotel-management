@@ -374,7 +374,7 @@ class ReservationScenarioIntegrationTest {
         assertFalse(activeHold.getExpiresAt().isBefore(beforeQr.plusMinutes(4).plusSeconds(50)));
         assertFalse(activeHold.getExpiresAt().isAfter(beforeQr.plusMinutes(5).plusSeconds(10)));
 
-        paymentService.abandonPendingPayment(payment.getTransactionId());
+        paymentService.abandonPendingPayment(payment.getTransactionId(), customer, null);
         reloadPersistenceContext();
 
         assertEquals(HoldStatus.RELEASED, holdOf(created.getId()).getStatus());

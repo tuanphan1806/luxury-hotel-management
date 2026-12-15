@@ -229,13 +229,8 @@ public class PaymentService {
         return toSePayCreateResponse(transaction, "Đã tạo mã SePay VietQR walk-in");
     }
 
-    /**
-     * Người dùng chủ động rời trang QR: hủy transaction đang chờ và nhả hold
-     * ngay. UUID transaction là capability khó đoán; thao tác idempotent và chỉ
-     * tác động khi tiền chưa được backend ghi nhận.
-     */
-    public void abandonPendingPayment(String transactionId) {
-        paymentSessionExpiryService.abandon(transactionId);
+    public void abandonPendingPayment(String transactionId, User currentUser, String guestToken) {
+        paymentSessionExpiryService.abandon(transactionId, currentUser, guestToken);
     }
 
     @Transactional

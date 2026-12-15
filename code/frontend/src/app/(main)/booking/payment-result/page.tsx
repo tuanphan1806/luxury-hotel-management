@@ -5,7 +5,7 @@ import React, { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
-import { publicApiClient } from "@/lib/api";
+import { apiClient, publicApiClient } from "@/lib/api";
 import { clearGuestReservationToken, getGuestReservationToken } from "@/lib/guest-reservation-token";
 
 interface VerifiedPaymentResult {
@@ -293,9 +293,12 @@ function PaymentResultContent() {
     setIsAbandoning(true);
     setAbandonError("");
     try {
-      await publicApiClient.post(
-        `/api/payments/result/${encodeURIComponent(transactionId)}/abandon`,
-      );
+      const path = `/api/payments/result/${encodeURIComponent(transactionId)}/abandon`;
+      if (isDeposit && guestReservationToken) {
+        await publicApiClient.post(path, null, { headers: { "X-Guest-Token": guestReservationToken } });
+      } else {
+        await apiClient.post(path);
+      }
       if (staffRoomFolio && paymentRef.current) {
         sessionStorage.removeItem("staff_room_folio_transaction");
         router.replace(`/dashboard/reservations?roomFolioId=${paymentRef.current.bookingId}`);

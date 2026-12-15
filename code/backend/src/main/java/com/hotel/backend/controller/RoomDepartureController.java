@@ -45,8 +45,9 @@ public class RoomDepartureController {
     }
 
     @PostMapping("/payments/{collectionId}/release")
-    public ApiResponse<Boolean> release(@PathVariable Long id, @PathVariable Long collectionId, @Valid @RequestBody Release release) {
-        service.releaseCollection(id, collectionId, release.expectedReceived());
+    public ApiResponse<Boolean> release(@PathVariable Long id, @PathVariable Long collectionId, @Valid @RequestBody Release release,
+            @AuthenticationPrincipal User operator) {
+        service.releaseCollection(id, collectionId, release.expectedReceived(), operator);
         return ApiResponse.success("Đã đóng phiếu thu", true);
     }
 

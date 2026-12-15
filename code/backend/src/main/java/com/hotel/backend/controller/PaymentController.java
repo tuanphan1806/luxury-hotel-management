@@ -294,8 +294,10 @@ public class PaymentController {
 
     @PostMapping("/result/{transactionId}/abandon")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void abandonPendingPayment(@PathVariable String transactionId) {
-        paymentService.abandonPendingPayment(transactionId);
+    public void abandonPendingPayment(@PathVariable String transactionId,
+            @AuthenticationPrincipal User currentUser,
+            @RequestHeader(value = "X-Guest-Token", required = false) String guestToken) {
+        paymentService.abandonPendingPayment(transactionId, currentUser, guestToken);
     }
 
     /**

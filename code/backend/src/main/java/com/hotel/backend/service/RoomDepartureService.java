@@ -302,14 +302,14 @@ public class RoomDepartureService {
     }
 
     @Transactional
-    public void releaseCollection(Long id, Long collectionId, long expectedReceived) {
+    public void releaseCollection(Long id, Long collectionId, long expectedReceived, User operator) {
         var reservation = reservations.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         var collection = folioPayments.current(id);
         if (collection == null) return;
         if (!collection.id().equals(collectionId) || collection.cash() + collection.qr() != expectedReceived) {
             throw invalid("Trạng thái thu tiền đã thay đổi. Hãy kiểm tra số đã nhận trước khi đóng phiếu.");
         }
-        if (collection.pendingTransactionId() != null) cashier.abandonPendingPayment(collection.pendingTransactionId());
+        if (collection.pendingTransactionId() != null) cashier.abandonPendingPayment(collection.pendingTransactionId(), operator, null);
         folioPayments.close(collectionId);
         audit.record(reservation, "ROOM_FOLIO_COLLECTION", String.valueOf(collectionId), ReservationAuditAction.ROOM_FOLIO_RELEASED,
                 "Đóng phiếu thu, giữ khoản đã nhận trên hóa đơn chung", null, null,
