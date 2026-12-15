@@ -26,6 +26,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -432,6 +434,12 @@ public class WorkScheduleService {
                     }
                 } catch (AppException blocked) {
                     log.warn("Skipped automatic checkout of assignment {} ({})", id, blocked.getErrorCode());
+                } catch (DataIntegrityViolationException | ConcurrencyFailureException failure) {
+                    // This assignment has its own REQUIRES_NEW transaction. Leave it
+                    // active for the next scan after rollback. Never count a failed
+                    // write as a close, or suppress a general database outage.
+                    log.error("Automatic checkout rolled back for assignment {} ({}), will retry next scan",
+                            id, failure.getClass().getSimpleName());
                 }
             }
             if (ids.size() < MAINTENANCE_BATCH_SIZE) break;
