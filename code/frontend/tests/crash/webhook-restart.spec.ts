@@ -167,10 +167,43 @@ for (const stage of stages) test(stage, async ({ request }) => {
     await qaData(await request.put(process.env.E2E_QA_API + '/api/payments/refunds/' + refund.refundId + '/recipient',
       {headers:{ Authorization: 'Bearer ' + current.token, 'Idempotency-Key': 'qa-recipient-' + id },
         data:{bankCode:'TPB', bankName:'TPBank', accountNumber:'1234567890', accountHolderName:'QA HOTEL'}}));
+    const manual = '/api/payments/refund/' + refund.refundId + '/manual-details';
+    type Details = {refundVersion:number; refundQrCodeUrl?:string; payoutReconciliationRequired:boolean};
+    const begin = '/api/reservation-operations/refunds/' + refund.refundId + '/begin';
+    const version = (await current.read<Details>(manual)).refundVersion;
+    expect((await qaData<Details>(await current.post(begin,{version}))).refundQrCodeUrl).toBeTruthy();
     const debit = {id:Date.now(), gateway:'TPBank', transactionDate:sePayTransactionDate(),
       accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT, content:'HOAN ' + refund.refundCode, transferType:'out',
       transferAmount:extra, accumulated:0, referenceCode:'QA-RESTART-OUT-' + id};
+    // Recreate the old OUT receipt format using a real signed test delivery
+    // with its outer transaction rolled back. Only the synthetic QA row is changed.
+    const debitEvent = " FROM payment_provider_events WHERE provider_event_id='" + debit.id + "'";
+    const fail = 'qa_out_' + id;
+    sql(`CREATE FUNCTION ${fail}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'QA debit rollback'; END; $$;
+        CREATE TRIGGER ${fail} BEFORE UPDATE ON payment_refunds FOR EACH ROW EXECUTE FUNCTION ${fail}()`);
+    try {
+      const raw = JSON.stringify(debit);
+      const ts = Math.floor(Date.now()/1000).toString();
+      const signature = createHmac('sha256',process.env.QA_SEPAY_WEBHOOK_SECRET!).update(ts+'.'+raw).digest('hex');
+      const rejected = await request.post(hook,{data:raw,headers:{'Content-Type':'application/json',
+        'X-SePay-Timestamp':ts, 'X-SePay-Signature':'sha256='+signature}});
+      expect(rejected.ok()).toBe(false);
+      await expect.poll(()=>sql('SELECT status'+debitEvent)).toBe('FAILED_RETRYABLE');
+    } finally { sql(`DROP TRIGGER ${fail} ON payment_refunds; DROP FUNCTION ${fail}()`); }
+    sql(`UPDATE payment_provider_events SET payment_code=NULL,message='Đã nhận sự kiện từ sepay_webhook',
+           next_retry_at_utc=now()-interval '1 second' WHERE provider_event_id='${debit.id}' AND status='FAILED_RETRYABLE'`);
+    await expect.poll(()=>sql('SELECT status'+debitEvent), {timeout:24000,intervals:[1000]}).toBe('REVIEW_REQUIRED');
+    expect(sql('SELECT count(*) FROM financial_journal_entries WHERE source_id IN (SELECT id'+debitEvent+')')).toBe('0');
+    const held = await current.read<Details>(manual);
+    expect(held.payoutReconciliationRequired).toBe(true);
+    expect(held.refundQrCodeUrl).toBeFalsy();
+    expect((await current.post(begin,{version:held.refundVersion})).ok()).toBe(false);
+    await deliverSignedWebhook(request, {...debit,content:debit.content+' TK9'});
+    expect(sql('SELECT status'+debitEvent)).toBe('REVIEW_REQUIRED');
     for (let n = 0; n < 2; n++) await deliverSignedWebhook(request, debit);
+    expect(sql('SELECT status'+debitEvent)).toBe('PROCESSED');
+    expect(sql('SELECT count(*) FROM financial_journal_entries j JOIN payment_refunds r ON r.id=j.refund_id WHERE r.reservation_id='+rid+" AND j.posting_kind='REFUND_COMPLETED'")).toBe('1');
     expect(sql("SELECT status,amount FROM payment_refunds WHERE reservation_id="+rid)).toBe('SUCCEEDED|' + extra);
   }
   await qaData(await current.patch(s.checkout, {}));

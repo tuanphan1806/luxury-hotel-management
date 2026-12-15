@@ -115,7 +115,14 @@ public class PaymentRefundService {
     private final PaymentProviderEventRepository bankEvents;
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
-        return refund.isPayoutReconciliationRequired() || (refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund));
+        return refund.isPayoutReconciliationRequired()
+                || (refund.isAwaitingBankConfirmation() && (hasOutgoingEvidence(refund) || legacyPayoutHold(refund)));
+    }
+
+    private boolean legacyPayoutHold(PaymentRefund refund) {
+        return refund.getPayoutStartedAt() != null && refund.isAwaitingBankConfirmation()
+                && bankEvents.hasIncompleteLegacyDebit(value(refund.getRequestedAmount() != null
+                        ? refund.getRequestedAmount() : refund.getAmount()));
     }
 
     boolean hasOutgoingEvidence(PaymentRefund refund) {
@@ -964,7 +971,7 @@ public class PaymentRefundService {
                 : refund.getPaymentTransaction() != null
                 ? refund.getPaymentTransaction().getReservation() : null;
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund);
-        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit;
+        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyPayoutHold(refund);
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
@@ -1349,6 +1356,8 @@ public class PaymentRefundService {
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
+        if (legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Cần đối soát giao dịch tiền ra cũ trước khi mở xác nhận dự phòng.");
         if (refund.getRecipientCorrectionRequestedAt() != null
                 || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && hasOutgoingEvidence(refund)))
             throw new AppException(ErrorCode.INVALID_REQUEST,

@@ -482,6 +482,35 @@ class SePayServiceTest {
     }
 
     @Test
+    void interruptedLegacyDebitWaitsForOriginalSignedBytesBeforePostingOrMatching() {
+        String code = "RF0123456789ABCDEF";
+        byte[] body = outgoingWebhookPayload(99773L, code + " TK41", 125_000L);
+        var row = PaymentProviderEvent.builder().id("event-old-out").provider(PaymentProvider.SEPAY)
+                .providerEventId("99773").providerTxnId("99773").transferType("out").amount(125_000L)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
+                .processingAttempts(2).status(PaymentProviderEventStatus.PROCESSING).build();
+        when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
+        when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY,"99773"))
+                .thenReturn(Optional.of(row));
+        sePayService.recoverInterrupted(row);
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED,row.getStatus());
+        sePayService.handleWebhook(outgoingWebhookPayload(99773L, code + " TK42", 125_000L));
+        verify(financialJournalService, never()).postUnmatchedProviderMovement(any());
+        verify(paymentRefundService, never()).recordSePayOutgoing(any(),any(),anyLong(),any());
+        var match = mock(BankRefundMatch.class);
+        when(match.getRefundId()).thenReturn("refund-legacy");
+        when(match.getExpectedAmount()).thenReturn(125_000L);
+        when(refundRepository.findBankRefundForDebit(eq(code),eq(RefundChannel.MANUAL_BANK_TRANSFER),any()))
+                .thenReturn(Optional.of(match));
+        when(paymentRefundService.recordSePayOutgoing("refund-legacy", row, 125_000L,"HOAN " + code + " TK41"))
+                .thenReturn(PaymentRefundResponse.builder().refundId("refund-legacy").status(RefundStatus.SUCCEEDED).build());
+        assertEquals("outgoing_refund_bank_confirmed", sePayService.handleWebhook(body).get("message"));
+        assertEquals("already_processed", sePayService.handleWebhook(body).get("message"));
+        verify(paymentRefundService).recordSePayOutgoing("refund-legacy", row, 125_000L, "HOAN " + code + " TK41");
+    }
+
+    @Test
     void outgoingTransferWithTwoDifferentRefundCodesRequiresReview() {
         String memo = "RF0123456789ABCDEF RF1123456789ABCDEF";
         when(providerEventRepository.save(any(PaymentProviderEvent.class)))

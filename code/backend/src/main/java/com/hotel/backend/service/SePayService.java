@@ -649,6 +649,19 @@ public class SePayService {
         Instant providerOccurredAtUtc = eventIdentity.parseProviderOccurredAt(transactionDate);
         PaymentProviderEvent duplicateEvent = findExistingEvent(
                 dedupKey, eventId, durableReference);
+        if (needsOriginalDebit(duplicateEvent) && "out".equalsIgnoreCase(transferType)
+                && hasText(paymentCode) && payloadHash.equals(duplicateEvent.getPayloadHash())) {
+            // The upgrade hold is the only review state that an identical signed
+            // receipt can resolve. A manual decision always wins under the row lock.
+            var held = reloadProcessingEvent(duplicateEvent);
+            if (needsOriginalDebit(held) && payloadHash.equals(held.getPayloadHash())
+                    && merchantAccountId.equals(held.getMerchantAccountId()) && held.getProviderOccurredAtUtc() != null
+                    && receivedAmount != null && receivedAmount > 0 && receivedAmount.equals(held.getAmount())) {
+                held.setLastError(null);
+                return applyOutgoingToRefund(held, content, held.getAmount());
+            }
+            return existingEventOutcome(held);
+        }
         String duplicateOutcome = existingEventOutcome(duplicateEvent);
         if (duplicateOutcome != null) return duplicateOutcome;
 
@@ -724,6 +737,15 @@ public class SePayService {
             String durableReference = event.getProviderReference();
             if (payloadHash == null || !payloadHash.equals(event.getPayloadHash())) {
                 gateway = null;
+                if ("out".equalsIgnoreCase(transferType) && !value(paymentCode).startsWith("RF")
+                        && !value(event.getMessage()).startsWith(DEBIT_RECEIPT)) {
+                    // An earlier build persisted no refund code until the outer
+                    // transaction committed. This may already be a manual payout.
+                    event.setLastError(LEGACY_DEBIT);
+                    markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                            "Giao dịch tiền ra cũ thiếu mã hoàn. Cần đối soát với chứng từ gốc trước khi chi tiếp.", null);
+                    return "outgoing_refund_review_required";
+                }
                 content = "out".equalsIgnoreCase(transferType) ? debitMemo(event) : null;
             }
             if (receivedAmount == null || receivedAmount <= 0L) {
@@ -864,6 +886,13 @@ public class SePayService {
     // The initial receipt message lives until markEvent. Persist only the signed
     // revision, never the bank memo or the recipient's account.
     private static final String DEBIT_RECEIPT = "SEPAY_DEBIT_V1 ";
+    private static final String LEGACY_DEBIT = "SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL";
+
+    private boolean needsOriginalDebit(PaymentProviderEvent event) {
+        return event != null && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED
+                && "out".equalsIgnoreCase(event.getTransferType()) && LEGACY_DEBIT.equals(event.getLastError())
+                && event.getReviewedAtUtc() == null && event.getReviewedBy() == null;
+    }
 
     private String receiptMessage(String source, String direction, String code, String memo) {
         if ("out".equalsIgnoreCase(direction) && hasText(code)) {
@@ -873,7 +902,7 @@ public class SePayService {
                 return DEBIT_RECEIPT + code + " " + matcher.group(1).toUpperCase(Locale.ROOT);
             }
         }
-        return "Đã nhận sự kiện từ " + source;
+        return "out".equalsIgnoreCase(direction) ? DEBIT_RECEIPT + "NO_REVISION" : "Đã nhận sự kiện từ " + source;
     }
 
     private String debitMemo(PaymentProviderEvent receipt) {
@@ -1140,7 +1169,7 @@ public class SePayService {
         }
         providerEventRepository.save(event);
         if (status == PaymentProviderEventStatus.REVIEW_REQUIRED) {
-            financialJournalService.postUnmatchedProviderMovement(event);
+            if (!needsOriginalDebit(event)) financialJournalService.postUnmatchedProviderMovement(event);
             Map<String, Object> detail = new LinkedHashMap<>();
             detail.put("providerEventId", event.getProviderEventId());
             detail.put("transferType", event.getTransferType());

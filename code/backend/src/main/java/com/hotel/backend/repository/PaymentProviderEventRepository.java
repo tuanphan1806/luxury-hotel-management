@@ -52,6 +52,18 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
     boolean existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(String code, String direction,
             Collection<com.hotel.backend.constant.PaymentProviderEventStatus> statuses);
 
+    // No association to a refund is inferred from the amount. This is only a
+    // temporary hold on re-opening an existing payout during a legacy upgrade.
+    @Query(value = """
+            SELECT EXISTS(SELECT 1 FROM payment_provider_events
+              WHERE provider='SEPAY' AND lower(transfer_type)='out' AND amount=:amount AND
+                ((status='REVIEW_REQUIRED' AND last_error='SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL')
+                OR (status IN ('PROCESSING','RECEIVED','FAILED_RETRYABLE')
+                    AND coalesce(payment_code,'') NOT LIKE 'RF%'
+                    AND coalesce(message,'') NOT LIKE 'SEPAY_DEBIT_V1 %')))
+            """, nativeQuery = true)
+    boolean hasIncompleteLegacyDebit(@Param("amount") long amount);
+
     default boolean hasOutgoingRefundEvidence(String refundCode) {
         return existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refundCode, "out",
                 EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)));
