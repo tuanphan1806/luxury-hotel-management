@@ -116,17 +116,11 @@ public class PaymentRefundService {
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
         return refund.isPayoutReconciliationRequired()
-                || (refund.isAwaitingBankConfirmation() && (hasOutgoingEvidence(refund) || legacyPayoutHold(refund)));
-    }
-
-    private boolean legacyPayoutHold(PaymentRefund refund) {
-        return refund.getPayoutStartedAt() != null && refund.isAwaitingBankConfirmation()
-                && bankEvents.hasIncompleteLegacyDebit(value(refund.getRequestedAmount() != null
-                        ? refund.getRequestedAmount() : refund.getAmount()));
+                || (refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund));
     }
 
     boolean hasOutgoingEvidence(PaymentRefund refund) {
-        return bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        return bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()) || bankEvents.legacyPayoutHold(refund);
     }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
@@ -848,6 +842,8 @@ public class PaymentRefundService {
                     "Tài khoản hoặc khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
             refund.setPayoutStartedAt(Instant.now());
             refund.setPayoutStartedBy(actor);
+            if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Cần đối soát giao dịch tiền ra cũ trước khi mở mã chuyển khoản.");
             refundRepository.saveAndFlush(refund);
             auditRefund(refund, ReservationAuditAction.REFUND, "Đã bắt đầu chuyển khoản qua QR, khóa người nhận để đối chiếu");
         }
@@ -970,8 +966,9 @@ public class PaymentRefundService {
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                 ? refund.getPaymentTransaction().getReservation() : null;
-        boolean bankReportedDebit = refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund);
-        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyPayoutHold(refund);
+        boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
+                && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || bankEvents.legacyPayoutHold(refund);
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
@@ -1356,7 +1353,7 @@ public class PaymentRefundService {
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
-        if (legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
+        if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Cần đối soát giao dịch tiền ra cũ trước khi mở xác nhận dự phòng.");
         if (refund.getRecipientCorrectionRequestedAt() != null
                 || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && hasOutgoingEvidence(refund)))
@@ -1407,6 +1404,10 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Khoản hoàn đã thay đổi. Hãy kiểm tra trạng thái mới nhất.");
         }
+        // The fallback-open time may be the only remaining evidence of when
+        // this payout started. Check it before any return-to-QR path clears it.
+        if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Cần đối soát giao dịch tiền ra cũ trước khi quay lại mã chuyển khoản.");
         if (verifyStandalone) {
             if (leavingFallback || !refund.isPayoutReconciliationRequired() || !hasText(request.getEvidence())
                     || refundRepository.findAggregateReservationId(refundId).isPresent()
@@ -1467,6 +1468,8 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.SUCCEEDED && refund.getCompletionMethod() == method) {
             return PaymentRefundResponse.from(refund);
         }
+        if (fallback && bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Cần đối soát giao dịch tiền ra cũ trước khi xác nhận hoàn thủ công.");
         if (fallback ? !refund.isManualFallbackOpen() : !refund.isAwaitingStaffConfirmation()) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Trạng thái khoản hoàn đã thay đổi hoặc chưa đủ điều kiện xác nhận. Vui lòng tải lại.");

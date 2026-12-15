@@ -282,7 +282,7 @@ public class ReservationCancellationService {
         if (bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(r.getRefundCode(), "out",
                 EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
             return "Ngân hàng đã báo có giao dịch tiền ra. Hãy kiểm tra số tiền và tài khoản nhận.";
-        if (r.isPayoutReconciliationRequired() || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
+        if (r.isPayoutReconciliationRequired() || bankEvents.legacyPayoutHold(r) || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
             return "Chưa xác định được kết quả trả tiền. Hãy kiểm tra giao dịch trước khi tiếp tục.";
         boolean verifiedUnpaid = r.getStatus() == RefundStatus.FAILED && r.getNoPayoutVerifiedAt() != null;
         if (!verifiedUnpaid && (r.getManualFallbackOpenedAtUtc() != null || r.getProofAsset() != null))
@@ -333,6 +333,7 @@ public class ReservationCancellationService {
                 || refund.getStatus() == RefundStatus.CANCELLED || refund.getStatus() == RefundStatus.SUCCEEDED
                 || refund.getCompletionProviderEvent() != null || refund.getProviderRefundTxnId() != null
                 || refund.getActualRefundAmount() != null || refund.getManualTransferredAtUtc() != null
+                || bankEvents.legacyPayoutHold(refund)
                 || bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refund.getRefundCode(), "out",
                         EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
             throw invalid("Đã có chứng cứ chi hoặc sự kiện ngân hàng cần đối soát");

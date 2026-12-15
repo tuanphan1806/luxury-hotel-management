@@ -3,6 +3,8 @@ package com.hotel.backend.repository;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.entity.PaymentProviderEvent;
+import com.hotel.backend.entity.PaymentRefund;
+import com.hotel.backend.constant.RefundChannel;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
@@ -56,13 +58,22 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
     // temporary hold on re-opening an existing payout during a legacy upgrade.
     @Query(value = """
             SELECT EXISTS(SELECT 1 FROM payment_provider_events
-              WHERE provider='SEPAY' AND lower(transfer_type)='out' AND amount=:amount AND
+              WHERE provider='SEPAY' AND lower(transfer_type)='out' AND amount=:amount
+                AND (received_at_utc IS NULL OR received_at_utc >= :started) AND
                 ((status='REVIEW_REQUIRED' AND last_error='SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL')
                 OR (status IN ('PROCESSING','RECEIVED','FAILED_RETRYABLE')
                     AND coalesce(payment_code,'') NOT LIKE 'RF%'
                     AND coalesce(message,'') NOT LIKE 'SEPAY_DEBIT_V1 %')))
             """, nativeQuery = true)
-    boolean hasIncompleteLegacyDebit(@Param("amount") long amount);
+    boolean hasIncompleteLegacyDebit(@Param("amount") long amount, @Param("started") Instant started);
+
+    default boolean legacyPayoutHold(PaymentRefund refund) {
+        if (refund.getChannel() != RefundChannel.MANUAL_BANK_TRANSFER) return false;
+        Instant started = refund.getPayoutStartedAt() != null
+                ? refund.getPayoutStartedAt() : refund.getManualFallbackOpenedAtUtc();
+        Long amount = refund.getRequestedAmount() != null ? refund.getRequestedAmount() : refund.getAmount();
+        return started != null && amount != null && hasIncompleteLegacyDebit(amount, started);
+    }
 
     default boolean hasOutgoingRefundEvidence(String refundCode) {
         return existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refundCode, "out",

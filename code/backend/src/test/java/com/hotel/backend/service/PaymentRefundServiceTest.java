@@ -1,6 +1,12 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.UserType;
+import com.hotel.backend.dto.request.RefundQrReturnRequest;
+import com.hotel.backend.entity.RefundRecipient;
+import com.hotel.backend.entity.User;
+import com.hotel.backend.exception.AppException;
+import com.hotel.backend.repository.PaymentProviderEventRepository;
 import com.hotel.backend.constant.PaymentStatus;
 import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.constant.RefundChannel;
@@ -38,6 +44,7 @@ import static org.mockito.Mockito.when;
 class PaymentRefundServiceTest {
 
     @Mock PaymentRefundRepository refundRepository;
+    @Mock PaymentProviderEventRepository bankEvents;
     @Mock RefundRecipientRepository recipientRepository;
     @Mock PaymentTransactionRepository transactionRepository;
     @Mock ReservationRepository reservationRepository;
@@ -50,6 +57,27 @@ class PaymentRefundServiceTest {
     @Mock FinancialJournalService financialJournalService;
     @Spy RefundLedgerCalculator ledgerCalculator = new RefundLedgerCalculator();
     @InjectMocks PaymentRefundService refundService;
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(RefundQrReturnRequest.TransferState.class)
+    void unresolvedDebitPreservesTheOnlyOriginalPayoutTimestamp(RefundQrReturnRequest.TransferState state) {
+        var opened = java.time.Instant.now().minusSeconds(3600);
+        var refund = PaymentRefund.builder().id("old").version(2L).refundCode("RF0123456789ABCDEF")
+                .channel(RefundChannel.MANUAL_BANK_TRANSFER).status(RefundStatus.REQUESTED)
+                .amount(35000L).requestedAmount(35000L).recipient(RefundRecipient.builder().id("recipient").build())
+                .manualFallbackOpenedAtUtc(opened).build();
+        var request = new RefundQrReturnRequest();
+        request.setRefundVersion(2L);
+        request.setTransferState(state);
+        var admin = new User();
+        admin.setType(UserType.ADMIN);
+        when(refundRepository.findByIdForUpdate("old")).thenReturn(Optional.of(refund));
+        org.mockito.Mockito.lenient().when(bankEvents.legacyPayoutHold(refund))
+                .thenAnswer(invocation -> opened.equals(refund.getManualFallbackOpenedAtUtc()));
+        assertThrows(AppException.class, () -> refundService.returnToQr("old",request,admin));
+        assertEquals(opened,refund.getManualFallbackOpenedAtUtc());
+        org.mockito.Mockito.verify(refundRepository,org.mockito.Mockito.never()).saveAndFlush(any());
+    }
 
     @Test
     void unmatchedEventRefundDoesNotCreateSyntheticReservationOrPayment() {

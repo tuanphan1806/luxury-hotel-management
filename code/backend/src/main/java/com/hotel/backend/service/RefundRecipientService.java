@@ -257,7 +257,8 @@ public class RefundRecipientService {
         if (!EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) || refund.isRecipientLocked()) return false;
         boolean checkBankDebit = refund.isWaitingForRecipientCorrection()
                 || (refund.getCancellationId() != null && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO);
-        return !checkBankDebit || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        return !bankEvents.legacyPayoutHold(refund)
+                && (!checkBankDebit || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()));
     }
 
     @Transactional(readOnly = true)

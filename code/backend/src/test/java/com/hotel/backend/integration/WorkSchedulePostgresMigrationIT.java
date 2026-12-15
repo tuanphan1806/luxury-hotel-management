@@ -34,7 +34,29 @@ class WorkSchedulePostgresMigrationIT {
         registry.add("spring.datasource.driver-class-name", POSTGRES::getDriverClassName);
     }
 
+    @Autowired com.hotel.backend.repository.PaymentProviderEventRepository providerEvents;
     @Autowired JdbcTemplate db;
+
+    @Test
+    void incompleteDebitBlocksOnlyAnAlreadyOpenedBankPayout() {
+        db.execute("""
+                INSERT INTO payment_provider_events(id, provider, provider_event_id, dedup_key, status,
+                        payload_hash, received_at_utc,transfer_type,amount,last_error)
+                VALUES('old-out','SEPAY','old-out','old-out','REVIEW_REQUIRED',repeat('1',64),now()-interval '1 hour',
+                        'out',35000,'SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL')
+                """);
+        var original = com.hotel.backend.entity.PaymentRefund.builder().amount(35000L)
+                .channel(com.hotel.backend.constant.RefundChannel.MANUAL_BANK_TRANSFER)
+                .payoutStartedAt(java.time.Instant.now().minusSeconds(7200)).build();
+        assertTrue(providerEvents.legacyPayoutHold(original));
+        original.setPayoutStartedAt(java.time.Instant.now());
+        assertFalse(providerEvents.legacyPayoutHold(original));
+        original.setPayoutStartedAt(null);
+        original.setManualFallbackOpenedAtUtc(java.time.Instant.now().minusSeconds(7200));
+        assertTrue(providerEvents.legacyPayoutHold(original));
+        original.setChannel(com.hotel.backend.constant.RefundChannel.CASH_AT_COUNTER);
+        assertFalse(providerEvents.legacyPayoutHold(original));
+    }
     @Autowired WorkScheduleService schedules;
     @Autowired PaymentProviderEventService events;
     @Autowired PlatformTransactionManager transactions;

@@ -649,18 +649,28 @@ public class SePayService {
         Instant providerOccurredAtUtc = eventIdentity.parseProviderOccurredAt(transactionDate);
         PaymentProviderEvent duplicateEvent = findExistingEvent(
                 dedupKey, eventId, durableReference);
-        if (needsOriginalDebit(duplicateEvent) && "out".equalsIgnoreCase(transferType)
-                && hasText(paymentCode) && payloadHash.equals(duplicateEvent.getPayloadHash())) {
-            // The upgrade hold is the only review state that an identical signed
-            // receipt can resolve. A manual decision always wins under the row lock.
+        if (duplicateEvent != null && "out".equalsIgnoreCase(transferType) && hasText(paymentCode)
+                && payloadHash.equals(duplicateEvent.getPayloadHash()) && missingLegacyCode(duplicateEvent)
+                && awaitingLegacyRecovery(duplicateEvent)) {
+            // An old sender may redeliver the only copy of the memo before the
+            // recovery scan. Do not take ownership or shorten a retry deadline.
             var held = reloadProcessingEvent(duplicateEvent);
-            if (needsOriginalDebit(held) && payloadHash.equals(held.getPayloadHash())
+            if (missingLegacyCode(held) && payloadHash.equals(held.getPayloadHash())
                     && merchantAccountId.equals(held.getMerchantAccountId()) && held.getProviderOccurredAtUtc() != null
                     && receivedAmount != null && receivedAmount > 0 && receivedAmount.equals(held.getAmount())) {
-                held.setLastError(null);
-                return applyOutgoingToRefund(held, content, held.getAmount());
+                if (needsOriginalDebit(held)) {
+                    held.setLastError(null);
+                    return applyOutgoingToRefund(held, content, held.getAmount());
+                }
+                if (held.getStatus() == PaymentProviderEventStatus.PROCESSING
+                        || held.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE) {
+                    held.setPaymentCode(paymentCode);
+                    held.setMessage(receiptMessage(source, transferType, paymentCode, content));
+                    providerEventRepository.save(held);
+                }
             }
-            return existingEventOutcome(held);
+            String outcome = existingEventOutcome(held);
+            return outcome != null ? outcome : "retry_scheduled";
         }
         String duplicateOutcome = existingEventOutcome(duplicateEvent);
         if (duplicateOutcome != null) return duplicateOutcome;
@@ -737,8 +747,7 @@ public class SePayService {
             String durableReference = event.getProviderReference();
             if (payloadHash == null || !payloadHash.equals(event.getPayloadHash())) {
                 gateway = null;
-                if ("out".equalsIgnoreCase(transferType) && !value(paymentCode).startsWith("RF")
-                        && !value(event.getMessage()).startsWith(DEBIT_RECEIPT)) {
+                if (missingLegacyCode(event)) {
                     // An earlier build persisted no refund code until the outer
                     // transaction committed. This may already be a manual payout.
                     event.setLastError(LEGACY_DEBIT);
@@ -887,6 +896,18 @@ public class SePayService {
     // revision, never the bank memo or the recipient's account.
     private static final String DEBIT_RECEIPT = "SEPAY_DEBIT_V1 ";
     private static final String LEGACY_DEBIT = "SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL";
+
+    private boolean missingLegacyCode(PaymentProviderEvent event) {
+        return "out".equalsIgnoreCase(event.getTransferType())
+                && !value(event.getPaymentCode()).startsWith("RF")
+                && !value(event.getMessage()).startsWith(DEBIT_RECEIPT);
+    }
+
+    private boolean awaitingLegacyRecovery(PaymentProviderEvent event) {
+        return needsOriginalDebit(event) || event.getStatus() == PaymentProviderEventStatus.PROCESSING
+                || (event.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE
+                    && event.getNextRetryAtUtc() != null && event.getNextRetryAtUtc().isAfter(Instant.now()));
+    }
 
     private boolean needsOriginalDebit(PaymentProviderEvent event) {
         return event != null && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED

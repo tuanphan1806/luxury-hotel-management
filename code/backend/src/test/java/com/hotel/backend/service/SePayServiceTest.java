@@ -481,6 +481,31 @@ class SePayServiceTest {
         verify(paymentRefundService).recordSePayOutgoing("refund-out-1", stored, 125_000L, expected);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = PaymentProviderEventStatus.class, names = {"PROCESSING", "FAILED_RETRYABLE"})
+    void originalDebitDuringBackoffFillsOnlyItsMissingCode(PaymentProviderEventStatus state) {
+        String code = "RF0123456789ABCDEF";
+        byte[] body = outgoingWebhookPayload(99774L, code + " TK41", 125_000L);
+        Instant deadline = Instant.now().plusSeconds(600);
+        var row = PaymentProviderEvent.builder().id("old-claim").provider(PaymentProvider.SEPAY)
+                .providerEventId("99774").providerTxnId("99774").transferType("out").amount(125_000L)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
+                .nextRetryAtUtc(deadline).processingAttempts(2).status(state).build();
+        when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
+        when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY,"99774"))
+                .thenReturn(Optional.of(row));
+        sePayService.handleWebhook(outgoingWebhookPayload(99774L, code + " TK43", 125_000L));
+        assertEquals(null, row.getPaymentCode());
+        sePayService.handleWebhook(body);
+        assertEquals(code, row.getPaymentCode());
+        assertTrue(row.getMessage().endsWith(code + " TK41"));
+        assertEquals(state, row.getStatus());
+        assertEquals(deadline, row.getNextRetryAtUtc());
+        assertEquals(2,row.getProcessingAttempts());
+        verify(paymentRefundService, never()).recordSePayOutgoing(any(),any(),anyLong(),any());
+    }
+
     @Test
     void interruptedLegacyDebitWaitsForOriginalSignedBytesBeforePostingOrMatching() {
         String code = "RF0123456789ABCDEF";
