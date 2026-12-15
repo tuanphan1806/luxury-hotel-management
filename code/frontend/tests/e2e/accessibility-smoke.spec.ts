@@ -62,11 +62,23 @@ test('facilities labels and descriptions remain legible on the beige cards', asy
 
 test('back to top stays clear of the booking action on phones and tablets', async ({page},info)=>{
   await page.goto('/facilities');
-  for(const width of [390,768,820,1024]) {
+  for(const width of [390,640,768,820,1024]) {
     await page.setViewportSize({width,height:1024});
     await page.locator('button.guest-media-lift').nth(1).scrollIntoViewIfNeeded();
     const top=page.getByRole('button',{name:/Lên đầu trang/});
     await expect(top).toBeVisible();
+    const chat=page.getByRole('button',{name:'Mở chat hỗ trợ'});
+    await expect(chat).toBeVisible();
+    const visible=[top,chat];
+    if(width<1024) visible.push(page.locator('.mobile-booking-safe-area a'));
+    for (const button of visible) {
+      await button.click({trial:true});
+      const hit=await button.evaluate(el=>{
+        const r=el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      });
+      expect.soft(hit,'hit target '+width+' '+await button.getAttribute('aria-label')).toBe(true);
+    }
     await page.screenshot({path:info.outputPath('facilities-'+width+'.png'),animations:'disabled'});
     const booking=page.locator('.mobile-booking-safe-area a');
     if(width>=1024) await expect(booking).toBeHidden();
