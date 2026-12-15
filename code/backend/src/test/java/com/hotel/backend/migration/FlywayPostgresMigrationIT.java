@@ -2065,6 +2065,45 @@ class FlywayPostgresMigrationIT {
         }
     }
 
+    @Test
+    void v47CashHandoverHoldsOnlyTheMatchingDrawerWithoutGuessingTheOwner() throws Exception {
+        var old = flyway("47");
+        old.clean();
+        old.migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO users(id,email,email_verified,full_name,status,type,username) VALUES
+                        (9072,'drawer@example.test',true,'QA cashier','ACTIVE','STAFF','qa-drawer');
+                    INSERT INTO cashier_shifts(id,shift_code,business_date,status,opened_by,opened_by_name,
+                        opened_by_role,opened_at_utc,opening_cash_amount) VALUES
+                        (9072,'QA-CS',CURRENT_DATE,'OPEN',9072,'QA cashier','STAFF',now() - interval '1 hour',0);
+                    INSERT INTO customer_profiles(id, full_name, source) VALUES (9072, 'QA drawer', 'STAFF_CREATED');
+                    INSERT INTO reservations(id, reservation_code, check_in, check_out, status, discount_amount,
+                        late_checkout_fee,tax_amount,total_amount,required_initial_payment,customer_profile_id,cancellation_fee,
+                        refundable_amount,early_checkout_adjustment,checkout_additional_fee,guest_count)
+                    VALUES (9072,'RES-QA-CS',now() - interval '1 day',now() + interval '1 day',
+                        'CHECKED_IN',0,0,0,70000,35000,9072,0,35000,0,0,1);
+                    INSERT INTO payment_transactions(id,reservation_id,amount,accepted_amount,received_amount,
+                        currency,provider,status,txn_ref) VALUES ('qa-cs',9072,70000,70000,70000,'VND','CASH','SUCCESS','qa-cs');
+                    INSERT INTO payment_refunds(id,reservation_id,payment_transaction_id,provider,channel,status,
+                        amount,requested_amount,request_id,refund_code,source_type,source_key,payout_started_at,payout_started_by)
+                        VALUES ('qa-active',9072,'qa-cs','CASH','CASH_AT_COUNTER','REQUESTED',35000,35000,
+                        'QA-A','RFQAA','ACCEPTED_ALLOCATION','qa-active',now(),'qa-drawer'),
+                        ('qa-earlier',9072,'qa-cs','CASH','CASH_AT_COUNTER','REQUESTED',35000,35000,
+                        'QA-B','RFQAB','ACCEPTED_ALLOCATION','qa-earlier',now() - interval '2 hours','qa-drawer');
+                    """);
+        }
+        flyway().migrate();
+        flyway().validate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select cash_claim_shift_id from payment_refunds where id='qa-active'", "9072");
+            assertScalar(c, "select count(*) from payment_refunds where id='qa-earlier' and cash_claim_shift_id is null", "1");
+            assertScalar(c, "select sum(amount) from payment_refunds where reservation_id=9072 and cash_claim_user_id is null"
+                    + " and actual_refund_amount is null and status='REQUESTED'", "70000");
+            assertScalar(c, "select count(*) from cash_movements where cashier_shift_id=9072", "0");
+        }
+    }
+
     private Flyway flyway() {
         return flyway(null);
     }
