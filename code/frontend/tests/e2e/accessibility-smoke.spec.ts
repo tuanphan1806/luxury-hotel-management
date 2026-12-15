@@ -59,3 +59,22 @@ test('facilities labels and descriptions remain legible on the beige cards', asy
   expect(ratios.length).toBeGreaterThanOrEqual(2);
   for (const ratio of ratios) expect(ratio).toBeGreaterThanOrEqual(4.5);
 });
+
+test('back to top stays clear of the booking action on phones and tablets', async ({page},info)=>{
+  await page.goto('/facilities');
+  for(const width of [390,768,820,1024]) {
+    await page.setViewportSize({width,height:1024});
+    await page.locator('button.guest-media-lift').nth(1).scrollIntoViewIfNeeded();
+    const top=page.getByRole('button',{name:/Lên đầu trang/});
+    await expect(top).toBeVisible();
+    await page.screenshot({path:info.outputPath('facilities-'+width+'.png'),animations:'disabled'});
+    const booking=page.locator('.mobile-booking-safe-area a');
+    if(width>=1024) await expect(booking).toBeHidden();
+    else {
+      await expect(booking).toBeVisible();
+      const a=(await top.boundingBox())!;
+      const b=(await booking.boundingBox())!;
+      expect.soft(a.y+a.height<=b.y || a.x+a.width<=b.x || a.x>=b.x+b.width, 'width '+width).toBe(true);
+    }
+  }
+});
