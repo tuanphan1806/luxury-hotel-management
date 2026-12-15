@@ -631,6 +631,10 @@ public class SePayService {
         String eventId = hasText(providerTransactionId)
                 ? providerTransactionId : "missing-" + payloadHash.substring(0, 24);
         String paymentCode = resolvePaymentCode(extractedCode, content);
+        if ("out".equalsIgnoreCase(transferType)) {
+            var codes = resolveRefundCodes(content);
+            paymentCode = codes.size() == 1 ? codes.iterator().next() : null;
+        }
         String merchantAccountId = eventIdentity.merchantAccountId(accountNumber);
         String dedupKey = eventIdentity.canonicalDedupKey(
                 merchantAccountId,
@@ -650,23 +654,7 @@ public class SePayService {
 
         PaymentProviderEvent event;
         if (duplicateEvent != null) {
-            // RECEIVED/FAILED_RETRYABLE may be retried. Terminal states and an
-            // in-flight PROCESSING event returned above.
             event = duplicateEvent;
-            event.setPayloadHash(payloadHash);
-            event.setProviderTxnId(providerTransactionId);
-            event.setBankReferenceCode(providerReference);
-            event.setMerchantAccountId(merchantAccountId);
-            event.setDedupKey(dedupKey);
-            event.setTransferType(transferType);
-            event.setAccountNumberMasked(maskAccount(accountNumber));
-            event.setAmount(receivedAmount);
-            event.setPaymentCode(paymentCode);
-            event.setProviderOccurredAt(transactionDate);
-            event.setProviderOccurredAtUtc(providerOccurredAtUtc);
-            if (event.getReceivedAtUtc() == null) {
-                event.setReceivedAtUtc(Instant.now());
-            }
         } else {
             event = PaymentProviderEvent.builder()
                     .provider(PaymentProvider.SEPAY)
@@ -685,7 +673,7 @@ public class SePayService {
                     .providerOccurredAt(transactionDate)
                     .providerOccurredAtUtc(providerOccurredAtUtc)
                     .receivedAtUtc(Instant.now())
-                    .message("Đã nhận sự kiện từ " + source)
+                    .message(receiptMessage(source, transferType, paymentCode, content))
                     .build();
         }
 
@@ -698,15 +686,20 @@ public class SePayService {
         String racedOutcome = existingEventOutcome(event);
         if (racedOutcome != null) return racedOutcome;
 
-        if (providerOccurredAtUtc == null) {
-            markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Timestamp provider không hợp lệ; cần đối soát thủ công", null);
-            return "invalid_provider_time_review_required";
-        }
+        return processClaim(providerEventService.startProcessing(event), payloadHash, content, gateway, source);
+    }
 
-        var retry = new RetryOnRollback(event.getId());
+    @Transactional(rollbackFor = Exception.class)
+    public void recoverInterrupted(PaymentProviderEvent snapshot) {
+        processClaim(snapshot, null, null, null, "sepay_recovery");
+    }
+
+    private String processClaim(PaymentProviderEvent event, String payloadHash, String content,
+                                String gateway, String source) {
+        if (event == null) return "processing_in_progress";
+        int attempt = event.getProcessingAttempts();
+        var retry = new RetryOnRollback(event.getId(), attempt);
         try {
-            event = providerEventService.startProcessing(event);
             if (TransactionSynchronizationManager.isSynchronizationActive()) {
                 TransactionSynchronizationManager.registerSynchronization(retry);
             }
@@ -716,15 +709,34 @@ public class SePayService {
             // Detach it and lock a fresh managed instance so the terminal event
             // update commits atomically with payment/refund side effects.
             event = reloadProcessingEvent(event);
-            if (event.getStatus() != PaymentProviderEventStatus.PROCESSING) {
+            if (event.getStatus() != PaymentProviderEventStatus.PROCESSING
+                    || event.getProcessingAttempts() != attempt) {
                 String outcome = existingEventOutcome(event);
-                if (outcome != null) return outcome;
+                return outcome != null ? outcome : "retry_scheduled";
             }
-
+            // Re-read amounts and identity under the same lock as all financial writes.
+            // Never merge an altered redelivery into a durable receipt.
+            Long receivedAmount = event.getAmount();
+            String transferType = event.getTransferType();
+            String paymentCode = event.getPaymentCode();
+            String transactionDate = event.getProviderOccurredAt();
+            String providerTransactionId = event.getProviderTxnId();
+            String durableReference = event.getProviderReference();
+            if (payloadHash == null || !payloadHash.equals(event.getPayloadHash())) {
+                gateway = null;
+                content = "out".equalsIgnoreCase(transferType) ? debitMemo(event) : null;
+            }
             if (receivedAmount == null || receivedAmount <= 0L) {
                 markEvent(event, PaymentProviderEventStatus.IGNORED,
                         "Số tiền giao dịch SePay không hợp lệ", null);
                 return "ignored_invalid_amount";
+            }
+            if (event.getProviderOccurredAtUtc() == null || !hasText(event.getMerchantAccountId())
+                    || !event.getMerchantAccountId().equals(configuredMerchantAccountId())
+                    || (event.getProcessingAttempts() != null && event.getProcessingAttempts() > 5)) {
+                markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                        "Cần kiểm tra thời điểm, tài khoản nhận hoặc số lần thử lại của giao dịch", null);
+                return "payment_review_required";
             }
             if ("out".equalsIgnoreCase(value(transferType))) {
                 return applyOutgoingToRefund(event, content, receivedAmount);
@@ -769,7 +781,7 @@ public class SePayService {
         } catch (RuntimeException failure) {
             retry.cause = failure;
             if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-                providerEventService.markRetryable(event.getId(), failure);
+                providerEventService.markRetryable(event.getId(), attempt, failure);
             }
             throw failure;
         }
@@ -781,14 +793,17 @@ public class SePayService {
         private final String eventId;
         private RuntimeException cause;
 
-        private RetryOnRollback(String eventId) {
+        private final int attempt;
+
+        private RetryOnRollback(String eventId, int attempt) {
+            this.attempt = attempt;
             this.eventId = eventId;
         }
 
         @Override
         public void afterCompletion(int status) {
             if (status == STATUS_ROLLED_BACK) {
-                providerEventService.markRetryable(eventId, cause != null ? cause :
+                providerEventService.markRetryable(eventId, attempt, cause != null ? cause :
                         new IllegalStateException("Giao dịch ghi nhận sự kiện đã bị hủy khi lưu"));
             }
         }
@@ -842,6 +857,35 @@ public class SePayService {
                         r.isVoidedByRestoration() ? "Giao dịch tiền ra đến sau khi khôi phục. Cần đối soát khoản " + code : reason,
                         null, null, java.util.Map.of("amount", amount, "refundCode", code),
                         null, "refund-debit-review:" + event.getId()));
+    }
+
+    // Keep paymentCode equal to the bare RF code: the refund pause and correction
+    // checks (including older apps) query it even before the debit is processed.
+    // The initial receipt message lives until markEvent. Persist only the signed
+    // revision, never the bank memo or the recipient's account.
+    private static final String DEBIT_RECEIPT = "SEPAY_DEBIT_V1 ";
+
+    private String receiptMessage(String source, String direction, String code, String memo) {
+        if ("out".equalsIgnoreCase(direction) && hasText(code)) {
+            var matcher = Pattern.compile("(?i)(?<![A-Z0-9])" + Pattern.quote(code)
+                    + "[^A-Z0-9]*(TK[0-9]{1,19})(?![A-Z0-9])").matcher(value(memo));
+            if (matcher.find()) {
+                return DEBIT_RECEIPT + code + " " + matcher.group(1).toUpperCase(Locale.ROOT);
+            }
+        }
+        return "Đã nhận sự kiện từ " + source;
+    }
+
+    private String debitMemo(PaymentProviderEvent receipt) {
+        String code = receipt.getPaymentCode();
+        String message = value(receipt.getMessage());
+        String prefix = DEBIT_RECEIPT + code + " ";
+        if (hasText(code) && message.startsWith(prefix) && message.substring(prefix.length()).matches("TK[0-9]{1,19}")) {
+            return message.substring(DEBIT_RECEIPT.length());
+        }
+        // Old receipts without a revision must go through the normal manual
+        // review guard when a recipient was corrected. Never infer the revision.
+        return code;
     }
 
     private LinkedHashSet<String> resolveRefundCodes(String content) {

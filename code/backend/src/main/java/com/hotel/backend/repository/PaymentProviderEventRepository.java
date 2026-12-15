@@ -21,6 +21,18 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
     @Query("SELECT event FROM PaymentProviderEvent event WHERE event.id = :id")
     Optional<PaymentProviderEvent> findByIdForUpdate(@Param("id") String id);
 
+    // PostgreSQL must skip a live handler's row lock, even after its lease deadline.
+    @Query(value = """
+            SELECT * FROM payment_provider_events
+            WHERE provider = 'SEPAY' AND (
+              (status IN ('RECEIVED', 'PROCESSING') AND
+                 coalesce(last_attempt_at_utc, received_at_utc, :cutoff) <= :cutoff)
+              OR (status = 'FAILED_RETRYABLE' AND coalesce(next_retry_at_utc, :now) <= :now))
+            ORDER BY coalesce(next_retry_at_utc, last_attempt_at_utc, received_at_utc), id
+            LIMIT 1 FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    Optional<PaymentProviderEvent> lockNextInterrupted(@Param("cutoff") Instant cutoff, @Param("now") Instant now);
+
     Optional<PaymentProviderEvent> findByProviderAndDedupKey(
             PaymentProvider provider,
             String dedupKey);
