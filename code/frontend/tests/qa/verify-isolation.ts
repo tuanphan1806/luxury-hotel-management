@@ -1,16 +1,18 @@
+import { qaProject } from './require-isolation';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 
 export default function verifyIsolation() {
+  const project = qaProject();
   const [backend, database] = JSON.parse(execFileSync('docker', [
-    'inspect', 'hotel-isolated-qa-backend-1', 'hotel-isolated-qa-postgres-1',
+    'inspect', `${project}-backend-1`, `${project}-postgres-1`,
   ], { encoding: 'utf8' }));
   for (const container of [backend, database]) {
-    assert.equal(container.Config.Labels['com.docker.compose.project'], 'hotel-isolated-qa');
+    assert.equal(container.Config.Labels['com.docker.compose.project'], project);
     assert.equal(container.State.Health.Status, 'healthy');
-    assert.deepEqual(Object.keys(container.NetworkSettings.Networks), ['hotel-isolated-qa_qa']);
+    assert.deepEqual(Object.keys(container.NetworkSettings.Networks), [`${project}_qa`]);
   }
-  const [network] = JSON.parse(execFileSync('docker', ['network', 'inspect', 'hotel-isolated-qa_qa'], { encoding: 'utf8' }));
+  const [network] = JSON.parse(execFileSync('docker', ['network', 'inspect', `${project}_qa`], { encoding: 'utf8' }));
   assert.equal(network.Internal, true, 'QA backend must not reach real providers');
   const env = Object.fromEntries(backend.Config.Env.map((entry: string) => {
     const index = entry.indexOf('=');
@@ -25,13 +27,13 @@ export default function verifyIsolation() {
   assert.equal(env.VERIFICATION_SENDGRID_API_KEY, '');
   assert.equal(env.APP_UPLOAD_STORAGE, 'local');
   assert.equal(env.PRICING_ENGINE_V2_REQUIRE_QUOTE, 'true');
-  assert.equal(database.Mounts.find((mount: { Destination: string }) => mount.Destination === '/var/lib/postgresql/data')?.Name, 'hotel-isolated-qa_qa-data');
+  assert.equal(database.Mounts.find((mount: { Destination: string }) => mount.Destination === '/var/lib/postgresql/data')?.Name, `${project}_qa-data`);
   assert.deepEqual(backend.HostConfig.PortBindings, {});
-  const [proxy] = JSON.parse(execFileSync('docker', ['inspect', 'hotel-isolated-qa-proxy-1'], { encoding: 'utf8' }));
-  assert.equal(proxy.Config.Labels['com.docker.compose.project'], 'hotel-isolated-qa');
+  const [proxy] = JSON.parse(execFileSync('docker', ['inspect', `${project}-proxy-1`], { encoding: 'utf8' }));
+  assert.equal(proxy.Config.Labels['com.docker.compose.project'], project);
   assert.deepEqual(proxy.HostConfig.PortBindings['8080/tcp'], [{ HostIp: '127.0.0.1', HostPort: '19080' }]);
   // Bind SQL fixtures to the inspected container, even if its name is reused later.
   assert.match(database.Id, /^[0-9a-f]{64}$/);
   process.env.E2E_QA_POSTGRES_ID = database.Id;
-  process.env.E2E_ISOLATION_VERIFIED = 'hotel-isolated-qa';
+  process.env.E2E_ISOLATION_VERIFIED = project;
 }

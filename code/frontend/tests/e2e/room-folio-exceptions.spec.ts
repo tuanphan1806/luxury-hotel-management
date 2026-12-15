@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { expect, test, type APIRequestContext } from "@playwright/test";
-import { requireIsolation } from "../qa/require-isolation";
+import { requireIsolation, verifiedQaPostgres } from "../qa/require-isolation";
 import { createFolioStay, qaData, type QaRoom } from "../qa/room-folio-stay";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
@@ -67,7 +67,7 @@ function legacyTerms(stay: number, hours: number, price: number, tax: number, di
   requireIsolation();
   const terms = {stay, hours, price, tax, discount, fee};
   for (const value of Object.values(terms)) expect(Number.isSafeInteger(value) && value >= 0).toBe(true);
-  execFileSync("docker", ["exec", "-i", "hotel-isolated-qa-postgres-1", "psql", "-X", "-U", "hotel_qa", "-d", "hotel_qa", "-v", "ON_ERROR_STOP=1",
+  execFileSync("docker", ["exec", "-i", verifiedQaPostgres(), "psql", "-X", "-U", "hotel_qa", "-d", "hotel_qa", "-v", "ON_ERROR_STOP=1",
     ...Object.entries(terms).flatMap(([key, value]) => ["-v", key + "=" + value])], {input: `
     BEGIN;
     UPDATE reservation_room_types SET room_price=:price, subtotal=:price * quantity WHERE reservation_id=:stay;
