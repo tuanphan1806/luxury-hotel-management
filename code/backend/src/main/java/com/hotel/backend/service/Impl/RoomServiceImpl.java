@@ -99,6 +99,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(room, ReservationAuditAction.ROOM_UPDATED,
                 "Cập nhật thông tin phòng", oldValue, RoomViewMapper.auditSnapshot(room), null);
         log.info("Update room successfully roomId={}", id);
+        roomRepository.flush();
         return RoomResponse.from(room);
     }
 
@@ -352,6 +353,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Bắt đầu bảo trì phòng", oldValue, RoomViewMapper.auditSnapshot(saved),
                 Map.of("operation", "START_MAINTENANCE", "reason", request.getReason().trim()));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 
@@ -367,6 +369,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Cập nhật tiến độ bảo trì", null, null,
                 Map.of("operation", "MAINTENANCE_LOG_ADDED", "note", note.trim()));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 
@@ -388,6 +391,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Hoàn tất bảo trì phòng", oldValue, RoomViewMapper.auditSnapshot(saved),
                 Map.of("operation", "COMPLETE_MAINTENANCE"));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 

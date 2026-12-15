@@ -56,3 +56,18 @@ test('lost transfer response is replayable and extension is applied only once',a
   await qaData(await a.patch('/api/reservations/check-out/'+s.id,{}));
   for(const r of [source,target]) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN',{}));
 });
+
+test('room maintenance returns the version used for the next cleaning action',async({request})=>{
+  const a=await desk(request);
+  const [room]=await a.rooms();
+  const path='/api/rooms/'+room.id;
+  type Versioned=QaRoom & {version:number};
+  const started=await qaData<Versioned>(await a.patch(path+'/maintenance/start',{
+    reason:'QA bảo trì',expectedCompletedDate:new Date(Date.now()+86400000).toISOString().slice(0,10)}));
+  expect.soft(started.version).toBe((await a.read<Versioned>(path)).version);
+  const completed=await qaData<Versioned>(await a.patch(path+'/maintenance/complete',{}));
+  expect.soft(completed.version).toBe((await a.read<Versioned>(path)).version);
+  const clean=await a.patch(path+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+completed.version,{});
+  expect(clean.status()).toBe(200);
+  expect((await a.read<Versioned>(path)).cleaningStatus).toBe('CLEAN');
+});
