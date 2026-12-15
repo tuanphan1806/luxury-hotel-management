@@ -8,15 +8,26 @@ let deskOperator: string | null = null;
 let operatorChanged = false;
 let sessionGeneration = 0;
 
+function rotationDeadline(value?: number): number {
+  const key = 'hotel:rotating-until';
+  try {
+    if (value === 0) window.localStorage.removeItem(key);
+    else if (value) window.localStorage.setItem(key, String(value));
+    else return Number(window.localStorage.getItem(key)) || 0;
+  } catch {
+    // Private browsing can disable storage. Web Locks still serialize live requests.
+  }
+  return 0;
+}
+
 // Staff sessions have a single rotating HttpOnly cookie shared by all tabs.
 // Keep the first authenticated retry inside the lock. Never persist or broadcast bearer tokens.
 export async function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
-  if (typeof navigator === 'undefined' || !navigator.locks) return action();
+  if (typeof window === 'undefined' || typeof navigator === 'undefined' || !navigator.locks) return action();
   return await navigator.locks.request('hotel:session', async () => {
     // A navigation releases Web Locks before a keepalive response installs its cookie.
     // Only wait for an interrupted rotation, never for an ordinary page transition.
-    const key = 'hotel:rotating-until';
-    const remaining = Math.min(3000, Number(localStorage.getItem(key)) - Date.now());
+    const remaining = Math.min(3000, rotationDeadline() - Date.now());
     if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
     return action();
   });
@@ -244,9 +255,8 @@ const canRefreshAfterUnauthorized = (error: AxiosError) => {
 };
 
 const refreshAccessToken = async (generation: number) => {
-  const key = 'hotel:rotating-until';
-  const storage = typeof window !== 'undefined' && navigator.locks ? window.localStorage : null;
-  storage?.setItem(key, String(Date.now() + 3000));
+  const coordinated = typeof window !== 'undefined' && !!navigator.locks;
+  if (coordinated) rotationDeadline(Date.now() + 3000);
   const response = await axios.post(
     `${API_BASE_URL}/auth/refresh-token`,
     null,
@@ -255,7 +265,7 @@ const refreshAccessToken = async (generation: number) => {
       adapter: 'fetch',
       fetchOptions: { keepalive: true },
     }
-  ).finally(() => storage?.removeItem(key));
+  ).finally(() => { if (coordinated) rotationDeadline(0); });
   if (generation !== sessionGeneration) throw new OperatorChangedError();
 
   const nextAccessToken = response.data?.accessToken;

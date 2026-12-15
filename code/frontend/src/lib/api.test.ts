@@ -7,6 +7,8 @@ import {
   getApiErrorMessage,
   getApiValidationErrors,
   invalidateGetCache,
+  watchAccountChange,
+  withSessionLock,
 } from './api';
 
 const axiosError = (status: number, data: unknown, configUrl = '/api/test') => {
@@ -292,5 +294,48 @@ describe('authentication response interceptor', () => {
       password: 'wrong',
     })).rejects.toMatchObject({ response: { status: 401 } });
     expect(refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe('session coordination in the browser and on the server', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    authSession.clear();
+  });
+
+  it('does not use a server-side lock or storage when window is absent', async () => {
+    const request = vi.fn();
+    vi.stubGlobal('navigator', { locks: { request } });
+    await expect(withSessionLock(async () => 'no browser')).resolves.toBe('no browser');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('still serializes rotations when browser storage is unavailable', async () => {
+    const request = vi.fn((_name, run) => run());
+    vi.stubGlobal('navigator', { locks: { request } });
+    vi.stubGlobal('window', { get localStorage() { throw new Error('storage blocked'); } });
+    await expect(withSessionLock(async () => 'locked')).resolves.toBe('locked');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('retires the old profile on a different login but ignores unrelated or cosmetic changes', async () => {
+    const storage = {};
+    const fake = new EventTarget();
+    vi.stubGlobal('window', Object.assign(fake, {localStorage:storage}));
+    const retired=vi.fn();
+    const dispose=watchAccountChange(retired);
+    const signal=(key:string,oldValue:string,newValue:string) => {
+      fake.dispatchEvent(Object.assign(new Event('storage'),{key,oldValue,newValue,storageArea:storage}));
+    };
+    const first=JSON.stringify({username:'cashier'});
+    signal('user',first,JSON.stringify({username:'cashier',fullName:'Renamed'}));
+    signal('other',first,'{}');
+    expect(retired).not.toHaveBeenCalled();
+    signal('user',first,JSON.stringify({username:'admin'}));
+    expect(retired).toHaveBeenCalledTimes(1);
+    await expect(apiClient.get('/api/user/me')).rejects.toThrow('Tài khoản đã đổi');
+    dispose();
+    signal('user',first,'{}');
+    expect(retired).toHaveBeenCalledTimes(1);
   });
 });
