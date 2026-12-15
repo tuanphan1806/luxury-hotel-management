@@ -810,6 +810,7 @@ export default function ReservationsManagement() {
   const [finalPayment, setFinalPayment] = useState<FinalPayment | null>(null);
   const [isChargeBreakdownOpen, setIsChargeBreakdownOpen] = useState(false);
   const [cashierShiftRequired, setCashierShiftRequired] = useState(false);
+  const [cashNotice, setCashNotice] = useState<{ message: string; success?: boolean } | null>(null);
   const [checkInDrafts, setCheckInDrafts] = useState<CheckInRoomDraft[]>([]);
   const checkInRequest = useRef(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -1852,6 +1853,7 @@ export default function ReservationsManagement() {
 
   const openFinalPayment = useCallback(async (reservation: ReservationItem, editFee = false) => {
     setSelectedReservation(reservation);
+    setCashNotice(null);
     setCashierShiftRequired(false);
     setCheckInDrafts([]);
     setAvailableRooms([]);
@@ -1939,6 +1941,7 @@ export default function ReservationsManagement() {
       || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id || finalPayment.remainingAmount <= 0) return;
     const operationScope = ["payment", operatorScope, selectedReservation.id, "CASH_FINAL",
       finalPayment.paymentRevision, finalPayment.remainingAmount].join(":");
+    setCashNotice(null);
     setIsActionLoading(true);
     try {
       // ApiResponse omits a null data field when the operator has no active drawer.
@@ -1946,14 +1949,14 @@ export default function ReservationsManagement() {
         success: boolean; data?: { id: number; status: string } | null;
       }>("/api/accounting/cashier-shifts/current");
       if (current?.success !== true) {
-        showToast(localize("Không thể xác minh ca thu ngân. Hãy kiểm tra lại.", "Unable to verify the cashier shift."), "error");
+        setCashNotice({ message: localize("Không thể xác minh ca thu ngân. Hãy kiểm tra lại.", "Unable to verify the cashier shift.") });
         return;
       }
       const shift = current.data;
       if ((!shift && !isAdmin) || (shift && shift.status !== "OPEN")) {
         setCashierShiftRequired(true);
-        showToast(localize("Cần mở ca thu ngân của chính bạn trước khi nhận tiền mặt.",
-          "Open your own cashier shift before collecting cash."), "error");
+        setCashNotice({ message: localize("Cần mở ca thu ngân của chính bạn trước khi nhận tiền mặt.",
+          "Open your own cashier shift before collecting cash.") });
         return;
       }
       setCashierShiftRequired(false);
@@ -1975,20 +1978,23 @@ export default function ReservationsManagement() {
       if (receipt?.transactionId && receipt.status === "SUCCESS" && !receipt.replayed
         && receipt.acceptedAmount === finalPayment.remainingAmount
         && latest?.acceptedAmount === finalPayment.paidAmount + receipt.acceptedAmount) {
-        showToast("Đã ghi nhận thanh toán tiền mặt", "success");
+        setCashNotice({ success: true, message: "Đã ghi nhận thanh toán tiền mặt" });
+      } else if (latest) {
+        setCashNotice({ message: "Hãy đối chiếu giao dịch đã ghi nhận trước khi thu tiếp." });
       } else {
-        showToast("Hãy đối chiếu giao dịch đã ghi nhận trước khi thu tiếp.", "info");
+        showToast("Chưa tải được số dư mới. Kiểm tra giao dịch trước khi thu tiếp.", "info");
       }
     } catch (error: unknown) {
-      if (getApiErrorCode(error) === 5090) setCashierShiftRequired(true);
-      else {
+      const message = getApiErrorMessage(error, "Chưa rõ kết quả. Kiểm tra giao dịch trước khi nhận tiền.");
+      if (getApiErrorCode(error) === 5090) {
+        setCashierShiftRequired(true);
+        setCashNotice({ message });
+      } else {
         const latest = await openFinalPayment(selectedReservation);
-        if (latest && latest.acceptedAmount > finalPayment.paidAmount) {
-          showToast("Số tiền đã thu vừa được cập nhật. Hãy đối chiếu trước khi thu tiếp.", "info");
-          return;
-        }
+        if (!latest) showToast(message, "error");
+        else setCashNotice({ message: latest.acceptedAmount > finalPayment.paidAmount
+          ? "Số tiền đã thu vừa được cập nhật. Hãy đối chiếu trước khi thu tiếp." : message });
       }
-      showToast(getApiErrorMessage(error, "Chưa rõ kết quả. Kiểm tra giao dịch trước khi nhận tiền."), "error");
     } finally {
       setIsActionLoading(false);
     }
@@ -3791,6 +3797,11 @@ export default function ReservationsManagement() {
 
       {selectedReservation && finalPayment && !departureTarget && (
         <ViewportModal open onClose={closeReservationModal} labelledBy="checkout-reconciliation-title" busy={isActionLoading} panelClassName="max-w-3xl" testId="checkout-modal">
+          {cashNotice && <p role={cashNotice.success ? "status" : "alert"}
+            className={`shrink-0 border-b px-5 py-3 text-sm font-semibold ${cashNotice.success
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-300 bg-amber-50 text-amber-950"}`}>
+            {cashNotice.message}
+          </p>}
           <section className="lux-scrollbar relative min-h-0 flex-1 overflow-y-auto">
             <button
               type="button"

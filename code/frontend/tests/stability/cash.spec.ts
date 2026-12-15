@@ -63,7 +63,13 @@ test('P1-01 old tab reloads the quote and reconciles a lost cash response withou
   const res = await stale;
   expect(res.request().postDataJSON().expectedAmount).toBe(amount);
   expect(res.status()).toBe(400);
-  await expect(page.getByText(/Số cần thu đã thay đổi/)).toBeVisible();
+  const changed = page.getByRole('dialog').getByRole('alert').filter({ hasText: 'Số cần thu đã thay đổi' });
+  await expect(changed).toBeVisible();
+  await expect(changed).toBeInViewport({ ratio: 1 });
+  expect(await changed.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  })).toBe(true);
   await expect(page.getByText(/Còn thiếu tiền/).last()).toContainText((amount + 25000).toLocaleString('vi-VN'));
   await page.screenshot({ path: info.outputPath('stale.png') });
   expect((await s.balance()).acceptedAmount).toBe(0);
@@ -75,6 +81,7 @@ test('P1-01 old tab reloads the quote and reconciles a lost cash response withou
   });
   await cash.click();
   await expect(page.getByRole('button', { name: 'Hoàn tất trả phòng' })).toBeVisible();
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Hãy đối chiếu trước khi thu tiếp');
   expect(accepted).toBe(amount + 25000);
   await page.reload();
   await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
