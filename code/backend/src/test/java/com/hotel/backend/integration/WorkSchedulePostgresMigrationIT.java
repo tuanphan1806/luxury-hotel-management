@@ -91,12 +91,14 @@ class WorkSchedulePostgresMigrationIT {
                 INSERT INTO payment_refunds(id,refund_code,provider,channel,status,amount,requested_amount,request_id,
                     payout_started_at,payout_started_by,cash_claim_user_id,cash_claim_shift_id,provider_event_id)
                 SELECT 'qr-'||i,'RF'||lpad(i::text,16,'0'),'CASH','CASH_AT_COUNTER','REQUESTED',35000,35000,'req-'||i,
-                       now(),'desk'||i,i,i,'qa-'||i FROM generate_series(90001,90100) i;
+                       now(),'desk'||i,i,CASE WHEN i=90001 THEN i END,'qa-'||i FROM generate_series(90001,90100) i;
                 CREATE FUNCTION qa_bad_drawer() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN IF NEW.id=90102 THEN RAISE EXCEPTION 'QA drawer unavailable' USING ERRCODE='23514'; END IF;
                     RETURN NEW; END; $$;
                 CREATE TRIGGER qa_bad_drawer BEFORE UPDATE ON cashier_shifts FOR EACH ROW EXECUTE FUNCTION qa_bad_drawer()
                 """);
+        // Only the first has a shift claim. The other 99 legacy user claims
+        // plus the missing drawer occupy the first 100 candidates after SQL filtering.
         assertEquals(100, schedules.autoCloseForgottenAssignments(30));
         assertEquals(3, schedules.autoCloseForgottenAssignments(30));
         assertEquals(0, schedules.autoCloseForgottenAssignments(30));
