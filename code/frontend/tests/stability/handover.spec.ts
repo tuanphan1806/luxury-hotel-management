@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
+import { checkHandoverLedger } from './cash-ledger';
 import { qaData } from '../qa/room-folio-stay';
 import { cashier, desk, openDesk, prepareRefund, stay, type Refund } from './settlement';
 
@@ -41,6 +42,7 @@ test('P1-03 only one cashier can claim, release requires verified non-payment, o
     expect(await s.read('/api/accounting/cashier-shifts/' + op.close.shiftId))
       .toMatchObject({ expectedCashAmount: op === a ? s.paid - 35000 : 0, cashRefundAmount: op === a ? 35000 : 0 });
   }
+  checkHandoverLedger(s.booking.id, s.refund.refundId, a.close.shiftId, s.paid, 35000, true);
 });
 
 test('P1-03 a lost payout response allows receipt recovery without another cash handover', async ({ page, request }, info) => {
@@ -83,4 +85,38 @@ test('P1-03 a lost payout response allows receipt recovery without another cash 
   await a.close(renewed.token);
   expect(await s.read('/api/accounting/cashier-shifts/' + a.close.shiftId))
     .toMatchObject({ expectedCashAmount: s.paid - 45000, cashRefundAmount: 45000 });
+  checkHandoverLedger(s.booking.id, s.refund.refundId, a.close.shiftId, s.paid, 45000, false);
+});
+
+test('P1-03 admin sees the current cashier, verifies non-payment and returns a claim to the queue', async ({ page, request }, info) => {
+  const booking = await stay(request);
+  const a = await cashier(request, booking);
+  const s = await prepareRefund(booking, 25000, a.post);
+  const old = await a.begin(s.refund);
+  await openDesk(page, s.url, { username: 'admin', password: '123456' });
+  const row = page.getByRole('article').filter({ hasText: s.booking.reservationCode })
+    .filter({ has: page.getByRole('button', { name: /^(Đã có người xử lý|Nhận xử lý hoàn tiền)$/ }) });
+  await expect(row.getByRole('button', { name: 'Đã có người xử lý' })).toBeDisabled();
+  await expect(row).toContainText(a.user.username);
+  await row.getByText('Bàn giao khoản hoàn', { exact: true }).click();
+  await expect(row).toContainText('Nếu chưa rõ khách đã nhận tiền hay chưa, hãy dừng tại đây');
+  const queue = row.getByRole('button', { name: 'Đưa về hàng chờ hoàn tiền' });
+  await queue.click();
+  await expect(row.locator('textarea:invalid')).toHaveCount(1);
+  await row.getByLabel('Căn cứ bàn giao').fill('Đã kiểm quỹ và đối chiếu khách chưa nhận tiền QA');
+  await row.getByRole('checkbox').check();
+  await row.screenshot({ path: info.outputPath('handover.png') });
+  await queue.click();
+  await expect(row.getByRole('button', { name: 'Nhận xử lý hoàn tiền' })).toBeEnabled();
+  const fresh = (await a.read<Refund[]>('/api/payments/refunds/pending')).find(r => r.refundId === old.refundId)!;
+  expect(fresh.refundVersion).toBeGreaterThan(old.refundVersion);
+  const newer = await a.begin(fresh);
+  expect((await a.complete(old)).status()).toBe(409);
+  expect(await qaData<Refund>(await a.complete(newer))).toMatchObject({ status: 'SUCCEEDED', amount: 25000 });
+  await a.close();
+  const admin = await desk(request);
+  await qaData(await admin.patch(s.checkout, {}));
+  expect(await admin.read('/api/reservations/' + s.booking.id + '/invoice'))
+    .toMatchObject({ grossPaidAmount: s.paid, completedRefundAmount: 25000, balanceAmount: 0, netPaidAmount: s.paid - 25000 });
+  checkHandoverLedger(s.booking.id, s.refund.refundId, a.close.shiftId, s.paid, 25000, true);
 });
