@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation } from '../qa/require-isolation';
-import { openStaffShift } from '../qa/staff-shift';
+import { createShiftStaff, openStaffShift } from '../qa/staff-shift';
 
 const QA_API = process.env.E2E_QA_API || "http://localhost:18080";
 const DEMO_PASSWORD = "123456";
@@ -68,9 +68,9 @@ function localDateTimeHoursFromNow(hours: number) {
   return parts.replace(" ", "T");
 }
 
-async function login(request: APIRequestContext, username: string) {
+async function login(request: APIRequestContext, username: string, password = DEMO_PASSWORD) {
   const response = await request.post(qaUrl("/auth/login"), {
-    data: { username, password: DEMO_PASSWORD },
+    data: { username, password },
   });
   expect(response.status()).toBe(200);
   const payload = await response.json() as { accessToken?: string };
@@ -87,11 +87,13 @@ test.describe("isolated runtime reservation and cash settlement", () => {
   });
 
   test("walk-in is atomic, fees replace instead of accumulate, payment and checkout are idempotent", async ({ request }) => {
-    const staffToken = await login(request, "staff1");
     const adminToken = await login(request, "admin");
+    const cashier = await createShiftStaff(request, adminToken);
+    const staffToken = await login(request, cashier.username, cashier.password);
     const staffHeaders = { Authorization: `Bearer ${staffToken}` };
     const adminHeaders = { Authorization: `Bearer ${adminToken}` };
     const closeStaffShift = await openStaffShift(request, adminToken, staffToken);
+    try {
 
     const roomsResponse = await request.get(
       qaUrl("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN"),
@@ -349,6 +351,8 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     });
     expect(leave.status(), await leave.text()).toBe(200);
     await setCleaning("CLEAN");
-    await closeStaffShift();
+    } finally {
+      await closeStaffShift();
+    }
   });
 });

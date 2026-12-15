@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { requireIsolation } from "../qa/require-isolation";
-import { openStaffShift } from "../qa/staff-shift";
+import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { settleThroughSignedWebhook } from "../qa/sepay-fixture";
 import { createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
 
@@ -22,28 +22,27 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   });
   const desktop = { width: 1440, height: 1040 };
   await page.setViewportSize(desktop);
+  const { accessToken: admin } = await json<{ accessToken: string }>(await request.post(api + "/auth/login", { data: { username: "admin", password: "123456" } }));
+  const cashier = await createShiftStaff(request, admin);
   await page.goto("/login");
   await expect(page.getByText("Đang kiểm tra phương thức đăng nhập...", { exact: true })).toBeHidden({ timeout: 30_000 });
-  await page.locator("#login-email").fill("staff2");
-  await page.locator("#login-password").fill("123456");
+  await page.locator("#login-email").fill(cashier.username);
+  await page.locator("#login-password").fill(cashier.password);
   const loggedIn = page.waitForResponse(r => r.request().method() === "POST" && r.url().includes("/auth/login"));
   await page.getByRole("button", { name: "Đăng nhập", exact: true }).click();
   const staff = (await (await loggedIn).json()).accessToken as string;
-  const { accessToken: admin } = await json<{ accessToken: string }>(await request.post(api + "/auth/login", { data: { username: "admin", password: "123456" } }));
   const closeShift = await openStaffShift(request, admin, staff);
   const headers = { Authorization: "Bearer " + staff };
-  // Full-page navigation rotates this synthetic operator's device session. Reuse its current access token.
-  page.on("request", req => {
-    if (req.url().startsWith("http://localhost:13000/backend_proxy/api/")) {
-      const current = req.headers().authorization;
-      if (current?.startsWith("Bearer ")) headers.Authorization = current;
-    }
-  });
-  page.on("response", async response => {
-    if (response.url() !== "http://localhost:13000/backend_proxy/auth/refresh-token" || !response.ok()) return;
-    const refreshed = await response.json();
-    if (typeof refreshed.accessToken === "string") headers.Authorization = "Bearer " + refreshed.accessToken;
-  });
+  const openReservation = async (code: string) => {
+    const profile = page.waitForResponse(response => response.url().endsWith("/api/user/me") && response.ok());
+    await page.goto("/dashboard/reservations?reservationCode=" + code);
+    const restored = await profile;
+    expect((await restored.json()).data.username).toBe(cashier.username);
+    const authorization = await restored.request().headerValue("authorization");
+    expect(authorization).toMatch(/^Bearer .+/);
+    headers.Authorization = authorization!;
+  };
+  try {
   const post = (path: string, data: unknown, key: string = randomUUID()) =>
     request.post(api + path, { data, headers: { ...headers, "Idempotency-Key": key } });
   const patch = (path: string, data: unknown) =>
@@ -104,7 +103,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await post("/api/payments/result/" + pending.transactionId + "/abandon", {})).status()).toBe(204);
 
-  await page.goto("/dashboard/reservations?reservationCode=" + unit.reservationCode);
+  await openReservation(unit.reservationCode);
   const individual = page.getByRole("button", { name: "Trả từng căn", exact: true });
   await expect(individual).toBeVisible({ timeout: 30_000 });
   await individual.scrollIntoViewIfNeeded();
@@ -181,7 +180,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await clean(roomA.id);
   const newStay = await create([roomA], "Khách nhận lại căn", 0);
   await page.getByRole("button", {name: "Đóng", exact: true}).click();
-  await page.goto("/dashboard/reservations?reservationCode=" + newStay.reservationCode);
+  await openReservation(newStay.reservationCode);
   await expect(page.getByRole("button", {name: "Đối soát & trả phòng", exact: true})).toBeVisible();
   await expect(individual).toHaveCount(0);
   const single = await get<Slots>(base(newStay) + "/room-departures");
@@ -198,7 +197,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(invoice.totalAmount - invoice.separatelySettledAmount).toBe(beforeFinal.outstandingAmount);
   expect(invoice.balanceAmount).toBe(0);
   expect(invoice.netPaidAmount).toBe(invoice.totalAmount);
-  await page.goto("/dashboard/reservations?reservationCode=" + unit.reservationCode);
+  await openReservation(unit.reservationCode);
   await page.getByRole("button", {name: "In hóa đơn", exact: true}).click();
   const docs = page.getByRole("combobox", {name: "Chứng từ cần in"});
   const fullInvoice = page.getByRole("dialog");
@@ -335,7 +334,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     let remainingIds = [...originalIds];
     const receipts: Folio[] = [];
     if (size === 7) {
-      await page.goto("/dashboard/reservations?reservationCode=" + group.reservationCode);
+      await openReservation(group.reservationCode);
       await page.getByRole("button", {name: "Trả từng căn", exact: true}).click();
       const panel = page.getByRole("dialog");
       const firstPair = [options.occupied[0], options.occupied[5]];
@@ -382,5 +381,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     expect(groupInvoice.netPaidAmount).toBe(groupInvoice.totalAmount);
     for (const room of chosen) await clean(room.id);
   }
-  await closeShift(headers.Authorization.slice("Bearer ".length));
+  } finally {
+    // Even a failed navigation may have rotated the cookie. Re-authenticate this test's own employee for cleanup.
+    const current = await json<{accessToken: string}>(await request.post(api + "/auth/login", {data: cashier}));
+    await closeShift(current.accessToken);
+  }
 });

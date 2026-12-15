@@ -1,3 +1,4 @@
+import { createShiftStaff } from "../qa/staff-shift";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { expect, test, type APIRequestContext } from "@playwright/test";
@@ -13,14 +14,15 @@ type Invoice = {totalAmount: number; balanceAmount: number; netPaidAmount: numbe
   completedRefundAmount: number; roomFolios: Folio[]; separatelySettledAmount: number;
   payments: {transactionId: string; receivedAmount?: number; amount: number}[]};
 
-async function desk(request: APIRequestContext, username = "admin") {
+async function desk(request: APIRequestContext, username = "admin", password = "123456") {
   requireIsolation();
   const api = process.env.E2E_QA_API!;
-  const login = await qaData<{accessToken: string}>(await request.post(api + "/auth/login", {data: {username, password: "123456"}}));
+  const login = await qaData<{accessToken: string}>(await request.post(api + "/auth/login", {data: {username, password}}));
   const headers = {Authorization: "Bearer " + login.accessToken};
   const write = (method: "POST" | "PATCH" | "PUT", path: string, data: unknown) =>
     request.fetch(api + path, {method, data, headers: {...headers, "Idempotency-Key": randomUUID()}});
   return {
+    token: login.accessToken,
     read: <T>(path: string) => request.get(api + path, {headers}).then(r => qaData<T>(r)),
     post: (path: string, data: unknown) => write("POST", path, data),
     patch: (path: string, data: unknown) => write("PATCH", path, data),
@@ -146,7 +148,8 @@ test("concurrent cash requests post once; closing a paid draft transfers its exa
   const d = await folioStay(request, "QA thu tiền đồng thời");
   const q = await d.quote(d.ids);
   const cash = d.tender(d.ids, q, "CASH");
-  const offDuty = await desk(request, "staff2");
+  const outside = await createShiftStaff(request, d.api.token);
+  const offDuty = await desk(request, outside.username, outside.password);
   const unpaidShift = await offDuty.post(d.folios + "/payments", cash);
   expect(unpaidShift.status()).toBe(409);
   expect((await d.options()).collection).toBeNull();
