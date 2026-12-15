@@ -519,7 +519,7 @@ public class ReservationServiceImpl implements ReservationService {
         Instant expiresAt = payment.getExpiresAtUtc() != null
                 ? payment.getExpiresAtUtc()
                 : payment.getExpiresAt().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant();
-        if ((createdAt != null && providerOccurredAt.isBefore(createdAt))
+        if ((createdAt != null && providerOccurredAt.isBefore(createdAt.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)))
                 || !providerOccurredAt.isBefore(expiresAt)) {
             return false;
         }
@@ -538,15 +538,20 @@ public class ReservationServiceImpl implements ReservationService {
                 return false;
             }
         }
-        List<RoomHold> holds = roomHoldRepository.findByReservationIdForUpdate(reservationId);
+        roomHoldRepository.findByReservationIdForUpdate(reservationId);
+        // A rejected recovery is committed alongside the refund. Validate every hold first.
         for (ReservationRoomType item : items) {
             RoomHold hold = item.getRoomHold();
-            if (hold == null) return false;
+            if (hold == null || (hold.getStatus() != HoldStatus.EXPIRED
+                    && hold.getStatus() != HoldStatus.ACTIVE && hold.getStatus() != HoldStatus.CONVERTED)) {
+                return false;
+            }
+        }
+        for (ReservationRoomType item : items) {
+            RoomHold hold = item.getRoomHold();
             if (hold.getStatus() == HoldStatus.EXPIRED || hold.getStatus() == HoldStatus.ACTIVE) {
                 hold.setStatus(HoldStatus.CONVERTED);
                 roomHoldRepository.save(hold);
-            } else if (hold.getStatus() != HoldStatus.CONVERTED) {
-                return false;
             }
         }
         reservation.setStatus(ReservationStatus.DRAFT);

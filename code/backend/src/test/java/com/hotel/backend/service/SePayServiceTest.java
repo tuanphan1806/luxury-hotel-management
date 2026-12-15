@@ -136,7 +136,7 @@ class SePayServiceTest {
                  org.mockito.Mockito.mock(org.springframework.context.ApplicationEventPublisher.class),
                  new SePayWebhookAuthenticator(config),
                  new SePayEventIdentity(config),
-                 financialJournalService, folioCollections);
+                 financialJournalService, folioCollections, mock(PaymentSessionExpiryService.class));
     }
 
     @Test
@@ -714,6 +714,35 @@ class SePayServiceTest {
                 any(String.class), any(PaymentProviderEvent.class),
                 any(String.class), eq("sepay_webhook"));
         verify(reservationService, never()).convertHoldsAfterPayment(any(Long.class));
+    }
+
+    @Test
+    void webhookReloadsTerminalEventWithoutChangingItOrPostingAgain() {
+        var saved = new PaymentProviderEvent();
+        saved.setId("event-9351");
+        saved.setStatus(PaymentProviderEventStatus.PROCESSED);
+        when(providerEventRepository.findByIdForUpdate("event-9351")).thenReturn(Optional.of(saved));
+        assertEquals("already_processed", sePayService.handleWebhook(webhookPayload(9351L, 50_000L)).get("message"));
+        assertEquals(PaymentProviderEventStatus.PROCESSED, saved.getStatus());
+        verify(transactionRepository, never()).findByTxnRef(any());
+        verify(providerEventRepository, never()).save(any());
+    }
+
+    @Test
+    void retryMarkerWaitsUntilFailedTransactionReleasesTheEvent() {
+        var failure = new IllegalStateException("QA temporary failure");
+        when(transactionRepository.findByTxnRef(PAYMENT_CODE)).thenThrow(failure);
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertThrows(IllegalStateException.class, () -> sePayService.handleWebhook(webhookPayload(9352L, 50_000L)));
+            verify(providerEventService, never()).markRetryable(any(), any());
+            for (var callback : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                callback.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            verify(providerEventService).markRetryable("event-9352", failure);
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     @Test

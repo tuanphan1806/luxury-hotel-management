@@ -39,6 +39,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -90,6 +92,7 @@ public class SePayService {
     private final SePayEventIdentity eventIdentity;
     private final FinancialJournalService financialJournalService;
     private final RoomFolioCollectionRepository folioCollections;
+    private final PaymentSessionExpiryService expiryService;
 
     public void validateCheckoutConfig() {
         validateQrConfig();
@@ -296,6 +299,7 @@ public class SePayService {
                     "Review event SePay chỉ được match với payment SePay");
         }
 
+        entityManager.detach(snapshot);
         reservationRepository.findByIdForUpdate(snapshot.getReservation().getId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         PaymentTransaction transaction = transactionRepository
@@ -393,18 +397,19 @@ public class SePayService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Event SePay chỉ được đối soát với payment SePay");
         }
-        if (!List.of(PaymentStatus.PENDING, PaymentStatus.CANCELLED, PaymentStatus.FAILED)
-                .contains(snapshot.getStatus())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Payment không còn ở trạng thái cho phép khôi phục; không được ghi đè giao dịch đã chốt");
-        }
-
+        entityManager.detach(snapshot);
         reservationRepository.findByIdForUpdate(snapshot.getReservation().getId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         PaymentTransaction transaction = transactionRepository
                 .findByIdForUpdate(snapshot.getId())
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy payment cần đối soát"));
+
+        if (!List.of(PaymentStatus.PENDING, PaymentStatus.CANCELLED, PaymentStatus.FAILED)
+                .contains(transaction.getStatus())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Payment không còn ở trạng thái cho phép khôi phục; không được ghi đè giao dịch đã chốt");
+        }
 
         String oldPaymentStatus = transaction.getStatus().name();
         String oldReservationStatus = transaction.getReservation().getStatus().name();
@@ -707,6 +712,10 @@ public class SePayService {
             // Detach it and lock a fresh managed instance so the terminal event
             // update commits atomically with payment/refund side effects.
             event = reloadProcessingEvent(event);
+            if (event.getStatus() != PaymentProviderEventStatus.PROCESSING) {
+                String outcome = existingEventOutcome(event);
+                if (outcome != null) return outcome;
+            }
 
             if (receivedAmount == null || receivedAmount <= 0L) {
                 markEvent(event, PaymentProviderEventStatus.IGNORED,
@@ -737,6 +746,7 @@ public class SePayService {
                 return "payment_review_required";
             }
 
+            entityManager.detach(transaction);
             reservationRepository.findByIdForUpdate(transaction.getReservation().getId())
                     .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
             transaction = transactionRepository.findByTxnRefForUpdate(transaction.getTxnRef())
@@ -753,9 +763,26 @@ public class SePayService {
                     transactionDate,
                     source);
         } catch (RuntimeException failure) {
-            providerEventService.markRetryable(event.getId(), failure);
+            markRetryableAfterRollback(event.getId(), failure);
             throw failure;
         }
+    }
+
+    private void markRetryableAfterRollback(String eventId, RuntimeException failure) {
+        // markRetryable uses REQUIRES_NEW. The outer transaction still holds
+        // the event row until rollback, so a synchronous call waits on itself.
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            providerEventService.markRetryable(eventId, failure);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_ROLLED_BACK) {
+                    providerEventService.markRetryable(eventId, failure);
+                }
+            }
+        });
     }
 
     private String applyOutgoingToRefund(
@@ -876,6 +903,12 @@ public class SePayService {
             return "additional_transfer_refund_pending";
         }
 
+        // Use the same expiry transition whether the job or the delayed webhook wins the lock.
+        if (transaction.getPurpose() == PaymentPurpose.DEPOSIT
+                && transaction.getStatus() == PaymentStatus.PENDING
+                && transaction.effectiveExpiryUtc() != null && !transaction.hasLiveExpiry()) {
+            expiryService.timeout(transaction.getId());
+        }
         long expected = transaction.getExpectedAmount() != null
                 ? transaction.getExpectedAmount() : transaction.getAmount();
         transaction.setExpectedAmount(expected);
@@ -892,7 +925,7 @@ public class SePayService {
         transaction.setPaidAtUtc(event.getProviderOccurredAtUtc() != null
                 ? event.getProviderOccurredAtUtc() : Instant.now());
 
-        boolean recoveredOnTime = transaction.getStatus() == PaymentStatus.CANCELLED
+        boolean recoveredOnTime = receivedAmount >= expected && transaction.getStatus() == PaymentStatus.CANCELLED
                 && (transaction.getPurpose() == PaymentPurpose.DEPOSIT ? reservationService.recoverOnTimeDepositPayment(
                 transaction.getReservation().getId(), transaction.getId(),
                 event.getProviderOccurredAtUtc()) : canResumeTimedOutSettlement(transaction, event.getProviderOccurredAtUtc()));
