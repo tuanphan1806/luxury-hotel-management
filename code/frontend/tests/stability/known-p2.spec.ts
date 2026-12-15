@@ -95,7 +95,7 @@ test('P2-03 successful partial refund must be described as paid on the invoice',
   await expect(invoice.getByText(/Đã hoàn một phần.*100[.,]000/)).toBeVisible();
 });
 
-test('P2-04 one-room A4 invoice must not start with a blank page', async ({ page, request }, info) => {
+test('P2-04 one-room A4 invoice must not contain a blank page', async ({ page, request }, info) => {
   const s = await stay(request);
   await s.cash();
   await s.close();
@@ -111,5 +111,6 @@ test('P2-04 one-room A4 invoice must not start with a blank page', async ({ page
   console.log({ pages: pages.length, content });
   expect(pages.length).toBeGreaterThan(0);
   expect(content[0]).toBe(true);
+  expect(content, 'Every printed invoice page should have content, including the last').not.toContain(false);
   expect(pages.length).toBeLessThanOrEqual(2);
 });
