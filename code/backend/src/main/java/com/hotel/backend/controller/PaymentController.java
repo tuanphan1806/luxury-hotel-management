@@ -99,8 +99,8 @@ public class PaymentController {
                 "PAYMENT_TRANSACTION",
                 () -> paymentService.createPayment(request, httpRequest, currentUser, guestToken),
                 PaymentResponse::getTransactionId,
-                transactionId -> paymentService.replayPaymentResponse(
-                        transactionId, currentUser, guestToken));
+                transactionId -> paymentService.replayOnlinePayment(
+                        request, transactionId, currentUser, guestToken));
         response.setPaymentUrl(frontendBaseUrl.replaceAll("/+$", "")
                 + "/booking/payment-result?transactionId=" + response.getTransactionId());
         return ResponseEntity.ok(response);

@@ -286,7 +286,7 @@ function PaymentResultContent() {
   const remainingAmount = typeof expectedAmount === "number" && typeof receivedAmount === "number"
     ? Math.max(0, expectedAmount - receivedAmount)
     : undefined;
-  const showSepayInstructions = isPending && provider === "SEPAY";
+  const showSepayInstructions = isPending && provider === "SEPAY" && Boolean(payment?.qrCodeUrl);
 
   const handleAbandonPayment = async () => {
     if (!transactionId || isAbandoning) return;
@@ -418,7 +418,10 @@ function PaymentResultContent() {
       : isRefundPending
         ? pendingRefundDescription
         : isPending
-          ? provider === "SEPAY"
+          ? provider === "SEPAY" && !showSepayInstructions
+            ? localize("Tạm dừng chuyển khoản. Hãy kiểm tra lại số tiền và các khoản hoàn với lễ tân.",
+              "Do not transfer money. Check the current balance and refunds with reception.")
+          : provider === "SEPAY"
             ? localize("Quét mã hoặc chuyển khoản đúng thông tin bên dưới. Hệ thống tự kiểm tra giao dịch mỗi 3 giây.", "Scan the QR code or transfer using the exact details below. The system checks the transaction every 3 seconds.")
             : localize(`${providerLabel} chưa xác nhận kết quả cuối cùng. Vui lòng không thanh toán lại ngay.`, `${providerLabel} has not confirmed the final result. Please do not pay again yet.`)
           : isExpired

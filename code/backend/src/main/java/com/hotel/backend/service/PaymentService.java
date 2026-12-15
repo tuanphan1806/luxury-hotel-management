@@ -29,7 +29,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
@@ -111,7 +110,23 @@ public class PaymentService {
         long amount = folioAmount == null ? balance.defaultAmount() : folioAmount;
         validatePaymentAmount(amount, balance.remainingAmount());
         PaymentPurpose purpose = resolvePaymentPurpose(reservation, request.getPurpose());
+        // Expiry may be due between scheduler runs. Use the same aggregate transition
+        // as the scheduler, never release a deposit or a room-folio hold here.
+        PaymentTransaction expired = null;
+        if (collectionId == null && purpose == PaymentPurpose.FINAL_PAYMENT) {
+            for (var pending : transactionRepository.findByReservationPurposeStatusForUpdate(
+                    reservation.getId(), purpose, PaymentStatus.PENDING)) {
+                if (pending.getRoomFolioCollectionId() == null && pending.getProvider() == PaymentProvider.SEPAY
+                        && !pending.hasLiveExpiry() && paymentSessionExpiryService.timeout(pending.getId())) {
+                    expired = pending;
+                }
+            }
+        }
         PaymentTransaction reusablePayment = findReusablePendingPayment(reservation, amount, purpose, collectionId);
+        if (collectionId == null && reservation.getStatus() == ReservationStatus.CHECKED_IN) {
+            // The quote may have been opened before the QR or while it was pending.
+            validateQrQuote(request, balance, reusablePayment != null ? reusablePayment : expired);
+        }
         if (reusablePayment != null) {
             validateDepositHoldIsActive(reservation);
             log.info("Trả lại phiên SePay đang chờ: txnRef={}, reservationId={}",
@@ -333,6 +348,52 @@ public class PaymentService {
         return transactionRepository.findByReservationIdAndStatus(reservationId, PaymentStatus.SUCCESS);
     }
 
+    // A replay must never issue a second intent under the original key. Read the
+    // booking under lock before touching the transaction, as on first creation.
+    @Transactional
+    public PaymentResponse replayOnlinePayment(PaymentRequest request, String transactionId,
+                                               User currentUser, String guestToken) {
+        Reservation reservation = reservationRepository.findByIdForUpdate(request.getBookingId())
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        accessPolicy.ensureCanAccessReservation(currentUser, reservation, guestToken);
+        PaymentTransaction payment = transactionRepository.findById(transactionId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        if (!reservation.getId().equals(payment.getReservation().getId())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST);
+        }
+        if (payment.getPurpose() == PaymentPurpose.DEPOSIT) {
+            return replayPaymentResponse(transactionId, currentUser, guestToken);
+        }
+        if (payment.getStatus() == PaymentStatus.CANCELLED
+                || payment.getStatus() == PaymentStatus.PENDING && !payment.hasLiveExpiry()) {
+            throw new AppException(ErrorCode.FINAL_QR_EXPIRED);
+        }
+        if (payment.getStatus() != PaymentStatus.PENDING || reservation.getStatus() != ReservationStatus.CHECKED_IN) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Giao dịch đã kết thúc. Hãy kiểm tra lại số tiền đã thu.");
+        }
+        validateCollectionScope(reservation, null);
+        var balance = collectibleBalance(reservation);
+        // The idempotency store already matched the original payload. Opening this
+        // intent may have expired another one, so the original revision is historical.
+        if (!java.util.Objects.equals(payment.effectiveExpectedAmount(), balance.defaultAmount())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Số cần thu đã thay đổi. Hãy kiểm tra lại đơn.");
+        }
+        return toSePayCreateResponse(payment, "Phiên VietQR đang chờ thanh toán");
+    }
+
+    // Old QR clients omit the quote. The amount always comes from the locked
+    // reservation. A live QR itself changes the revision once, even if no money moved.
+    private void validateQrQuote(PaymentRequest request, PaymentBalanceCalculator.PaymentBalance balance,
+                                 PaymentTransaction pending) {
+        String revision = request.getPaymentRevision();
+        boolean staleAmount = request.getExpectedAmount() != null && request.getExpectedAmount() != balance.defaultAmount();
+        boolean staleRevision = revision != null && !revision.equals(balance.paymentRevision())
+                && (pending == null || !revision.equals(paymentRefundService.revisionBeforeQr(pending)));
+        if (staleAmount || staleRevision) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Số cần thu đã thay đổi. Hãy kiểm tra lại trước khi tạo mã QR.");
+        }
+    }
+
     @Transactional(readOnly = true)
     public PaymentResponse replayPaymentResponse(
             String transactionId,
@@ -342,8 +403,7 @@ public class PaymentService {
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy giao dịch thanh toán"));
         accessPolicy.ensureCanAccessReservation(currentUser, transaction.getReservation(), guestToken);
-        if (transaction.getProvider() == PaymentProvider.SEPAY
-                && transaction.getStatus() == PaymentStatus.PENDING) {
+        if (balanceCalculator.canPresentQr(transaction)) {
             return toSePayCreateResponse(transaction, "Phiên VietQR đang chờ thanh toán");
         }
         return responseMapper.toResponse(transaction);
@@ -361,8 +421,7 @@ public class PaymentService {
                         java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
                 .orElse(null);
         if (transaction == null) return null;
-        if (transaction.getProvider() == PaymentProvider.SEPAY
-                && transaction.getStatus() == PaymentStatus.PENDING) {
+        if (balanceCalculator.canPresentQr(transaction)) {
             return toSePayCreateResponse(transaction, "Phiên VietQR walk-in đang chờ thanh toán");
         }
         return responseMapper.toResponse(transaction);
@@ -514,20 +573,13 @@ public class PaymentService {
             Reservation reservation,
             long expectedAmount,
             PaymentPurpose expectedPurpose, Long collectionId) {
-        LocalDateTime now = LocalDateTime.now(HOTEL_ZONE);
-        Instant nowUtc = Instant.now();
         return transactionRepository.findByReservationId(reservation.getId()).stream()
                 .filter(payment -> payment.getProvider() == PaymentProvider.SEPAY)
                 .filter(payment -> payment.getStatus() == PaymentStatus.PENDING)
                 .filter(payment -> payment.getPurpose() == expectedPurpose)
                 .filter(payment -> java.util.Objects.equals(payment.getRoomFolioCollectionId(), collectionId))
-                .filter(payment -> java.util.Objects.equals(
-                        payment.getExpectedAmount() != null
-                                ? payment.getExpectedAmount() : payment.getAmount(),
-                        expectedAmount))
-                .filter(payment -> payment.getExpiresAtUtc() != null
-                        ? payment.getExpiresAtUtc().isAfter(nowUtc)
-                        : payment.getExpiresAt() == null || payment.getExpiresAt().isAfter(now))
+                .filter(payment -> java.util.Objects.equals(payment.effectiveExpectedAmount(), expectedAmount))
+                .filter(PaymentTransaction::hasLiveExpiry)
                 .max(java.util.Comparator.comparing(PaymentTransaction::getCreatedAt,
                         java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
                 .orElse(null);

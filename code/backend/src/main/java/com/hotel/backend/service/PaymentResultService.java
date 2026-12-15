@@ -15,13 +15,14 @@ public class PaymentResultService {
     private final PaymentTransactionRepository transactionRepository;
     private final SePayService sePayService;
     private final PaymentRefundService paymentRefundService;
+    private final PaymentBalanceCalculator balanceCalculator;
 
     @Transactional(readOnly = true)
     public PublicPaymentResultResponse getPublicResult(String transactionId) {
         return transactionRepository.findById(transactionId)
                 .map(transaction -> PublicPaymentResultResponse.from(
                         transaction,
-                        transaction.getProvider() == com.hotel.backend.constant.PaymentProvider.SEPAY
+                        balanceCalculator.canPresentQr(transaction)
                                 ? sePayService.instructionsFor(transaction) : null,
                         paymentRefundService.getPaymentRefundSummary(transaction.getId())))
                 .orElseThrow(() -> new AppException(

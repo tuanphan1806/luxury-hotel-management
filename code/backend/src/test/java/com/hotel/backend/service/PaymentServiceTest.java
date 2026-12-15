@@ -60,6 +60,73 @@ class PaymentServiceTest {
     @InjectMocks PaymentService paymentService;
 
     @Test
+    void sameKeyCanRecoverTheReplacementAndNormalizesLegacyAmountAndExpiry() {
+        var booking = Reservation.builder().status(ReservationStatus.CHECKED_IN).build();
+        booking.setId(8L);
+        var localExpiry = LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).plusMinutes(2);
+        var qr = PaymentTransaction.builder().id("new").reservation(booking).amount(50_000L)
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT)
+                .status(PaymentStatus.PENDING).expiresAt(localExpiry).build();
+        var request = new PaymentRequest();
+        request.setBookingId(8L);
+        request.setPaymentRevision("before-replacement");
+        request.setExpectedAmount(50_000L);
+        var staff = User.builder().type(UserType.STAFF).build();
+        when(reservationRepository.findByIdForUpdate(8L)).thenReturn(Optional.of(booking));
+        when(transactionRepository.findById("new")).thenReturn(Optional.of(qr));
+        when(balanceCalculator.resolve(booking))
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 50_000L, false, "after-replacement"))
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(45_000L, 45_000L, false, "changed"));
+        var instructions = new com.hotel.backend.dto.response.SePayPaymentInstructions(
+                "qr", "test", "account", "code", "bank", "name", 50_000L, localExpiry);
+        when(sePayService.instructionsFor(qr)).thenReturn(instructions);
+        when(responseMapper.toSePayCreateResponse(eq(qr), eq(instructions), anyString())).thenCallRealMethod();
+        var result = paymentService.replayOnlinePayment(request, "new", staff, null);
+        assertEquals(50_000L, result.getExpectedAmount());
+        assertEquals(localExpiry.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant(), result.getExpiresAtUtc());
+        assertThrows(AppException.class, () -> paymentService.replayOnlinePayment(request, "new", staff, null));
+        verify(transactionRepository, never()).save(any());
+    }
+
+    @Test
+    void elapsedFinalQrIsNeverReplayedAndFreshAttemptUsesSchedulerTransitionBeforeInsert() {
+        var booking = Reservation.builder().status(ReservationStatus.CHECKED_IN).build();
+        booking.setId(8L);
+        var old = PaymentTransaction.builder().id("old").reservation(booking).expectedAmount(50_000L)
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT).status(PaymentStatus.PENDING)
+                .expiresAtUtc(java.time.Instant.now().minusSeconds(1)).expiresAt(LocalDateTime.now().plusDays(1)).build();
+        var request = new PaymentRequest();
+        request.setBookingId(8L);
+        request.setExpectedAmount(50_000L);
+        var staff = User.builder().type(UserType.STAFF).build();
+        when(reservationRepository.findByIdForUpdate(8L)).thenReturn(Optional.of(booking));
+        when(transactionRepository.findById("old")).thenReturn(Optional.of(old));
+        var error = assertThrows(AppException.class, () ->
+                paymentService.replayOnlinePayment(request, "old", staff, null));
+        assertEquals(com.hotel.backend.exception.ErrorCode.FINAL_QR_EXPIRED, error.getErrorCode());
+        verifyNoInteractions(sePayService);
+        when(balanceCalculator.resolve(booking))
+                .thenReturn(new PaymentBalanceCalculator.PaymentBalance(50_000L, 50_000L, false, "r1"));
+        when(transactionRepository.findByReservationPurposeStatusForUpdate(
+                8L, PaymentPurpose.FINAL_PAYMENT, PaymentStatus.PENDING)).thenReturn(List.of(old));
+        when(paymentSessionExpiryService.timeout("old")).thenAnswer(invocation -> {
+            old.setStatus(PaymentStatus.CANCELLED);
+            return true;
+        });
+        request.setPaymentRevision("before-qr");
+        when(paymentRefundService.revisionBeforeQr(old)).thenReturn("before-qr");
+        when(transactionRepository.findByReservationId(8L)).thenReturn(List.of(old));
+        when(sePayService.newExpiryTime()).thenReturn(LocalDateTime.now().plusMinutes(5));
+        when(transactionRepository.save(any(PaymentTransaction.class))).thenAnswer(call -> call.getArgument(0));
+        paymentService.createPayment(request, new MockHttpServletRequest(), staff, null);
+        var order = inOrder(paymentSessionExpiryService, transactionRepository);
+        order.verify(paymentSessionExpiryService).timeout("old");
+        order.verify(transactionRepository).save(argThat(p -> p != old && p.getStatus() == PaymentStatus.PENDING
+                && p.getExpectedAmount() == 50_000L && p.getReservation() == booking));
+        verifyNoInteractions(roomHoldRepository);
+    }
+
+    @Test
     void depositPaymentUsesReservationLockAndRejectsExpiredHold() {
         Reservation reservation = Reservation.builder()
                 .reservationCode("RSV-EXPIRED")

@@ -58,7 +58,7 @@ public record PublicPaymentResultResponse(
                 transaction.getStatus(),
                 transaction.getPurpose(),
                 transaction.getAmount(),
-                transaction.getExpectedAmount(),
+                transaction.effectiveExpectedAmount(),
                 transaction.getReceivedAmount(),
                 transaction.getAcceptedAmount(),
                 transaction.getRefundRequiredAmount(),
@@ -77,12 +77,7 @@ public record PublicPaymentResultResponse(
                 safeRefundSummary.latestChannel(),
                 safeRefundSummary.latestStatus(),
                 transaction.getPaidAtUtc(),
-                transaction.getExpiresAtUtc() != null
-                        ? transaction.getExpiresAtUtc().atOffset(java.time.ZoneOffset.UTC)
-                        : transaction.getExpiresAt() != null
-                        ? transaction.getExpiresAt()
-                        .atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"))
-                        .toOffsetDateTime()
-                        : null);
+                transaction.effectiveExpiryUtc() == null ? null
+                        : transaction.effectiveExpiryUtc().atOffset(java.time.ZoneOffset.UTC));
     }
 }

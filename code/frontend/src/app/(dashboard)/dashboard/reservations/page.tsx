@@ -479,6 +479,11 @@ interface CheckInRoomDraft {
 }
 
 interface PaymentUrlPayload {
+  bookingId?: number;
+  expectedAmount?: number;
+  status?: string;
+  expiresAtUtc?: string;
+  qrCodeUrl?: string;
   paymentUrl?: string;
   payment_url?: string;
   transactionId?: string;
@@ -2001,36 +2006,47 @@ export default function ReservationsManagement() {
   };
 
   const handleOnlinePayment = async () => {
-    if (!selectedReservation || !finalPayment || finalPayment.refundPending
-      || finalPayment.reservationId !== selectedReservation.id) return;
+    if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading
+      || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id || finalPayment.remainingAmount <= 0) return;
+    const operationScope = ["payment", operatorScope, selectedReservation.id, "FINAL_PAYMENT",
+      finalPayment.paymentRevision, finalPayment.totalAmount, finalPayment.paidAmount, finalPayment.remainingAmount].join(":");
+    const issue = () => apiClient.post("/api/payments/create", {
+      bookingId: selectedReservation.id,
+      provider: "SEPAY",
+      purpose: "FINAL_PAYMENT",
+      paymentRevision: finalPayment.paymentRevision,
+      expectedAmount: finalPayment.remainingAmount,
+      orderInfo: `Thanh toan phan con lai reservation ${selectedReservation.reservationCode || selectedReservation.id}`,
+    }, {
+      headers: {
+        "X-Desk-Operator": operatorScope,
+        "Idempotency-Key": getOrCreateIdempotencyKey(operationScope),
+      },
+    });
+    setCashNotice(null);
     setIsActionLoading(true);
     try {
-      const res = await apiClient.post("/api/payments/create", {
-        bookingId: selectedReservation.id,
-        provider: "SEPAY",
-        purpose: "FINAL_PAYMENT",
-        orderInfo: `Thanh toan phan con lai reservation ${selectedReservation.reservationCode || selectedReservation.id}`,
-      }, {
-        headers: {
-          "Idempotency-Key": getOrCreateIdempotencyKey(
-            `payment:${selectedReservation.id}:FINAL_PAYMENT`,
-          ),
-        },
+      // Only a definitive cancellation can turn a lost response into a fresh
+      // request. Retry once with the same quote, still checked under lock.
+      const res = await issue().catch((error: unknown) => {
+        if (getApiErrorCode(error) !== 5085) throw error;
+        clearIdempotencyKey(operationScope);
+        return issue();
       });
-      const paymentPayload = toData<PaymentUrlPayload>(res);
-      const paymentUrl = paymentPayload?.paymentUrl || paymentPayload?.payment_url
-        || (paymentPayload?.transactionId
-          ? `/booking/payment-result?transactionId=${encodeURIComponent(paymentPayload.transactionId)}`
-          : "");
-      if (paymentUrl) {
+      const payment = toData<PaymentUrlPayload>(res);
+      clearIdempotencyKey(operationScope);
+      if (payment?.status === "PENDING" && payment.transactionId && payment.qrCodeUrl
+        && payment.bookingId === selectedReservation.id && payment.expectedAmount === finalPayment.remainingAmount
+        && payment.expiresAtUtc && Date.parse(payment.expiresAtUtc) > Date.now()) {
         sessionStorage.setItem("staff_final_payment_reservation_id", String(selectedReservation.id));
-        window.location.href = paymentUrl;
+        window.location.href = `/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`;
         return;
       }
-      showToast("Backend không trả về trang thanh toán SePay VietQR", "error");
+      throw new Error("Invalid checkout QR");
     } catch (error: unknown) {
-      await openFinalPayment(selectedReservation);
-      showToast(getApiErrorMessage(error, "Không thể tạo thanh toán SePay VietQR"), "error");
+      const message = getApiErrorMessage(error, "Chưa xác minh được mã QR. Hãy kiểm tra số tiền và trạng thái thanh toán.");
+      if (await openFinalPayment(selectedReservation)) setCashNotice({ message });
+      else showToast(message, "error");
     } finally {
       setIsActionLoading(false);
     }

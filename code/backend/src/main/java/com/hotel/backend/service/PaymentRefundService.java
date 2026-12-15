@@ -1564,6 +1564,13 @@ public class PaymentRefundService {
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     }
 
+    String revisionBeforeQr(PaymentTransaction intent) {
+        Long id = intent.getReservation().getId();
+        var previous = transactionRepository.findByReservationId(id).stream()
+                .filter(row -> !intent.getId().equals(row.getId())).toList();
+        return paymentRevision(previous, refundRepository.findByReservationId(id));
+    }
+
     public record CheckoutFunds(long paid, long reserved, long uncovered, String revision) {
         public boolean blocked() { return reserved > 0 || uncovered > 0; }
     }

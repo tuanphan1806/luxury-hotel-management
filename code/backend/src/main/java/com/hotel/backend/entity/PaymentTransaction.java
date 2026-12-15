@@ -155,4 +155,18 @@ public class PaymentTransaction {
     /** Canonical UTC expiry boundary; expiresAt is retained for stay-time compatibility clients. */
     @Column(name = "expires_at_utc")
     private Instant expiresAtUtc;
+
+    public Long effectiveExpectedAmount() {
+        return expectedAmount != null ? expectedAmount : amount;
+    }
+
+    public Instant effectiveExpiryUtc() {
+        return expiresAtUtc != null ? expiresAtUtc
+                : expiresAt == null ? null : expiresAt.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant();
+    }
+
+    public boolean hasLiveExpiry() {
+        Instant end = effectiveExpiryUtc();
+        return end != null && end.isAfter(Instant.now());
+    }
 }

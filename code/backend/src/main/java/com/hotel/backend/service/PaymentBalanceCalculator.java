@@ -1,6 +1,10 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.constant.ReservationStatus;
+import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.PaymentPurpose;
+import com.hotel.backend.constant.PaymentStatus;
+import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.entity.Reservation;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -27,6 +31,24 @@ public class PaymentBalanceCalculator {
                 ? getRequiredDepositAmount(reservation) : remainingAmount;
         return new PaymentBalance(defaultAmount, remainingAmount, ledger != null && ledger.blocked(),
                 ledger == null ? null : ledger.revision());
+    }
+
+    // A late transfer for an earlier QR can put the entire stay on hold while
+    // the replacement QR is still PENDING. Polling must then hide bank details.
+    public boolean canPresentQr(PaymentTransaction payment) {
+        if (payment.getProvider() != PaymentProvider.SEPAY || payment.getStatus() != PaymentStatus.PENDING
+                || !payment.hasLiveExpiry()) return false;
+        var reservation = payment.getReservation();
+        if (payment.getPurpose() == PaymentPurpose.DEPOSIT) {
+            return reservation.getStatus() == ReservationStatus.PAYMENT_PENDING;
+        }
+        if (reservation.getStatus() != ReservationStatus.CHECKED_IN) return false;
+        if (payment.getRoomFolioCollectionId() != null) {
+            return !paymentRefundService.checkoutFunds(reservation.getId()).blocked();
+        }
+        var balance = resolve(reservation);
+        return !balance.refundPending() && balance.defaultAmount() > 0
+                && java.util.Objects.equals(payment.effectiveExpectedAmount(), balance.defaultAmount());
     }
 
     private long getRequiredDepositAmount(Reservation reservation) {
