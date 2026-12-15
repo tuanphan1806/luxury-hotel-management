@@ -47,7 +47,7 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
   async function cleanRooms() {
     for (const room of rooms) {
       expect(await api.read<QaRoom>("/api/rooms/" + room.id)).toMatchObject({status: "AVAILABLE", cleaningStatus: "DIRTY"});
-      await qaData(await api.patch("/api/rooms/" + room.id + "/cleaning-status?cleaningStatus=CLEAN", null));
+      await qaData(await api.patch("/api/rooms/" + room.id + "/cleaning-status?cleaningStatus=CLEAN&expectedVersion=" + (await api.read<{version:number}>("/api/rooms/" + room.id)).version, null));
     }
   }
   async function closeAndClean() {

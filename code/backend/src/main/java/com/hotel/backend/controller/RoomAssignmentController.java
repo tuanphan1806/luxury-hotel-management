@@ -5,6 +5,8 @@ import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.dto.request.TransferRoomRequest;
 import com.hotel.backend.dto.response.RoomResponse;
 import com.hotel.backend.entity.User;
+import com.hotel.backend.exception.AppException;
+import com.hotel.backend.exception.ErrorCode;
 import com.hotel.backend.service.IdempotencyService;
 import com.hotel.backend.service.RoomAssignmentUseCases;
 import com.hotel.backend.service.RoomCatalogUseCases;
@@ -40,11 +42,27 @@ public class RoomAssignmentController {
 
     private ResponseEntity<RoomResponse> change(User user, String key, String operation, RoomChange command,
                                                 Supplier<RoomResponse> action) {
-        // Older clients send neither header nor version. Preserve their existing operation.
-        if (key == null) return ResponseEntity.ok(action.get());
+        boolean transfer = "ROOM_TRANSFER".equals(operation);
+        if (key == null || key.isBlank() || command.expectedVersion() == null
+                || (transfer && command.targetVersion() == null)) {
+            // Preserve 404 for missing rooms. A fresh read cannot stand in for
+            // the versions the operator actually saw before confirming.
+            roomCatalog.getById(command.id());
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                    "Thiếu phiên bản phòng hoặc mã yêu cầu. Hãy tải lại trang và kiểm tra phòng trước khi tiếp tục.");
+        }
         return ResponseEntity.ok(idempotency.execute(key, operation, idempotency.actorScope(user, null),
-                command, "ROOM", action, room -> room.getId().toString(),
-                id -> roomCatalog.getById(Long.valueOf(id))));
+                command, "ROOM", action, room -> room.getId().toString(), id -> {
+                    RoomResponse live = roomCatalog.getById(Long.valueOf(id));
+                    // A transfer always changes the target from AVAILABLE to CHECKED_IN.
+                    // The same room could now be empty or occupied by a different stay.
+                    if (transfer && (live.getStatus() != RoomStatus.CHECKED_IN
+                            || live.getVersion() == null || live.getVersion() != command.targetVersion() + 1)) {
+                        throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                                "Phòng đã thay đổi sau khi chuyển. Hãy kiểm tra lại danh sách phòng.");
+                    }
+                    return live;
+                }));
     }
 
     @Operation(summary = "Get available Rooms for reservation", description = "API retrieve available rooms for a reservation")

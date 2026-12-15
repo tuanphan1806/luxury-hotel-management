@@ -55,7 +55,7 @@ test('50 pairs of walk-ins, replacement QRs and duplicate signed receipts leave 
     expect(await a.read<Invoice>(path+'/invoice')).toMatchObject({grossPaidAmount:amount,netPaidAmount:amount,
       totalAmount:amount,completedRefundAmount:0,balanceAmount:0});
     total+=amount;
-    for(const r of rooms) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN',{}));
+    for(const r of rooms) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+(await a.read<{version:number}>('/api/rooms/'+r.id)).version,{}));
     if((i+1)%10===0) console.log('verified pairs',i+1,'VND',total);
   }
   expect(new Set(ids).size).toBe(50);

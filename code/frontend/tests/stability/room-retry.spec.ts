@@ -11,14 +11,14 @@ test('lost room updates cannot overwrite housekeeping after another desk changes
   const key=randomUUID();
   const operation=path+'DIRTY'+(room.version==null?'':'&expectedVersion='+room.version);
   await qaData(await a.patch(operation,{},key)); // committed, client loses the response
-  const current=await qaData<QaRoom & {version:number}>(await b.patch(path+'IN_PROGRESS',{}));
+  const current=await qaData<QaRoom & {version:number}>(await b.patch(path+'IN_PROGRESS&expectedVersion='+(await a.read<{version:number}>('/api/rooms/'+room.id)).version,{}));
   expect(current.cleaningStatus).toBe('IN_PROGRESS');
   const replay=await qaData<QaRoom>(await a.patch(operation,{},key));
   expect.soft(replay.cleaningStatus).toBe('IN_PROGRESS');
-  expect.soft((await a.patch(path+'CLEAN',{},key)).status()).toBe(409);
+  expect.soft((await a.patch(path+'CLEAN&expectedVersion='+room.version,{},key)).status()).toBe(409);
   expect.soft((await a.patch(path+'DIRTY&expectedVersion='+(room.version??0),{})).status()).toBe(409);
   expect.soft(Number.isSafeInteger(current.version) && current.version>room.version).toBe(true);
-  await qaData(await b.patch(path+'CLEAN',{}));
+  await qaData(await b.patch(path+'CLEAN&expectedVersion='+current.version,{}));
   expect((await a.rooms()).some(r=>r.id===room.id)).toBe(true);
 });
 
@@ -29,7 +29,8 @@ test('lost transfer response is replayable and extension is applied only once',a
     .filter((r,_,rows)=>r.roomTypeId===rows[0].roomTypeId);
   const s=await createFolioStay(a.post,[source],'QA transfer');
   const base='/api/reservations/'+s.id;
-  const path='/api/rooms/'+source.id+'/transfer';
+  const version=async(id:number)=>(await a.read<{version:number}>('/api/rooms/'+id)).version;
+  const path='/api/rooms/'+source.id+'/transfer?expectedVersion='+await version(source.id)+'&targetVersion='+await version(target.id);
   const key=randomUUID();
   const move=()=>a.patch(path,{targetRoomId:target.id},key);
   expect((await move()).status()).toBe(200);
@@ -54,7 +55,7 @@ test('lost transfer response is replayable and extension is applied only once',a
   expect(stable(await balance())).toEqual(stable(due));
   await qaData(await a.post('/api/payments/cash',{bookingId:s.id,purpose:'FINAL_PAYMENT',expectedAmount:due.outstandingAmount,paymentRevision:due.paymentRevision}));
   await qaData(await a.patch('/api/reservations/check-out/'+s.id,{}));
-  for(const r of [source,target]) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN',{}));
+  for(const r of [source,target]) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+await version(r.id),{}));
 });
 
 test('room maintenance returns the version used for the next cleaning action',async({request})=>{

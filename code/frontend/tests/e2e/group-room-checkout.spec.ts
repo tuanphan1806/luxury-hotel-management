@@ -67,7 +67,11 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     await json(await patch("/api/reservations/check-out/" + stay.id, {}));
     return get<Invoice>(base(stay) + "/invoice");
   };
-  const clean = async (roomId: number) => { await json(await request.patch(api + "/api/rooms/" + roomId + "/cleaning-status", { headers, params: { cleaningStatus: "CLEAN" } })); };
+  const clean = async (roomId: number) => {
+    const path = "/api/rooms/" + roomId;
+    const { version } = await get<{version:number}>(path);
+    await json(await patch(path + "/cleaning-status?cleaningStatus=CLEAN&expectedVersion=" + version, {}));
+  };
   const unit = await create(three, "Đoàn Minh An", 20000);
   const path = base(unit);
   const departures = path + "/room-departures";

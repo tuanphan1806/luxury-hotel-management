@@ -251,11 +251,13 @@ export default function RoomsManagement() {
         cachedGet("/api/reservations"),
       ]);
 
+      let snapshot: RoomItem[] = [];
       if (roomsResult.status === "fulfilled" && Array.isArray(roomsResult.value.data)) {
         const enriched = (roomsResult.value.data as RoomItem[]).map((room) => ({
           ...room,
           maintenanceHistory: room.maintenanceHistory || []
         }));
+        snapshot = enriched;
         setRooms(enriched);
       } else {
         setRooms([]);
@@ -278,6 +280,7 @@ export default function RoomsManagement() {
       if ([roomsResult, typesResult, reservationsResult].some((result) => result.status === "rejected")) {
         showToast("Một phần dữ liệu vận hành chưa tải được. Các khu vực còn lại vẫn được giữ.", "error");
       }
+      return snapshot;
     } catch {
       showToast("Không thể tải danh sách phòng từ backend.", "error");
       setRooms([]);
@@ -488,12 +491,12 @@ export default function RoomsManagement() {
       return result.data;
     } catch (error) {
       const status = getApiErrorStatus(error);
-      if (status === 409 || !status || status >= 500) {
+      if (status === 400 || status === 409 || !status || status >= 500) {
         invalidateGetCache("/api/rooms");
         await fetchData();
         setConfirmCleanOpen(false);
         setIsSwapOpen(false);
-        if (status !== 409) {
+        if (!status || status >= 500) {
           throw new Error("Chưa nhận được kết quả. Hãy kiểm tra lại trạng thái phòng trước khi thử lại.");
         }
       }
@@ -525,11 +528,20 @@ export default function RoomsManagement() {
 
     setIsSwapLoading(true);
     try {
-      await changeRoom(swapSourceRoom, "transfer", targetRoom);
+      const moved = await changeRoom(swapSourceRoom, "transfer", targetRoom);
       setIsSwapOpen(false);
       setSwapTargetRoomName("");
+      invalidateGetCache("/api/rooms");
+      const current = (await fetchData())?.find(room => room.id === targetRoom.id);
+      if (!current) {
+        showToast("Chưa xác minh được phòng sau khi chuyển. Hãy tải lại danh sách phòng.", "error");
+        return;
+      }
+      if (current.status !== "CHECKED_IN" || current.version !== moved.version) {
+        showToast("Phòng đã thay đổi sau khi chuyển. Hãy kiểm tra lại danh sách phòng.", "error");
+        return;
+      }
       showToast(`Đã chuyển khách từ phòng #${swapSourceRoom.roomName} sang #${targetRoom.roomName}.`, "success");
-      await fetchData();
     } catch (error: unknown) {
       showToast(getApiErrorMessage(error, "Không thể chuyển khách sang phòng mới."), "error");
     } finally {

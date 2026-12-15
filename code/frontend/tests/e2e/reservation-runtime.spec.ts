@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation } from '../qa/require-isolation';
+import { qaData } from "../qa/room-folio-stay";
 import { createShiftStaff, openStaffShift } from '../qa/staff-shift';
 
 const QA_API = process.env.E2E_QA_API || "http://localhost:18080";
@@ -316,8 +317,9 @@ test.describe("isolated runtime reservation and cash settlement", () => {
       data: nextArrival,
     });
     const setCleaning = async (cleaningStatus: string) => {
+      const { version } = await qaData<{version:number}>(await request.get(qaUrl(`/api/rooms/${room.id}`), {headers:staffHeaders}));
       const response = await request.patch(qaUrl(`/api/rooms/${room.id}/cleaning-status`), {
-        headers: staffHeaders, params: { cleaningStatus },
+        headers: { ...staffHeaders, "Idempotency-Key": randomUUID() }, params: { cleaningStatus, expectedVersion: version },
       });
       expect(response.status()).toBe(200);
     };
