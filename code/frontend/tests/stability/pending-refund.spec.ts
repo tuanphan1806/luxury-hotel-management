@@ -18,6 +18,16 @@ test('P1-02 desktop, tablet and mobile keep collection paused until the refund i
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath('pending-' + width + '.png') });
   }
+  await page.getByRole('button', { name: 'Thêm phụ phí', exact: true }).click();
+  const fee = page.getByTestId('refund-fee-modal');
+  await expect(fee.getByText('Chờ xử lý khoản hoàn')).toBeVisible();
+  await expect(fee.getByText(/Thu thêm|Đã cân bằng/)).toHaveCount(0);
+  await fee.getByRole('button', { name: 'Hủy', exact: true }).click();
+  await page.getByRole('button', { name: /Vẫn lệch do lỗi kỹ thuật/ }).click();
+  const review = page.getByTestId('checkout-escalation-modal');
+  await expect(review.getByText('Tạm tính sau hoàn')).toBeVisible();
+  await expect(review.getByText('Tổng hóa đơn')).toBeVisible();
+  await review.getByRole('button', { name: 'Quay lại đối soát' }).click();
   const stale = s.tender(pending);
   const path = '/api/payments/cash';
   expect((await s.post(path, stale)).status()).toBe(400);
