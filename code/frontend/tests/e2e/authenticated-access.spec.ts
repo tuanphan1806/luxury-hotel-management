@@ -25,7 +25,7 @@ async function loginThroughUi(page: Page, username: string) {
 
 test.describe("authenticated role and session boundaries", () => {
   test.beforeAll(requireIsolation);
-  test.describe.configure({ mode: "serial" });
+  test.describe.configure({ mode: "default" });
 
   test.beforeEach(({}, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-chrome", "Stateful account tests run once to avoid invalidating single-device staff sessions.");
