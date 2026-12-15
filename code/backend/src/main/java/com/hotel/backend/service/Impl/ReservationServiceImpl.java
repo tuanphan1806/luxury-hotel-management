@@ -451,13 +451,17 @@ public class ReservationServiceImpl implements ReservationService {
         // Thanh toán cọc chỉ hoàn tất bước tạo đơn. Staff vẫn phải xác nhận đơn sau đó.
         reservation.setStatus(ReservationStatus.DRAFT);
         reservationRepository.save(reservation);
+        notifyGuestOfDeposit(reservation);
+        log.info("Reservation {} chuyển sang DRAFT sau khi thanh toán thành công, chờ staff xác nhận", reservationId);
+    }
+
+    private void notifyGuestOfDeposit(Reservation reservation) {
         if (reservation.getGuestToken() != null && reservation.getCustomerProfile() != null) {
             eventPublisher.publishEvent(new GuestBookingCreatedEvent(
                     reservation.getId(),
                     reservation.getCustomerProfile().getEmail(),
                     reservation.getGuestToken()));
         }
-        log.info("Reservation {} chuyển sang DRAFT sau khi thanh toán thành công, chờ staff xác nhận", reservationId);
     }
 
     @Override
@@ -562,6 +566,7 @@ public class ReservationServiceImpl implements ReservationService {
         reservation.setRefundableAmount(BigDecimal.ZERO);
         reservation.setLastActivityAt(LocalDateTime.now());
         reservationRepository.save(reservation);
+        notifyGuestOfDeposit(reservation);
         auditService.record(reservation, ReservationAuditAction.RECOVERED_ON_TIME_PAYMENT,
                 "providerOccurredAt=" + providerOccurredAt);
         return true;

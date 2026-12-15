@@ -704,8 +704,12 @@ public class SePayService {
             return "invalid_provider_time_review_required";
         }
 
+        var retry = new RetryOnRollback(event.getId());
         try {
             event = providerEventService.startProcessing(event);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(retry);
+            }
             // ingest/startProcessing commit in REQUIRES_NEW transactions. The
             // surrounding persistence context may still contain an older
             // @Version snapshot (especially on webhook/reconciliation retry).
@@ -763,26 +767,31 @@ public class SePayService {
                     transactionDate,
                     source);
         } catch (RuntimeException failure) {
-            markRetryableAfterRollback(event.getId(), failure);
+            retry.cause = failure;
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                providerEventService.markRetryable(event.getId(), failure);
+            }
             throw failure;
         }
     }
 
-    private void markRetryableAfterRollback(String eventId, RuntimeException failure) {
-        // markRetryable uses REQUIRES_NEW. The outer transaction still holds
-        // the event row until rollback, so a synchronous call waits on itself.
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            providerEventService.markRetryable(eventId, failure);
-            return;
+    // The durable event is in a separate transaction. Wait for the row lock to be
+    // released, including rollbacks raised by listeners or the final database flush.
+    private final class RetryOnRollback implements TransactionSynchronization {
+        private final String eventId;
+        private RuntimeException cause;
+
+        private RetryOnRollback(String eventId) {
+            this.eventId = eventId;
         }
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCompletion(int status) {
-                if (status == STATUS_ROLLED_BACK) {
-                    providerEventService.markRetryable(eventId, failure);
-                }
+
+        @Override
+        public void afterCompletion(int status) {
+            if (status == STATUS_ROLLED_BACK) {
+                providerEventService.markRetryable(eventId, cause != null ? cause :
+                        new IllegalStateException("Giao dịch ghi nhận sự kiện đã bị hủy khi lưu"));
             }
-        });
+        }
     }
 
     private String applyOutgoingToRefund(

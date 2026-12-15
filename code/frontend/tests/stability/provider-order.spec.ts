@@ -39,6 +39,8 @@ test('on-time deposits delivered after expiry only recover fully funded reservat
     const amount=d.payment.expectedAmount-(mode==='short'?1:0);
     await settleThroughSignedWebhook(request,d.payment,id,amount,paidAt);
     console.log('deposit',mode,amount,state());
+    expect.soft(sql(`SELECT count(*) FROM audit_notification_outbox WHERE reservation_id=${id}
+      AND notification_type='BOOKING_CONFIRMATION'`)).toBe(mode==='short'?'0':'1');
     expect.soft(state()).toBe(mode==='short'?'CANCELLED,EXPIRED,SUCCESS,0,'+amount:'DRAFT,CONVERTED,SUCCESS,'+amount+',0');
   }
 });
@@ -84,6 +86,8 @@ test('a timely deposit arriving after its deadline before the expiry job uses th
         FROM payment_transactions WHERE reservation_id=${id} AND status='PENDING'; COMMIT`);
   expect(paidAt).toHaveLength(19);
   await settleThroughSignedWebhook(request,d.payment,id,undefined,paidAt);
+  expect.soft(sql(`SELECT count(*) FROM audit_notification_outbox WHERE reservation_id=${id}
+    AND notification_type='BOOKING_CONFIRMATION'`)).toBe('1');
   expect(sql(`SELECT concat_ws(',',r.status,h.status,p.status,p.accepted_amount,p.refund_required_amount)
       FROM reservations r JOIN reservation_room_types t ON t.reservation_id=r.id
       JOIN room_holds h ON h.reservation_room_type_id=t.id JOIN payment_transactions p ON p.reservation_id=r.id WHERE r.id=${id}`))

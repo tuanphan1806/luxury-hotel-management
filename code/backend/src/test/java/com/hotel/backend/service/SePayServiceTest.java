@@ -729,6 +729,23 @@ class SePayServiceTest {
     }
 
     @Test
+    void failureAtCommitAlsoSchedulesARetryForTheDurableEvent() {
+        var transaction = payment(PaymentStatus.PENDING, ReservationStatus.PAYMENT_PENDING, 50_000L);
+        stubSingleEvent(transaction, "9353");
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            sePayService.handleWebhook(webhookPayload(9353L, 50_000L));
+            verify(providerEventService, never()).markRetryable(any(), any());
+            for (var callback : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                callback.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            verify(providerEventService).markRetryable(eq("event-9353"), any());
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
     void retryMarkerWaitsUntilFailedTransactionReleasesTheEvent() {
         var failure = new IllegalStateException("QA temporary failure");
         when(transactionRepository.findByTxnRef(PAYMENT_CODE)).thenThrow(failure);
