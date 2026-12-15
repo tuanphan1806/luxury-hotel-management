@@ -5,7 +5,7 @@ import { verifiedQaPostgres } from '../qa/require-isolation';
 import { qaData, walkInBody } from '../qa/room-folio-stay';
 import { desk, excess, openDesk, stay, type Payment } from './settlement';
 
-// Known issues stay red until fixed. Run separately from the P1 gate.
+// Keep the original four reproductions as release gates alongside the P1 suite.
 test('P2-01 creating another QR in the same tab must return a usable intent', async ({ page, request }) => {
   test.setTimeout(125_000);
   const s = await stay(request);
