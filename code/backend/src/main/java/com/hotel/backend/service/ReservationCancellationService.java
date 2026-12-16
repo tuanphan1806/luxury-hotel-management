@@ -279,10 +279,11 @@ public class ReservationCancellationService {
         if (r.getStatus() == RefundStatus.SUCCEEDED) return "Đã xác nhận hoàn tiền.";
         if (r.getCompletionProviderEvent() != null) return "Ngân hàng đã xác nhận giao dịch tiền ra.";
         if (r.disbursedAmount() > 0) return "Đã ghi nhận tiền trả cho khách.";
+        boolean legacyHold = bankEvents.legacyPayoutHold(r);
         if (bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(r.getRefundCode(), "out",
                 EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
             return "Ngân hàng đã báo có giao dịch tiền ra. Hãy kiểm tra số tiền và tài khoản nhận.";
-        if (r.isPayoutReconciliationRequired() || bankEvents.legacyPayoutHold(r) || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
+        if (r.isPayoutReconciliationRequired() || legacyHold || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
             return "Chưa xác định được kết quả trả tiền. Hãy kiểm tra giao dịch trước khi tiếp tục.";
         boolean verifiedUnpaid = r.getStatus() == RefundStatus.FAILED && r.getNoPayoutVerifiedAt() != null;
         if (!verifiedUnpaid && (r.getManualFallbackOpenedAtUtc() != null || r.getProofAsset() != null))

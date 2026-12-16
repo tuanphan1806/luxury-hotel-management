@@ -43,6 +43,7 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class PaymentRefundServiceTest {
 
+    @Mock com.hotel.backend.config.SePayConfig sePayConfig;
     @Mock PaymentRefundRepository refundRepository;
     @Mock PaymentProviderEventRepository bankEvents;
     @Mock RefundRecipientRepository recipientRepository;
@@ -57,6 +58,34 @@ class PaymentRefundServiceTest {
     @Mock FinancialJournalService financialJournalService;
     @Spy RefundLedgerCalculator ledgerCalculator = new RefundLedgerCalculator();
     @InjectMocks PaymentRefundService refundService;
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void originalMemoArrivingBetweenQueriesCannotReopenAPayout(boolean details) {
+        var refund = PaymentRefund.builder().id("held").refundCode("RF0123456789ABCDEF")
+                .channel(RefundChannel.MANUAL_BANK_TRANSFER).status(RefundStatus.REQUESTED)
+                .amount(35000L).requestedAmount(35000L).payoutStartedAt(java.time.Instant.now()).build();
+        refund.setRecipient(RefundRecipient.builder().id("recipient").paymentRefund(refund)
+                .bankCode("VCB").accountHolderCiphertext("name").accountNumberCiphertext("number").build());
+        // The original webhook commits its RF after the first read. At no
+        // point does the event lack both forms of evidence.
+        var replayed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        org.mockito.Mockito.lenient().when(bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()))
+                .thenAnswer(invocation -> replayed.getAndSet(true));
+        when(bankEvents.legacyPayoutHold(refund)).thenAnswer(invocation -> !replayed.getAndSet(true));
+        if (!details) {
+            assertEquals(true, refundService.hasOutgoingEvidence(refund));
+            return;
+        }
+        org.mockito.Mockito.lenient().when(sePayConfig.getQrBaseUrl()).thenReturn("http://127.0.0.1/qa");
+        org.mockito.Mockito.lenient().when(refundDataCipher.decrypt("number")).thenReturn("00000");
+        org.mockito.Mockito.lenient().when(refundDataCipher.decrypt("name")).thenReturn("QA");
+        when(refundRepository.findById("held")).thenReturn(Optional.of(refund));
+        var result = refundService.getManualDetails("held");
+        assertNull(result.getRefundQrCodeUrl());
+        assertEquals(true, result.isPayoutReconciliationRequired());
+        assertEquals(false, result.isCanRequestRecipientCorrection());
+    }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(RefundQrReturnRequest.TransferState.class)

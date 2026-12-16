@@ -120,7 +120,9 @@ public class PaymentRefundService {
     }
 
     boolean hasOutgoingEvidence(PaymentRefund refund) {
-        return bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()) || bankEvents.legacyPayoutHold(refund);
+        // Replay can add RF between READ COMMITTED queries. Check the old
+        // (unidentified) form first so the transition cannot hide both.
+        return bankEvents.legacyPayoutHold(refund) || bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
     }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
@@ -966,9 +968,10 @@ public class PaymentRefundService {
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                 ? refund.getPaymentTransaction().getReservation() : null;
+        boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
                 && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
-        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || bankEvents.legacyPayoutHold(refund);
+        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold;
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())
@@ -988,7 +991,7 @@ public class PaymentRefundService {
                 .waitingForRecipientCorrection(waitingForCorrection)
                 .correctionEmail(waitingForCorrection && refundReservation != null
                         ? noticeResends.currentCorrection(refundReservation.getId(), refund) : null)
-                .canRequestRecipientCorrection(refundReservation != null && refund.canRequestRecipientCorrection() && !bankReportedDebit)
+                .canRequestRecipientCorrection(refundReservation != null && refund.canRequestRecipientCorrection() && !bankReportedDebit && !legacyHold)
                 .recipientCorrectionUnderReview((refund.getRecipientCorrectionRequestedAt() != null && reconcile)
                         || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && bankReportedDebit))
                 .payoutStartRequired(!refund.isWaitingForRecipientCorrection() && !reconcile && refund.getPayoutStartedAt() == null
