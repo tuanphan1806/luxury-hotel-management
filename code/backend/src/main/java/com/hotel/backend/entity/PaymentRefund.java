@@ -35,6 +35,8 @@ public class PaymentRefund {
 
     private Instant payoutStartedAt;
     private String payoutStartedBy;
+    // Login is an audit label. Only this account may resume a bank transfer.
+    private Long bankPayoutUserId;
     private Long cashClaimUserId;
     private Long cashClaimShiftId;
 

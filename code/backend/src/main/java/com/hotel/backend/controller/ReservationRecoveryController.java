@@ -130,7 +130,7 @@ public class ReservationRecoveryController {
 
     @PostMapping("/refunds/{refundId}/begin")
     public ManualRefundDetailsResponse begin(@PathVariable String refundId, @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginBankPayout(refundId, body.version(), user.getUsername());
+        return refunds.beginBankPayout(refundId, body.version(), user);
     }
 
     public record CashRelease(@NotNull Long version, @NotBlank @Size(max=500) String reason,

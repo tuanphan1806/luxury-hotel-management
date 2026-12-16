@@ -515,7 +515,7 @@ class ReservationLifecycleIntegrationTest {
         account.setAccountHolderName("QA HOTEL");
         recipients.submitForRefund(refund.getId(), account, operator, null);
         var version = paymentRefundService.getManualDetails(refund.getId()).getRefundVersion();
-        var result = runConcurrently(() -> paymentRefundService.beginBankPayout(refund.getId(), version, operator.getUsername()),
+        var result = runConcurrently(() -> paymentRefundService.beginBankPayout(refund.getId(), version, operator),
                 () -> recovery.decide(id, request.getId(), "approve", "Đã kiểm tra chưa chi", "admin"));
         assertEquals(1, result.successes(), () -> result.failures().toString());
         var stored = paymentRefundRepository.findById(refund.getId()).orElseThrow();

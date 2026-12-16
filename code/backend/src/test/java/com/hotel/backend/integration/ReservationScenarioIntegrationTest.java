@@ -757,7 +757,7 @@ class ReservationScenarioIntegrationTest {
         var details = paymentRefundService.getManualDetails(refund.getId());
         assertTrue(details.isPayoutStartRequired());
         assertNull(details.getRefundQrCodeUrl());
-        assertNotNull(paymentRefundService.beginBankPayout(refund.getId(), details.getRefundVersion(), "staff").getRefundQrCodeUrl());
+        assertNotNull(paymentRefundService.beginBankPayout(refund.getId(), details.getRefundVersion(), bankOperator()).getRefundQrCodeUrl());
         assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra", "admin"));
         var debit = outgoingFor(refund);
         assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount()).getStatus());
@@ -1048,7 +1048,7 @@ class ReservationScenarioIntegrationTest {
         assertTrue(paymentRefundService.getOperationalQueue().stream().anyMatch(r -> refundId.equals(r.getRefundId())));
         assertTrue(recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(id).stream()
                 .anyMatch(row -> row.getDetails().contains("Tự mở lại khoản hoàn")));
-        assertNotNull(paymentRefundService.beginBankPayout(refundId, reopened.getVersion(), "qa-admin").getRefundQrCodeUrl());
+        assertNotNull(paymentRefundService.beginBankPayout(refundId, reopened.getVersion(), bankOperator()).getRefundQrCodeUrl());
     }
 
     @Test
@@ -1118,7 +1118,7 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class, () -> recovery.changeRecipientContact(id, refundId, actual.getVersion(), false, null));
         assertThrows(AppException.class, () -> refundRecipientService.submitForRefund(refundId,
                 cancellation("Test", true).getRefundRecipient(), owner, null));
-        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, actual.getVersion(), "qa"));
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, actual.getVersion(), bankOperator()));
     }
 
     @Test
@@ -1225,6 +1225,51 @@ class ReservationScenarioIntegrationTest {
     @Autowired com.hotel.backend.service.EmailOutboxCodec emailCodec;
 
     @Test
+    void bankPayoutFollowsTheAccountAndNeverAReassignedLogin() {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        long id = booking.getId();
+        reservationService.cancelByStaff(id, cancellation("Hủy phòng", true));
+        var refund = paymentRefundRepository.findByReservationId(id).get(0);
+        String refundId = refund.getId();
+        var account = cancellation("Tài khoản thử", true).getRefundRecipient();
+        refundRecipientService.submitForRefund(refundId, account, owner, null);
+        reloadPersistenceContext();
+        var original = paymentRefundService.getManualDetails(refundId);
+        var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), bankOperator());
+        assertNotNull(started.getRefundQrCodeUrl());
+        reloadPersistenceContext();
+        var savedStart = paymentRefundService.getManualDetails(refundId).getPayoutStartedAt();
+        assertNotNull(savedStart);
+        var actor = userRepository.findById(bankOperator().getId()).orElseThrow();
+        var oldName = actor.getUsername();
+        actor.setUsername("renamed-" + suffix());
+        userRepository.saveAndFlush(actor);
+        var replacement = staff();
+        replacement.setUsername(oldName);
+        userRepository.saveAndFlush(replacement);
+        reloadPersistenceContext();
+        assertNull(paymentRefundService.getManualDetails(refundId).getRefundQrCodeUrl());
+        try {
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken(replacement, null, replacement.getAuthorities()));
+            assertNull(paymentRefundService.getManualDetails(refundId).getRefundQrCodeUrl());
+            assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(
+                    refundId, started.getRefundVersion(), replacement));
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken(actor, null, actor.getAuthorities()));
+            var resumed = paymentRefundService.beginBankPayout(refundId, started.getRefundVersion(), actor);
+            assertEquals(savedStart, resumed.getPayoutStartedAt());
+            assertEquals(started.getRefundVersion(), resumed.getRefundVersion());
+            assertEquals(started.getRefundQrCodeUrl(), paymentRefundService.getManualDetails(refundId).getRefundQrCodeUrl());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
     void wrongAccountLocksPayoutSendsOneLinkAndUsesTheCustomersNewVersion() {
         var type = roomType(2);
         room(type);
@@ -1239,7 +1284,7 @@ class ReservationScenarioIntegrationTest {
         refundRecipientService.submitForRefund(refundId, account, owner, null);
         reloadPersistenceContext();
         var original = paymentRefundService.getManualDetails(refundId);
-        var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), "staff");
+        var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), bankOperator());
         assertNotNull(started.getRefundQrCodeUrl());
         var caseFile = recovery.details(id);
         assertTrue(caseFile.payoutStatuses().get(refundId).contains("Đang chờ ngân hàng xác nhận."));
@@ -1264,7 +1309,7 @@ class ReservationScenarioIntegrationTest {
         assertEquals(notice, waiting.getCorrectionEmail().noticeId());
         assertNull(waiting.getRefundQrCodeUrl());
         assertFalse(waiting.isPayoutStartRequired());
-        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, waiting.getRefundVersion(), "staff"));
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refundId, waiting.getRefundVersion(), bankOperator()));
         var fallback = new ManualRefundFallbackOpenRequest();
         fallback.setReason("Kiểm thử");
         assertThrows(AppException.class, () -> paymentRefundService.openManualFallback(refundId, fallback, admin()));
@@ -1280,7 +1325,7 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class, () -> bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), true, ""));
         assertFalse(updated.isWaitingForRecipientCorrection());
         assertTrue(updated.isPayoutStartRequired());
-        assertTrue(paymentRefundService.beginBankPayout(refundId, updated.getRefundVersion(), "staff").getRefundQrCodeUrl()
+        assertTrue(paymentRefundService.beginBankPayout(refundId, updated.getRefundVersion(), bankOperator()).getRefundQrCodeUrl()
                 .contains("acc=123456780321"));
 
         var context = org.springframework.security.core.context.SecurityContextHolder.getContext();
@@ -1354,7 +1399,7 @@ class ReservationScenarioIntegrationTest {
         assertFalse(review.isCanRequestRecipientCorrection());
         assertTrue(review.isPayoutReconciliationRequired());
         assertNull(review.getRefundQrCodeUrl());
-        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refund.getId(), review.getRefundVersion(), "staff"));
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(refund.getId(), review.getRefundVersion(), bankOperator()));
         var fallback = new ManualRefundFallbackOpenRequest();
         fallback.setReason("Kiểm tra giao dịch");
         assertThrows(AppException.class, () -> paymentRefundService.openManualFallback(refund.getId(), fallback, admin()));
@@ -1427,13 +1472,20 @@ class ReservationScenarioIntegrationTest {
         var account = cancellation("Tài khoản thử", true).getRefundRecipient();
         refundRecipientService.submitForRefund(id, account, owner, null);
         reloadPersistenceContext();
-        var original = paymentRefundService.beginBankPayout(id, paymentRefundService.getManualDetails(id).getRefundVersion(), "staff");
-        bookingNotices.requestCorrection(booking.getId(), id, original.getRefundVersion(), true, null);
+        var original = paymentRefundService.beginBankPayout(id, paymentRefundService.getManualDetails(id).getRefundVersion(), bankOperator());
+        try {
+            var actor = bankOperator();
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken(actor, null, actor.getAuthorities()));
+            bookingNotices.requestCorrection(booking.getId(), id, original.getRefundVersion(), true, null);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
         account.setAccountNumber("123456780654");
         refundRecipientService.submitForRefund(id, account, owner, null);
         reloadPersistenceContext();
         var current = paymentRefundService.getManualDetails(id);
-        if (startNewQr) current = paymentRefundService.beginBankPayout(id, current.getRefundVersion(), "staff");
+        if (startNewQr) current = paymentRefundService.beginBankPayout(id, current.getRefundVersion(), bankOperator());
         assertEquals(original.getRefundCode(), current.getRefundCode());
         assertNotEquals(original.getTransferContent(), current.getTransferContent());
         var debit = outgoingFor(refund);
@@ -2287,7 +2339,7 @@ class ReservationScenarioIntegrationTest {
         var beforePayout = paymentRefundService.getManualDetails(ready.getId());
         assertTrue(beforePayout.isPayoutStartRequired());
         assertNull(beforePayout.getRefundQrCodeUrl());
-        var manualDetails = paymentRefundService.beginBankPayout(ready.getId(), beforePayout.getRefundVersion(), "staff");
+        var manualDetails = paymentRefundService.beginBankPayout(ready.getId(), beforePayout.getRefundVersion(), bankOperator());
         assertEquals("012345678901", manualDetails.getAccountNumber());
         assertEquals("CUSTOMER TEST", manualDetails.getAccountHolderName());
         assertEquals("ICB", manualDetails.getBankCode());
@@ -2720,6 +2772,13 @@ class ReservationScenarioIntegrationTest {
                 .type(UserType.CUSTOMER)
                 .status(UserStatus.ACTIVE)
                 .build());
+    }
+
+    private User payoutOperator;
+
+    private User bankOperator() {
+        if (payoutOperator == null) payoutOperator = userRepository.save(staff());
+        return payoutOperator;
     }
 
     private User staff() {

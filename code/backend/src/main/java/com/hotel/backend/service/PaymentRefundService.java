@@ -830,7 +830,7 @@ public class PaymentRefundService {
     }
 
     @Transactional
-    public ManualRefundDetailsResponse beginBankPayout(String refundId, Long version, String actor) {
+    public ManualRefundDetailsResponse beginBankPayout(String refundId, Long version, User requestedBy) {
         lockRefundAggregate(refundId);
         var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
         if (refund.isWaitingForRecipientCorrection()) throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -839,19 +839,21 @@ public class PaymentRefundService {
                 || requiresBankReconciliation(refund)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không còn sẵn sàng để mở QR chuyển khoản");
         }
+        User actor = cashierShiftService.lockCashOperator(requestedBy);
         if (refund.getPayoutStartedAt() == null) {
             if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Tài khoản hoặc khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
             refund.setPayoutStartedAt(Instant.now());
-            refund.setPayoutStartedBy(actor);
+            refund.setPayoutStartedBy(actor.getUsername());
+            refund.setBankPayoutUserId(actor.getId());
             if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Cần đối soát giao dịch tiền ra cũ trước khi mở mã chuyển khoản.");
             refundRepository.saveAndFlush(refund);
             auditRefund(refund, ReservationAuditAction.REFUND, "Đã bắt đầu chuyển khoản qua QR, khóa người nhận để đối chiếu");
         }
-        if (!Objects.equals(actor, refund.getPayoutStartedBy())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+        if (!ownsPayout(refund, actor)) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                 "Một nhân viên khác đang thực hiện khoản chi này");
-        return getManualDetails(refundId);
+        return manualDetails(refundId, actor);
     }
 
     private void checkRefundCapacity(PaymentRefund refund) {
@@ -958,6 +960,10 @@ public class PaymentRefundService {
 
     @Transactional(readOnly = true)
     public ManualRefundDetailsResponse getManualDetails(String refundId) {
+        return manualDetails(refundId, authenticatedOperator());
+    }
+
+    private ManualRefundDetailsResponse manualDetails(String refundId, User actor) {
         PaymentRefund refund = refundRepository.findById(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
@@ -996,9 +1002,9 @@ public class PaymentRefundService {
                         || (refund.getRecipientQrVersion() != null && refund.isPayoutReconciliationRequired() && bankReportedDebit))
                 .payoutStartRequired(!refund.isWaitingForRecipientCorrection() && !reconcile && refund.getPayoutStartedAt() == null
                         && refund.isAwaitingBankConfirmation())
-                .payoutHandledByAnotherOperator(refund.getPayoutStartedAt() != null && !ownsPayout(refund))
+                .payoutHandledByAnotherOperator(refund.getPayoutStartedAt() != null && !ownsPayout(refund, actor))
                 .refundQrCodeUrl(!refund.isWaitingForRecipientCorrection() && !reconcile && refund.isAwaitingBankConfirmation() && !refund.isManualFallbackOpen()
-                        && refund.getPayoutStartedAt() != null && ownsPayout(refund)
+                        && refund.getPayoutStartedAt() != null && ownsPayout(refund, actor)
                         ? buildRefundQrCodeUrl(refund, recipient) : null)
                 .proofAssetId(refund.getProofAsset() != null ? refund.getProofAsset().getId() : null)
                 .proofImageUrl(refund.getProofAsset() != null ? refund.getProofAsset().receiptPath() : null)
@@ -1194,8 +1200,19 @@ public class PaymentRefundService {
     }
 
     boolean ownsPayout(PaymentRefund refund) {
+        return ownsPayout(refund, authenticatedOperator());
+    }
+
+    private User authenticatedOperator() {
         var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-        return auth == null || Objects.equals(auth.getName(), refund.getPayoutStartedBy());
+        return auth != null && auth.isAuthenticated() && auth.getPrincipal() instanceof User user ? user : null;
+    }
+
+    private boolean ownsPayout(PaymentRefund refund, User actor) {
+        return actor != null && actor.getId() != null
+                && actor.getStatus() == com.hotel.backend.constant.UserStatus.ACTIVE
+                && (actor.getType() == UserType.STAFF || actor.getType() == UserType.ADMIN)
+                && actor.getId().equals(refund.getBankPayoutUserId());
     }
 
     private String buildRefundQrCodeUrl(PaymentRefund refund, RefundRecipient recipient) {
@@ -1398,7 +1415,7 @@ public class PaymentRefundService {
                     "Khoản hoàn đã hoàn tất. Bạn có thể xem kết quả trong hồ sơ hoàn tiền.");
         }
         boolean leavingFallback = refund.isManualFallbackOpen();
-        if (!admin && (leavingFallback || !Objects.equals(operator.getUsername(), refund.getPayoutStartedBy())))
+        if (!admin && (leavingFallback || !ownsPayout(refund, operator)))
             throw new AccessDeniedException("Chỉ người thực hiện lệnh chuyển được ghi nhận trạng thái này");
         boolean verifyStandalone = request.getTransferState() == RefundQrReturnRequest.TransferState.VERIFIED_UNPAID;
         if (!refund.isAwaitingBankConfirmation() || (!leavingFallback && !verifyStandalone
@@ -1420,6 +1437,7 @@ public class PaymentRefundService {
             refund.setPayoutReconciliationRequired(false);
             refund.setPayoutStartedAt(null);
             refund.setPayoutStartedBy(null);
+            refund.setBankPayoutUserId(null);
             String message = "Đã đối soát khoản chưa gắn đơn và xác minh chưa chi. " + request.getEvidence().trim();
             refund.setMessage("Đã xác minh chưa chi, có thể bắt đầu lại khoản chuyển.");
             refundRepository.saveAndFlush(refund);
@@ -1430,8 +1448,8 @@ public class PaymentRefundService {
         refund.setManualFallbackOpenedBy(null);
         refund.setManualFallbackReason(null);
         boolean notSent = request.getTransferState() == RefundQrReturnRequest.TransferState.NOT_SENT;
-        boolean anotherOperator = refund.getPayoutStartedBy() != null
-                && !Objects.equals(operator.getUsername(), refund.getPayoutStartedBy());
+        boolean anotherOperator = refund.getPayoutStartedAt() != null
+                && !ownsPayout(refund, operator);
         boolean reconcile = !notSent || anotherOperator || requiresBankReconciliation(refund);
         refund.setPayoutReconciliationRequired(reconcile);
         String message = reconcile ? "Đã về mục QR, đang đối soát lệnh chuyển. Tạm khóa mã chuyển khoản."

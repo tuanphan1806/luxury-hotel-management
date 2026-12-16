@@ -75,6 +75,7 @@ public class BookingNoticeService {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy ghi kết quả kiểm tra giao dịch tại ngân hàng.");
         refund.setRecipientCorrectionRequestedAt(Instant.now());
         refund.setPayoutStartedAt(null);
+        refund.setBankPayoutUserId(null);
         refund.setPayoutStartedBy(null);
         refund.setPayoutReconciliationRequired(false);
         refund.setStatus(RefundStatus.REQUESTED);
