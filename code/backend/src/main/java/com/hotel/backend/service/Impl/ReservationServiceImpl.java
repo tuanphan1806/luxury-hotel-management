@@ -3182,6 +3182,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .reservationCode(reservation.getReservationCode())
                 .calculatedAt(now)
                 .paymentRevision(funds.revision())
+                .reservationVersion(reservation.getVersion())
                 .requiredAmount(projected.totalAmount())
                 .acceptedAmount(acceptedAmount)
                 .reservedRefundAmount(reservedRefundAmount)

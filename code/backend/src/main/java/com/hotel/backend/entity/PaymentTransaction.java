@@ -1,6 +1,7 @@
 package com.hotel.backend.entity;
 
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.PaymentPurpose;
 import com.hotel.backend.constant.PaymentStatus;
 import jakarta.persistence.*;
 import lombok.*;
@@ -69,6 +70,25 @@ public class PaymentTransaction {
     /** Số tiền QR yêu cầu ban đầu. */
     @Column(name = "expected_amount")
     private Long expectedAmount;
+
+    // Immutable quote accepted by the desk. A negative balance means credit already held.
+    @Column(name = "collection_intent", length = 12, updatable = false)
+    private String collectionIntent;
+
+    @Column(name = "confirmed_balance", updatable = false)
+    private Long confirmedBalance;
+
+    @Column(name = "confirmed_revision", length = 36, updatable = false)
+    private String confirmedRevision;
+
+    @Column(name = "confirmed_version", updatable = false)
+    private Long confirmedVersion;
+
+    public long authorizedAdvance() {
+        if (!"ADVANCE".equals(collectionIntent) || confirmedBalance == null || expectedAmount == null
+                || purpose != PaymentPurpose.FINAL_PAYMENT || roomFolioCollectionId != null) return 0;
+        return Math.max(0, expectedAmount - Math.max(0, confirmedBalance));
+    }
 
     /** Số tiền SePay xác nhận đã vào tài khoản merchant. */
     @Column(name = "received_amount")

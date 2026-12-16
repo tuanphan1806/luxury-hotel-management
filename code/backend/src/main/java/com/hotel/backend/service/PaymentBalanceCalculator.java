@@ -30,7 +30,7 @@ public class PaymentBalanceCalculator {
         long defaultAmount = reservation.getStatus() == ReservationStatus.PAYMENT_PENDING
                 ? getRequiredDepositAmount(reservation) : remainingAmount;
         return new PaymentBalance(defaultAmount, remainingAmount, ledger != null && ledger.blocked(),
-                ledger == null ? null : ledger.revision());
+                ledger == null ? null : ledger.revision(), requiredTotal - paidAmount, paidAmount);
     }
 
     // A late transfer for an earlier QR can put the entire stay on hold while
@@ -49,7 +49,12 @@ public class PaymentBalanceCalculator {
         var balance = resolve(reservation);
         Long amount = payment.effectiveExpectedAmount();
         if (balance.refundPending() || amount == null || amount <= 0) return false;
-        // A walk-in can pay only part on arrival. A checkout settles the entire balance.
+        if (payment.getCollectionIntent() != null) {
+            return java.util.Objects.equals(payment.getConfirmedBalance(), balance.signedBalance())
+                    && java.util.Objects.equals(payment.getConfirmedVersion(), reservation.getVersion())
+                    && java.util.Objects.equals(payment.getConfirmedRevision(), paymentRefundService.revisionBeforeQr(payment));
+        }
+        // Legacy checkout codes cover the entire balance. Walk-ins may pay part on arrival.
         return payment.getPurpose() == PaymentPurpose.WALK_IN
                 ? amount <= balance.remainingAmount() : amount == balance.defaultAmount();
     }
@@ -67,5 +72,9 @@ public class PaymentBalanceCalculator {
     }
 
     public record PaymentBalance(long defaultAmount, long remainingAmount, boolean refundPending,
-                                 String paymentRevision) {}
+                                 String paymentRevision, long signedBalance, long paidAmount) {
+        public PaymentBalance(long defaultAmount, long remainingAmount, boolean refundPending, String paymentRevision) {
+            this(defaultAmount, remainingAmount, refundPending, paymentRevision, remainingAmount, 0);
+        }
+    }
 }

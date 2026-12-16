@@ -1082,7 +1082,9 @@ public class SePayService {
                 ? reservationService.getProjectedCheckoutTotal(reservation.getId())
                 : reservation.getTotalAmount().longValue();
         long acceptedCapacity = Math.max(0L, reservationTotal - paidBefore);
-        long acceptedAmount = Math.min(expected, acceptedCapacity);
+        // An advance is authorized only by the original order. A lower bill cannot enlarge
+        // it and a transfer above the QR still goes through the existing excess workflow.
+        long acceptedAmount = Math.min(expected, acceptedCapacity + transaction.authorizedAdvance());
 
         transaction.setStatus(PaymentStatus.SUCCESS);
         transaction.setAcceptedAmount(acceptedAmount);
