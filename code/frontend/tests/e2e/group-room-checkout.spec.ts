@@ -151,7 +151,27 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await page.getByRole("button", {name: "Hủy QR và về phiếu phòng"}).click();
   await expect(qr).toBeVisible({timeout: 30000});
   expect((await get<QaPayment>("/api/payments/" + cancelled.transactionId)).status).toBe("CANCELLED");
+  // A full document reload loses in-memory credentials. Authenticate the cashier at cancellation.
+  const reloaded = await createQr();
+  expect(reloaded.transactionId).not.toBe(cancelled.transactionId);
+  await page.reload();
+  await expect(page.getByRole("button", {name:"Tài khoản", exact:true})).toBeVisible();
+  const restoredProfile = page.waitForResponse(r => r.url().endsWith("/api/user/me") && r.ok());
+  const abandon = page.waitForResponse(r => r.request().method() === "POST"
+    && r.url().endsWith("/api/payments/result/" + reloaded.transactionId + "/abandon"));
+  await page.getByRole("button", {name: "Hủy QR và về phiếu phòng"}).click();
+  const profile = (await (await restoredProfile).json()).data;
+  expect(profile.username).toBe(cashier.username);
+  const abandoned = await abandon;
+  expect(abandoned.status()).toBe(204);
+  expect(await abandoned.request().headerValue("X-Desk-Operator")).toBe("STAFF:" + profile.id);
+  const authorization = await abandoned.request().headerValue("authorization");
+  expect(authorization).toMatch(/^Bearer .+/);
+  headers.Authorization = authorization!;
+  await expect(qr).toBeVisible({timeout: 30000});
+  expect((await get<QaPayment>("/api/payments/" + reloaded.transactionId)).status).toBe("CANCELLED");
   const payment = await createQr();
+  expect(payment.transactionId).not.toBe(reloaded.transactionId);
   expect(payment.transactionId).not.toBe(cancelled.transactionId);
   await expect(page.getByRole("heading", {name: "Thanh toán phiếu phòng"})).toBeVisible();
   expect((await get<Slots>(departures)).occupied).toHaveLength(3);

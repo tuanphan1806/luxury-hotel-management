@@ -57,6 +57,9 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
   const [logoutFailed, setLogoutFailed] = useState(false);
   const [chatReady, setChatReady] = useState(false);
   const [user, setUser] = useState<MainAccount | null>(null);
+  const isPaymentResult = pathname === "/booking/payment-result";
+  const [deferredProfile, setDeferredProfile] = useState(false);
+  const profileOnOpen = useRef<(() => void) | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
@@ -97,8 +100,10 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
     const syncCurrentUser = async () => {
       const profile = await authSession.getCurrentUser<CurrentUserProfile>(false);
       if (!active) return;
+      setDeferredProfile(false);
       if (!profile) {
         setUser(null);
+        setAccountMenuOpen(false);
         return;
       }
 
@@ -121,19 +126,33 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
       }
     };
 
-    const hasCachedUser = loadCachedUser();
-    if (hasCachedUser) void syncCurrentUser();
     const unwatch = watchAccountChange(() => {
       active = false;
+      profileOnOpen.current = null;
+      setDeferredProfile(false);
       setUser(null);
       if (window.location.pathname.startsWith("/booking/payment-result")) router.replace("/login");
       else window.location.reload();
     });
+    // Older desks load the public QR as a new document. A background /me here
+    // would rotate the shared cookie just as the cashier navigates back.
+    if (isPaymentResult && browserLocal.getItem("user")) {
+      setUser(null);
+      setDeferredProfile(true);
+      profileOnOpen.current = () => {
+        profileOnOpen.current = null;
+        void syncCurrentUser();
+      };
+    } else {
+      setDeferredProfile(false);
+      if (loadCachedUser()) void syncCurrentUser();
+    }
     return () => {
       active = false;
+      profileOnOpen.current = null;
       unwatch();
     };
-  }, [router]);
+  }, [isPaymentResult, router]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setChatReady(true), 1_200);
@@ -361,28 +380,30 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
               <FavoriteRoomsMenu open={favoriteMenuOpen} onClose={() => setFavoriteMenuOpen(false)} />
             </div>
 
-            {mounted && user ? (
+            {mounted && (user || deferredProfile) ? (
               <div ref={accountMenuRef} className="relative">
                 <button
                   type="button"
                   aria-expanded={accountMenuOpen}
                   aria-controls="guest-account-menu"
+                  aria-busy={deferredProfile && accountMenuOpen}
                   onClick={() => {
+                    profileOnOpen.current?.();
                     setAccountMenuOpen((open) => !open);
                     setLanguageMenuOpen(false);
                     setFavoriteMenuOpen(false);
                   }}
                   className="flex min-h-12 max-w-56 items-center gap-2.5 rounded-full border border-[#0F2A43]/18 bg-[#FBFAF6] py-1.5 pl-1.5 pr-3 text-left transition hover:border-[#B8944F] focus:outline-none focus:ring-2 focus:ring-[#B8944F]"
                 >
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0F2A43] font-serif text-sm font-bold uppercase text-[#F1F0EA]">{user.fullName.trim().charAt(0) || "U"}</span>
+                  {user && <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#0F2A43] font-serif text-sm font-bold uppercase text-[#F1F0EA]">{user.fullName.trim().charAt(0) || "U"}</span>}
                   <span className="min-w-0 flex-1 leading-tight">
-                    <span className="block truncate text-xs font-bold text-[#0F2A43]">{user.fullName}</span>
-                    <span className="mt-1 block truncate text-[9px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{accountRoleLabel}</span>
+                    <span className="block truncate text-xs font-bold text-[#0F2A43]">{user?.fullName ?? (accountMenuOpen ? localize("Đang tải tài khoản…", "Loading account…") : localize("Tài khoản", "Account"))}</span>
+                    {user && <span className="mt-1 block truncate text-[9px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{accountRoleLabel}</span>}
                   </span>
                   <svg aria-hidden="true" viewBox="0 0 20 20" className={`h-4 w-4 shrink-0 text-[#66727C] transition ${accountMenuOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m6 8 4 4 4-4" /></svg>
                 </button>
 
-                {accountMenuOpen && (
+                {accountMenuOpen && user && (
                   <div id="guest-account-menu" className="ux-popover-enter absolute right-0 top-full z-[80] mt-3 w-[19.5rem] overflow-hidden rounded-[1.25rem] border border-[#0F2A43]/14 bg-[#FBFAF6] shadow-[0_24px_70px_rgba(15,42,67,0.22)]">
                     <div className="relative overflow-hidden bg-[#0F2A43] px-5 py-5 text-white">
                       <div aria-hidden="true" className="absolute -right-8 -top-10 h-32 w-32 rounded-full border border-[#B8944F]/24" />
@@ -467,7 +488,10 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
               aria-expanded={mobileMenuOpen}
               aria-controls="main-mobile-navigation"
               aria-label={mobileMenuOpen ? localize("Đóng trình đơn", "Close menu") : localize("Mở trình đơn", "Open menu")}
-              onClick={() => setMobileMenuOpen((open) => !open)}
+              onClick={() => {
+                profileOnOpen.current?.();
+                setMobileMenuOpen((open) => !open);
+              }}
               className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#0F2A43]/18 bg-[#F1F0EA] text-[#0F2A43] transition hover:border-[#B8944F] hover:bg-[#F0EADF] focus:outline-none focus:ring-2 focus:ring-[#B8944F] focus:ring-offset-2 focus:ring-offset-[#DCE3E8]"
             >
               <span className="sr-only">{localize("Trình đơn", "Menu")}</span>
@@ -549,6 +573,8 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
                     {t("logout")}
                   </button>
                 </div>
+              ) : deferredProfile ? (
+                <p role="status" className="text-sm text-[#0F2A43]">{localize("Đang tải tài khoản…", "Loading account…")}</p>
               ) : mounted ? (
                 <div className="grid grid-cols-2 gap-3">
                   <Link href="/login" onClick={closeMobileMenu} className="inline-flex min-h-11 items-center justify-center rounded-lg border border-[#0F2A43]/16 bg-white px-4 text-sm font-bold text-[#0F2A43] transition hover:bg-[#E5E9ED] focus:outline-none focus:ring-2 focus:ring-[#B8944F]">

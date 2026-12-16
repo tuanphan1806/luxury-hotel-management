@@ -6,7 +6,7 @@ import React, { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
-import { apiClient, publicApiClient } from "@/lib/api";
+import { apiClient, authSession, publicApiClient } from "@/lib/api";
 import { clearGuestReservationToken, getGuestReservationToken } from "@/lib/guest-reservation-token";
 
 interface VerifiedPaymentResult {
@@ -298,6 +298,8 @@ function PaymentResultContent() {
       if (isDeposit && guestReservationToken) {
         await publicApiClient.post(path, null, { headers: { "X-Guest-Token": guestReservationToken } });
       } else {
+        // The public QR does not restore a session on mount. Check the actor before a protected write.
+        if (!(await authSession.isAuthenticated())) throw new Error("Session unavailable");
         await apiClient.post(path);
       }
       if (staffRoomFolio && paymentRef.current) {
