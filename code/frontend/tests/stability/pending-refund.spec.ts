@@ -1,6 +1,42 @@
 import { expect, test } from '@playwright/test';
 import { qaData } from '../qa/room-folio-stay';
-import { excess, openDesk } from './settlement';
+import { desk, excess, openDesk, type Balance, type Invoice } from './settlement';
+
+test('U01 admin review uses the saved refund amounts and leaves the obligation untouched', async ({page, request}, info) => {
+  const s = await excess(request);
+  const before = await s.balance();
+  const created = await qaData<{status:string}>(await s.post(
+    '/api/reservations/' + s.booking.id + '/checkout-reconciliation-requests',
+    { reasonCode:'LEDGER_DATA_INCONSISTENCY', note:'QA kiểm tra bản lưu đối soát và khoản hoàn tại quầy.' },
+  ));
+  expect(created.status).toBe('PENDING');
+  await openDesk(page, '/dashboard/reconciliation-requests', {username:'admin',password:'123456'});
+  const card = page.getByRole('article').filter({hasText:s.booking.reservationCode});
+  await expect(card.getByRole('heading')).toHaveText('Số liệu sổ kế toán chưa khớp');
+  await expect(card).toContainText('Tạm tính sau hoàn');
+  await expect(card).toContainText('Chờ kiểm tra');
+  await expect(card).not.toContainText(/PENDING|LEDGER_DATA|100000 VND/);
+  await expect(card.getByRole('listitem').filter({hasText:/chờ hoàn tiền/i})).toContainText(/100\.000\s*₫/);
+  for (const width of [1440,768,390]) {
+    await page.setViewportSize({width,height:900});
+    expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await card.screenshot({path:info.outputPath('review-' + width + '.png')});
+  }
+  // The admin UI login retired the original API session.
+  const admin = await desk(request);
+  const path = '/api/reservations/' + s.booking.id;
+  expect(await admin.read<Balance>(path + '/checkout-reconciliation')).toMatchObject({
+    reservedRefundAmount:100000, refundPending:true, acceptedAmount:before.acceptedAmount,
+  });
+  await qaData(await admin.patch('/api/payments/refund/' + s.refund.refundId + '/cancel', {reason:'QA restore charge'}));
+  await qaData(await admin.patch(s.checkout + '/additional-fee', {
+    additionalFee:100000, reasonCode:'QA_EXTRA_FEE', reason:'Khôi phục phụ phí kiểm thử',
+  }));
+  await qaData(await admin.patch(s.checkout, {}));
+  expect(await admin.read<Invoice>(path + '/invoice')).toMatchObject({
+    grossPaidAmount:s.paid, netPaidAmount:s.paid, balanceAmount:0, completedRefundAmount:0,
+  });
+});
 
 test('P1-02 desktop, tablet and mobile keep collection paused until the refund is resolved', async ({ page, request }, info) => {
   const s = await excess(request);
@@ -13,6 +49,9 @@ test('P1-02 desktop, tablet and mobile keep collection paused until the refund i
     await page.setViewportSize({ width, height: 900 });
     await expect(page.getByText(/Tạm dừng thu thêm/)).toBeVisible();
     await expect(page.getByText(/Đang chờ hoàn tiền ·/)).toContainText('100.000');
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).not.toContainText(/\b(?:MISMATCH|MATCHED|PENDING)\b|100000 VND/);
+    await expect(dialog.getByRole('listitem').filter({hasText:/chờ hoàn tiền/i})).toContainText(/100\.000\s*₫/);
     await expect(page.getByRole('button', { name: /^(Thu tiền mặt|Tạo QR|Hoàn tất trả phòng)$/ })).toHaveCount(0);
     await expect(page.getByRole('dialog').getByText(/Khách cần thanh toán thêm|Đã thanh toán đủ/)).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

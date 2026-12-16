@@ -10,6 +10,7 @@ import { useReceiptUrl } from "@/lib/use-receipt-url";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
+import { checkoutIssue, checkoutIssueLabels, checkoutReason, formatVND } from "@/lib/checkout-reconciliation";
 import { apiClient, cachedGet, getApiErrorCode, getApiErrorStatus } from "@/lib/api";
 import Toast from "@/components/UI/Toast";
 import CancellationOperationsModal from "@/components/reservations/CancellationOperationsModal";
@@ -518,11 +519,6 @@ const getApiValidationMessages = (error: unknown): string[] => {
     (item): item is string => typeof item === "string" && Boolean(item.trim()),
   );
 };
-
-const formatVND = (value?: number) =>
-  typeof value === "number"
-    ? value.toLocaleString("vi-VN", { style: "currency", currency: "VND", maximumFractionDigits: 0 })
-    : "-";
 
 const formatDate = (value?: string) => {
   if (!value) return "-";
@@ -2153,7 +2149,7 @@ export default function ReservationsManagement() {
       );
       clearIdempotencyKey(scope);
       setIsCheckoutEscalationOpen(false);
-      showToast("Đã gửi snapshot đối soát lệch cho ADMIN. Reservation chưa được checkout.", "success");
+      showToast("Đã gửi kết quả đối soát cho quản trị viên. Đơn vẫn đang lưu trú.", "success");
     } catch (error: unknown) {
       setCheckoutEscalationError(getApiErrorMessage(error, "Không thể gửi yêu cầu ADMIN đối soát"));
     } finally {
@@ -3837,14 +3833,12 @@ export default function ReservationsManagement() {
               <p className="mt-1 text-sm text-[#66727C]">{localize("Kiểm tra tiền phòng, phụ phí và khoản đã thanh toán trước khi trả phòng.", "Review room charges, fees and payments before checkout.")}</p>
             </div>
             <div className={`mx-6 mt-5 rounded-xl border p-4 ${finalPayment.reconciliationStatus === "MATCHED" ? "border-emerald-200 bg-emerald-50" : "border-amber-300 bg-amber-50"}`}>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className={`text-xs font-black uppercase tracking-wider ${finalPayment.reconciliationStatus === "MATCHED" ? "text-emerald-700" : "text-amber-800"}`}>{finalPayment.reconciliationStatus === "MATCHED" ? localize("Đối soát đã khớp", "Reconciliation matched") : localize("Đối soát đang lệch", "Reconciliation mismatch")}</p>
-                  <p className="mt-1 text-lg font-bold tabular-nums text-[#0F2A43]">{finalPayment.refundPending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Đã thu", "Collected")}: {formatVND(finalPayment.paidAmount)} <span className="px-1 text-[#A39B92]">/</span> {finalPayment.refundPending ? localize("Tổng hóa đơn", "Bill total") : localize("Cần thu", "Required")}: {formatVND(finalPayment.totalAmount)}</p>
-                </div>
-                <span className={`rounded-full px-3 py-1 text-xs font-bold ${finalPayment.reconciliationStatus === "MATCHED" ? "bg-emerald-700 text-white" : "bg-amber-700 text-white"}`}>{finalPayment.reconciliationStatus}</span>
+              <p className={`text-xs font-black uppercase tracking-wider ${finalPayment.reconciliationStatus === "MATCHED" ? "text-emerald-700" : "text-amber-800"}`}>{finalPayment.reconciliationStatus === "MATCHED" ? localize("Đối soát đã khớp", "Reconciliation matched") : localize("Đối soát chưa khớp", "Reconciliation mismatch")}</p>
+              <div className="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-lg font-bold tabular-nums text-[#0F2A43]">
+                <p>{finalPayment.refundPending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Đã thu", "Collected")}: {formatVND(finalPayment.paidAmount)}</p>
+                <p>{finalPayment.refundPending ? localize("Tổng hóa đơn", "Bill total") : localize("Cần thu", "Required")}: {formatVND(finalPayment.totalAmount)}</p>
               </div>
-              {finalPayment.blockingReasons.length > 0 && <ul className="mt-3 list-disc space-y-1 pl-5 text-xs font-medium text-amber-900">{finalPayment.blockingReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
+              {finalPayment.blockingReasons.length > 0 && <ul className="mt-3 list-disc space-y-1 pl-5 text-xs font-medium text-amber-900">{finalPayment.blockingReasons.map((reason) => <li key={reason}>{checkoutReason(reason, localize)}</li>)}</ul>}
             </div>
             <div className="grid gap-5 p-6 md:grid-cols-[1.15fr_0.85fr]">
               <div className="rounded-xl border border-[#0F2A43]/10 bg-[#F1F0EA] p-5">
@@ -3909,7 +3903,7 @@ export default function ReservationsManagement() {
             {finalPayment.reconciliationStatus === "MISMATCH" && (
               <div className="mx-6 mb-5 rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div><p className="text-xs font-black uppercase tracking-[0.14em] text-[#80632F]">{localize("Xử lý theo nguyên nhân", "Resolve the cause")}</p><p className="mt-1 text-sm text-[#66727C]">{localize("Hoàn tất nghiệp vụ thật trước; hệ thống sẽ tự đối soát lại.", "Complete the real business operation first; reconciliation refreshes automatically.")}</p></div>
+                  <div><p className="text-xs font-black uppercase tracking-[0.14em] text-[#80632F]">{localize("Xử lý theo nguyên nhân", "Resolve the cause")}</p><p className="mt-1 text-sm text-[#66727C]">{localize("Hệ thống sẽ tự đối soát lại sau khi bạn xử lý các khoản còn vướng.", "Complete the real business operation first; reconciliation refreshes automatically.")}</p></div>
                   {(finalPayment.paymentPending || finalPayment.refundPending) && <button type="button" disabled={isActionLoading} onClick={() => void openFinalPayment(selectedReservation)} className="min-h-10 rounded-lg border border-[#0F2A43]/20 bg-white px-4 text-xs font-bold text-[#0F2A43] hover:border-[#B8944F] disabled:opacity-50">{localize("Kiểm tra lại trạng thái", "Refresh status")}</button>}
                 </div>
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -3926,8 +3920,8 @@ export default function ReservationsManagement() {
                       <p className="mt-1 text-xs leading-5 text-rose-700">{localize("Thu đúng số còn thiếu bằng tiền mặt hoặc tạo QR thanh toán cuối.", "Collect the exact balance in cash or create a final-payment QR.")}</p>
                       {cashierShiftRequired ? (
                         <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
-                          <p className="text-xs font-bold text-amber-900">{localize("Bạn chưa check-in ca làm việc", "You have not checked in")}</p>
-                          <p className="mt-1 text-xs leading-5 text-amber-800">{localize("STAFF cần check-in lịch được phân công; hệ thống sẽ mở ca thu ngân đúng người tự động. Sau đó quay lại đơn và nhấn Thu tiền mặt.", "STAFF must check in to an assigned work schedule; the system then opens the correct cashier shift automatically. Return and collect cash again.")}</p>
+                          <p className="text-xs font-bold text-amber-900">{localize("Bạn chưa vào ca làm việc", "You have not checked in")}</p>
+                          <p className="mt-1 text-xs leading-5 text-amber-800">{localize("Hãy vào ca theo lịch được phân công. Hệ thống sẽ tự mở ca thu ngân. Sau đó, quay lại đơn và chọn Thu tiền mặt.", "Check in for your assigned shift. Your cashier shift will open automatically. Then return to the reservation and select Collect cash.")}</p>
                           <div className="mt-3 flex flex-wrap gap-2">
                             <Link href="/dashboard/work-schedules" className="inline-flex min-h-10 items-center rounded-lg bg-[#0F2A43] px-4 text-xs font-bold text-white transition hover:bg-[#173D5F]">
                               {localize("Check-in ca làm việc", "Check in to work shift")}
@@ -3942,8 +3936,8 @@ export default function ReservationsManagement() {
                       )}
                     </div>
                   )}
-                  {(finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Cần tạo khoản hoàn", "Refund must be created")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Tạo refund đúng số tiền; chỉ khớp sau khi refund hoàn tất.", "Create the exact refund; matching occurs only after completion.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
-                  {finalPayment.paymentPending && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm font-bold text-sky-900">{localize("Payment đang chờ xác nhận", "Payment is pending")}</p><p className="mt-1 text-xs leading-5 text-sky-800">{localize("Không tạo giao dịch trùng. Chờ webhook hoặc kiểm tra giao dịch SePay đang chờ.", "Do not create a duplicate. Wait for the webhook or review the pending SePay transaction.")}</p></div>}
+                  {(finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Cần tạo khoản hoàn", "Refund must be created")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Tạo yêu cầu hoàn đúng số tiền. Hệ thống sẽ đối soát lại khi hoàn tất.", "Request the exact refund amount. Reconciliation runs again when the refund is complete.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
+                  {finalPayment.paymentPending && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm font-bold text-sky-900">{localize("Giao dịch đang chờ xác nhận", "Payment is pending")}</p><p className="mt-1 text-xs leading-5 text-sky-800">{localize("Hãy chờ hệ thống xác nhận hoặc kiểm tra giao dịch SePay trước khi thu tiếp.", "Wait for confirmation or check the pending SePay transaction before collecting again.")}</p></div>}
                   <div className="rounded-xl border border-orange-200 bg-orange-50/60 p-4">
                     <p className="text-sm font-bold text-orange-900">
                       {localize("Có phụ phí phát sinh?", "Is there an additional charge?")}
@@ -3959,7 +3953,7 @@ export default function ReservationsManagement() {
                     </button>
                   </div>
                 </div>
-                <div className="mt-4 border-t border-[#0F2A43]/10 pt-3 text-right"><button type="button" disabled={isActionLoading} onClick={openCheckoutEscalation} className="min-h-10 rounded-lg px-3 text-xs font-bold text-[#66727C] underline decoration-dotted underline-offset-4 hover:bg-amber-50 hover:text-amber-900 disabled:opacity-50">{localize("Vẫn lệch do lỗi kỹ thuật? Gửi ADMIN xử lý ngoại lệ", "Still mismatched due to a technical issue? Send an ADMIN exception")}</button></div>
+                <div className="mt-4 border-t border-[#0F2A43]/10 pt-3 text-right"><button type="button" disabled={isActionLoading} onClick={openCheckoutEscalation} className="min-h-10 rounded-lg px-3 text-xs font-bold text-[#66727C] underline decoration-dotted underline-offset-4 hover:bg-amber-50 hover:text-amber-900 disabled:opacity-50">{localize("Vẫn lệch do lỗi kỹ thuật? Gửi quản trị viên kiểm tra", "Still mismatched due to a technical issue? Request an administrator review")}</button></div>
               </div>
             )}
             <div className="flex flex-wrap justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
@@ -4137,16 +4131,16 @@ export default function ReservationsManagement() {
           <section className="flex min-h-0 flex-1 flex-col">
             <header className="border-b border-[#0F2A43]/10 bg-amber-50 px-6 py-5">
               <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-800">{localize("Ngoại lệ kỹ thuật", "Technical exception")}</p>
-              <h2 id="checkout-escalation-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Yêu cầu ADMIN kiểm tra đối soát", "Request ADMIN reconciliation review")}</h2>
-              <p className="mt-1 text-sm leading-5 text-[#66727C]">{localize("Yêu cầu này chỉ lưu snapshot và lý do. Reservation vẫn CHECKED_IN, không xóa công nợ và không tự checkout.", "This request stores only the snapshot and reason. The reservation remains CHECKED_IN; no debt is waived and checkout is not triggered.")}</p>
+              <h2 id="checkout-escalation-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Yêu cầu quản trị viên kiểm tra đối soát", "Request an administrator review")}</h2>
+              <p className="mt-1 text-sm leading-5 text-[#66727C]">{localize("Yêu cầu chỉ lưu kết quả đối soát và lý do. Đơn vẫn đang lưu trú, công nợ được giữ nguyên.", "Only the reconciliation details and reason are saved. The guest remains checked in and the balance stays unchanged.")}</p>
             </header>
             <div className="lux-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
               <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#F1F0EA] p-4 text-sm"><div><p className="text-xs text-[#66727C]">{finalPayment.refundPending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Đã thu", "Collected")}</p><p className="mt-1 font-bold tabular-nums text-[#0F2A43]">{formatVND(finalPayment.paidAmount)}</p></div><div className="text-right"><p className="text-xs text-[#66727C]">{localize("Tổng hóa đơn", "Bill total")}</p><p className="mt-1 font-bold tabular-nums text-[#0F2A43]">{formatVND(finalPayment.totalAmount)}</p></div></div>
-              <label className="block text-sm font-semibold text-[#0F2A43]">{localize("Nhóm lỗi", "Issue type")} *<select autoFocus value={checkoutEscalationForm.reasonCode} onChange={(event) => setCheckoutEscalationForm((current) => ({ ...current, reasonCode: event.target.value }))} className="mt-2 min-h-11 w-full rounded-lg border border-[#0F2A43]/15 bg-white px-3 text-sm outline-none focus:border-[#B8944F]"><option value="PROVIDER_EVENT_UNMATCHED">{localize("Event SePay chưa ghép đúng", "Unmatched SePay event")}</option><option value="LEDGER_DATA_INCONSISTENCY">{localize("Dữ liệu ledger không nhất quán", "Ledger data inconsistency")}</option><option value="MIGRATION_DATA_INCONSISTENCY">{localize("Sai lệch dữ liệu migration/legacy", "Migration or legacy inconsistency")}</option><option value="OTHER_TECHNICAL_EXCEPTION">{localize("Lỗi tích hợp khác", "Other integration issue")}</option></select></label>
-              <label className="block text-sm font-semibold text-[#0F2A43]">{localize("Đã kiểm tra và phát hiện", "Investigation note")} *<textarea rows={4} maxLength={1000} value={checkoutEscalationForm.note} onChange={(event) => { setCheckoutEscalationForm((current) => ({ ...current, note: event.target.value })); setCheckoutEscalationError(""); }} placeholder={localize("Nêu event/payment/refund liên quan và các bước nghiệp vụ đã thử", "Describe related events/payments/refunds and normal fixes already attempted")} className="mt-2 w-full resize-none rounded-lg border border-[#0F2A43]/15 px-3 py-2 text-sm outline-none focus:border-[#B8944F]" /></label>
+              <label className="block text-sm font-semibold text-[#0F2A43]">{localize("Nhóm lỗi", "Issue type")} *<select autoFocus value={checkoutEscalationForm.reasonCode} onChange={(event) => setCheckoutEscalationForm((current) => ({ ...current, reasonCode: event.target.value }))} className="mt-2 min-h-11 w-full rounded-lg border border-[#0F2A43]/15 bg-white px-3 text-sm outline-none focus:border-[#B8944F]">{Object.keys(checkoutIssueLabels).map(code => <option key={code} value={code}>{checkoutIssue(code, localize)}</option>)}</select></label>
+              <label className="block text-sm font-semibold text-[#0F2A43]">{localize("Đã kiểm tra và phát hiện", "Investigation note")} *<textarea rows={4} maxLength={1000} value={checkoutEscalationForm.note} onChange={(event) => { setCheckoutEscalationForm((current) => ({ ...current, note: event.target.value })); setCheckoutEscalationError(""); }} placeholder={localize("Nêu giao dịch thu, hoàn tiền liên quan và các bước đã thử", "Describe related events/payments/refunds and normal fixes already attempted")} className="mt-2 w-full resize-none rounded-lg border border-[#0F2A43]/15 px-3 py-2 text-sm outline-none focus:border-[#B8944F]" /></label>
               {checkoutEscalationError && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm font-semibold text-rose-700">{checkoutEscalationError}</p>}
             </div>
-            <footer className="flex flex-col-reverse gap-3 border-t border-[#0F2A43]/10 px-6 py-4 sm:flex-row sm:justify-end"><button type="button" disabled={isActionLoading} onClick={() => setIsCheckoutEscalationOpen(false)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-50">{localize("Quay lại đối soát", "Back")}</button><button type="button" disabled={isActionLoading || !checkoutEscalationForm.note.trim()} onClick={() => void submitCheckoutEscalation()} className="min-h-11 rounded-lg bg-amber-700 px-5 text-sm font-bold text-white hover:bg-amber-800 disabled:opacity-50">{isActionLoading ? localize("Đang gửi...", "Sending...") : localize("Gửi cho ADMIN", "Send to ADMIN")}</button></footer>
+            <footer className="flex flex-col-reverse gap-3 border-t border-[#0F2A43]/10 px-6 py-4 sm:flex-row sm:justify-end"><button type="button" disabled={isActionLoading} onClick={() => setIsCheckoutEscalationOpen(false)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-50">{localize("Quay lại đối soát", "Back")}</button><button type="button" disabled={isActionLoading || !checkoutEscalationForm.note.trim()} onClick={() => void submitCheckoutEscalation()} className="min-h-11 rounded-lg bg-amber-700 px-5 text-sm font-bold text-white hover:bg-amber-800 disabled:opacity-50">{isActionLoading ? localize("Đang gửi...", "Sending...") : localize("Gửi cho quản trị viên", "Send to administrator")}</button></footer>
           </section>
         </ViewportModal>
       )}

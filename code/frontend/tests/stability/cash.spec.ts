@@ -115,7 +115,11 @@ test('P1-01 staff without a shift must check in before taking cash', async ({ pa
   await openDesk(page, s.url);
   await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
   await page.getByRole('button', { name: 'Thu tiền mặt', exact: true }).click();
-  await expect(page.getByText('Bạn chưa check-in ca làm việc', { exact: true })).toBeVisible();
+  await expect(page.getByText('Bạn chưa vào ca làm việc', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Check-in ca làm việc', exact: true }))
+    .toHaveAttribute('href', '/dashboard/work-schedules');
+  await expect(page.getByRole('button', { name: 'Đã mở ca · thử lại', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog').getByRole('button', { name: /^(Thu tiền mặt|Tạo QR)$/ })).toHaveCount(0);
   expect((await s.balance()).acceptedAmount).toBe(0);
   const staff = await desk(request, 'staff1');
   const blocked = await staff.post('/api/payments/cash', s.tender(await s.balance()));
