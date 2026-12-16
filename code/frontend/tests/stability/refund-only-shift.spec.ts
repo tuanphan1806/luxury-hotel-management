@@ -32,10 +32,18 @@ test('REG14 · verify unpaid and release a disabled owner without erasing the or
  const newShift='/api/accounting/cashier-shifts/'+next.close.shiftId;
  expect(await s.read(oldShift)).toMatchObject({status:'OPEN',cashIncomeAmount:s.paid,cashRefundAmount:0});
  expect(await s.read(newShift)).toMatchObject({status:'OPEN',expectedCashAmount:-37000,cashRefundAmount:37000});
+ const list=async()=> (await s.read<{content:{id:number}[]}>('/api/accounting/cashier-shifts?page=0&size=20')).content;
+ expect((await list()).find(row=>row.id===next.close.shiftId)).toMatchObject({
+   expectedCashAmount:-37000,cashIncomeAmount:0,cashRefundAmount:37000});
  await next.close();
  expect(await s.read(newShift)).toMatchObject({status:'CLOSED',expectedCashAmount:-37000,
    cashIncomeAmount:0,cashRefundAmount:37000});
  expect(sql('SELECT expected_cash_amount,counted_cash_amount IS NULL,variance_amount IS NULL FROM cashier_shifts WHERE id='+next.close.shiftId)).toBe('-37000|t|t');
+ const detail=await s.read<Record<string,number>>(newShift);
+ expect((await list()).find(row=>row.id===next.close.shiftId)).toMatchObject({
+   status:'CLOSED',expectedCashAmount:-37000,cashIncomeAmount:0,cashRefundAmount:37000,
+   transferIncomeAmount:detail.transferIncomeAmount,transferRefundAmount:detail.transferRefundAmount,
+   totalIncomeAmount:detail.totalIncomeAmount,totalRefundAmount:detail.totalRefundAmount,netAmount:detail.netAmount});
  expect(await s.close()).toMatchObject({grossPaidAmount:s.paid,completedRefundAmount:37000,netPaidAmount:s.paid-37000});
  expect(sql("SELECT count(*) FROM cash_movements m JOIN payment_refunds r ON r.id=m.refund_id "+
    "AND r.reservation_id=m.reservation_id AND r.cash_claim_user_id=m.created_by AND r.cash_claim_shift_id=m.cashier_shift_id "+

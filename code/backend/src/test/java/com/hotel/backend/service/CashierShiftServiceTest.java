@@ -330,6 +330,10 @@ class CashierShiftServiceTest {
                 org.mockito.Mockito.mock(CashMovementRepository.CashShiftMovementSummary.class);
         when(summary.getShiftId()).thenReturn(shift.getId());
         when(summary.getMovementCount()).thenReturn(3L);
+        when(summary.getCashIncome()).thenReturn(BigDecimal.valueOf(700_000));
+        when(summary.getCashRefund()).thenReturn(BigDecimal.valueOf(80_000));
+        when(summary.getTransferIncome()).thenReturn(BigDecimal.valueOf(120_000));
+        when(summary.getTransferRefund()).thenReturn(BigDecimal.valueOf(50_000));
         when(summary.getExpectedCash()).thenReturn(BigDecimal.valueOf(620_000L));
         when(shiftRepository.findAllByOpenedById(eq(staff.getId()), any()))
                 .thenReturn(new PageImpl<>(List.of(shift)));
@@ -342,7 +346,12 @@ class CashierShiftServiceTest {
         assertEquals(3L, response.getContent().get(0).movementCount());
         assertEquals(BigDecimal.valueOf(620_000L),
                 response.getContent().get(0).expectedCashAmount());
+        var listed = response.getContent().get(0);
+        assertEquals(BigDecimal.valueOf(820_000), listed.totalIncomeAmount());
+        assertEquals(BigDecimal.valueOf(130_000), listed.totalRefundAmount());
+        assertEquals(BigDecimal.valueOf(690_000), listed.netAmount());
         verify(movementRepository).summarizeByCashierShiftIds(List.of(shift.getId()));
+        verify(movementRepository, never()).findAllByCashierShiftIdOrderByOccurredAtUtcAscIdAsc(any());
     }
 
     @Test

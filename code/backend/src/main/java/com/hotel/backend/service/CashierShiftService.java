@@ -235,13 +235,10 @@ public class CashierShiftService {
             BigDecimal currentExpected = summary != null
                     ? nullSafeMoney(summary.getExpectedCash())
                     : BigDecimal.ZERO;
-            long movementCount = summary != null && summary.getMovementCount() != null
-                    ? summary.getMovementCount()
-                    : 0L;
             BigDecimal expected = ACTIVE_STATUSES.contains(shift.getStatus())
                     ? currentExpected
                     : shift.getExpectedCashAmount();
-            return toResponse(shift, false, expected, movementCount);
+            return toResponse(shift, false, expected, summary);
         });
     }
 
@@ -697,7 +694,7 @@ public class CashierShiftService {
             CashierShift shift,
             boolean includeMovements,
             BigDecimal expectedOverride,
-            Long movementCountOverride) {
+            CashMovementRepository.CashShiftMovementSummary summary) {
         List<CashMovementResponse> movements = includeMovements
                 ? movementRepository.findAllByCashierShiftIdOrderByOccurredAtUtcAscIdAsc(shift.getId())
                         .stream().map(this::toResponse).toList()
@@ -708,20 +705,22 @@ public class CashierShiftService {
                     || shift.getStatus() == CashierShiftStatus.CLOSING
                     ? expectedCash(shift.getId())
                     : shift.getExpectedCashAmount();
-        BigDecimal cashIncome = movements.stream()
+        // History has a single aggregate query per page. It intentionally
+        // omits movement details, while reporting the same money as GET by ID.
+        BigDecimal cashIncome = summary != null ? nullSafeMoney(summary.getCashIncome()) : movements.stream()
                 .filter(movement ->
                         movement.movementType() == CashMovementType.CASH_PAYMENT
                                 && movement.direction() == CashMovementDirection.IN)
                 .map(CashMovementResponse::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal cashRefund = movements.stream()
+        BigDecimal cashRefund = summary != null ? nullSafeMoney(summary.getCashRefund()) : movements.stream()
                 .filter(movement ->
                         movement.movementType() == CashMovementType.CASH_REFUND
                                 && movement.direction() == CashMovementDirection.OUT)
                 .map(CashMovementResponse::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal transferIncome = BigDecimal.ZERO;
-        BigDecimal transferRefund = BigDecimal.ZERO;
+        BigDecimal transferIncome = summary != null ? nullSafeMoney(summary.getTransferIncome()) : BigDecimal.ZERO;
+        BigDecimal transferRefund = summary != null ? nullSafeMoney(summary.getTransferRefund()) : BigDecimal.ZERO;
         Instant reportingTo = shift.getClosedAtUtc() != null
                 ? shift.getClosedAtUtc()
                 : clock.instant();
@@ -763,9 +762,7 @@ public class CashierShiftService {
                 shift.getCloseNote(),
                 includeMovements
                         ? movements.size()
-                        : movementCountOverride != null
-                            ? movementCountOverride
-                            : movementRepository.countByCashierShiftId(shift.getId()),
+                        : summary != null && summary.getMovementCount() != null ? summary.getMovementCount() : 0L,
                 movements,
                 cashIncome,
                 transferIncome,
