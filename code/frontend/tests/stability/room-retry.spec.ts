@@ -107,10 +107,41 @@ test('R32-003 a stale folio cannot collect or release a transferred room, includ
     expect(before.find(r=>r.id===slotIds[0])?.roomId).toBe(to);
   }
   const fresh={...selection,expectedRooms:roomSnapshots(await occupied())};
-  const price=await qaData<{total:number}>(await a.post(path+'/quote',{...body,selection:fresh,billingMode:'GROUP'}));
+  const price=await qaData<{total:number;paymentRevision:string}>(await a.post(path+'/quote',{...body,selection:fresh,billingMode:'GROUP'}));
   const key=randomUUID();
-  const send=()=>a.post(path,{slotIds,command:{billingMode:'GROUP',selection:fresh,expectedTotal:price.total,cashReceived:0}},key);
+  const send=()=>a.post(path,{slotIds,command:{billingMode:'GROUP',selection:fresh,paymentRevision:price.paymentRevision,expectedTotal:price.total,cashReceived:0}},key);
   expect((await send()).status()).toBe(200);
   expect((await send()).status()).toBe(200);
   expect((await occupied()).map(r=>r.roomId)).toEqual([two.id]);
+});
+
+test('R32-005 identical credit from a different receipt needs a new decision',async({request})=>{
+  const a=await desk(request);
+  const rooms=await a.rooms();
+  const pair=rooms.filter(r=>r.roomTypeId===rooms.find(t=>rooms.filter(x=>x.roomTypeId===t.roomTypeId).length>1)!.roomTypeId).slice(0,2);
+  const stay=await createFolioStay(a.post,pair,'QA credit revision',140000,true);
+  const path='/api/reservations/'+stay.id+'/room-departures';
+  const opts=()=>a.read<{occupied:OccupiedSlot[];collection:{id:number}}>(path);
+  const slots=(await opts()).occupied;
+  const selection={services:[],additionalFee:0,expectedRooms:roomSnapshots(slots)};
+  type Price={total:number;cashDue:number;paymentRevision:string};
+  const quote=(s:OccupiedSlot,noCredit=false)=>a.post(path+'/quote',{slotIds:[s.id],billingMode:'SEPARATE',
+    selection:noCredit?{...selection,useCredit:0}:selection}).then(r=>qaData<Price>(r));
+  const first=await quote(slots[1],true);
+  expect(first.cashDue).toBe(140000);
+  await qaData(await a.post(path+'/payments',{slotIds:[slots[1].id],tender:{provider:'CASH',
+    selection:{...selection,useCredit:0},expectedTotal:first.total,expectedDue:first.cashDue,paymentRevision:first.paymentRevision}}));
+  await qaData(await a.post(path+'/payments/'+(await opts()).collection.id+'/release',{expectedReceived:first.cashDue}));
+  const depart=(s:OccupiedSlot,q:Price)=>a.post(path,{slotIds:[s.id],command:{billingMode:'SEPARATE',
+    selection,expectedTotal:q.total,cashReceived:0,paymentRevision:q.paymentRevision}});
+  const original=await quote(slots[0]);
+  expect(original.cashDue).toBe(0);
+  await qaData(await depart(slots[1],await quote(slots[1])));
+  const updated=await quote(slots[0]);
+  expect(updated.total).toBe(original.total);
+  expect(updated.cashDue).toBe(original.cashDue);
+  expect(updated.paymentRevision).not.toBe(original.paymentRevision);
+  expect((await depart(slots[0],original)).status()).toBe(409);
+  expect((await opts()).occupied.map(s=>s.id)).toEqual([slots[0].id]);
+  expect((await depart(slots[0],updated)).status()).toBe(200);
 });

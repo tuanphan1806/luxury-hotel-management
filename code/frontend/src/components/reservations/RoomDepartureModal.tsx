@@ -16,7 +16,7 @@ type Mode = "GROUP" | "SEPARATE";
 type Selection = { services: Units[]; additionalFee: number; useCredit: number | null };
 type Collection = { id: number; pick: {slotIds: number[]; selection: Selection}; pendingTransactionId: string | null; pendingAmount?: number | null; cash: number; qr: number };
 type Options = { occupied: { id: number; name: string; roomId: number; roomVersion: number }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
-type Quote = { roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number };
+type Quote = { paymentRevision: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number };
 type Props = { id: number; code: string; onClose: () => void; onSaved: () => void; onEditFee: () => void; feeEditorOpen: boolean };
 
 const button = "min-h-10 rounded-lg border border-[#0f2a43]/20 px-4 py-2 text-sm font-bold hover:border-[#B8944F] focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50";
@@ -99,7 +99,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   async function collect(provider: "CASH" | "SEPAY") {
     if (!quote || busy || pendingQr || quote.cashDue <= 0) return;
-    const tender = {provider, selection: {services, additionalFee, useCredit, expectedRooms}, expectedTotal: quote.total, expectedDue: quote.cashDue};
+    const tender = {provider, selection: {services, additionalFee, useCredit, expectedRooms}, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, expectedDue: quote.cashDue};
     const scope = "room-payment:" + id + ":" + slotIds.join(",") + ":" + JSON.stringify(tender);
     setBusy(true);
     setError("");
@@ -136,7 +136,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   async function submit() {
     if (!quote || busy || pendingQr || (billingMode === "SEPARATE" && quote.cashDue > 0)) return;
-    const body = { billingMode, selection: { services, additionalFee, useCredit, expectedRooms }, expectedTotal: quote.total, cashReceived: 0 };
+    const body = { billingMode, selection: { services, additionalFee, useCredit, expectedRooms }, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, cashReceived: 0 };
     const scope = `room-departure:${id}:${slotIds.join(",")}:${JSON.stringify(body)}`;
     setBusy(true);
     setError("");

@@ -23,13 +23,14 @@ public class RoomFolioPayments {
 
     public record Progress(Long id, RoomFolioCollection.Pick pick, long cash, long qr, String pendingTransactionId, Long pendingAmount) {}
 
-    record Funding(long netPaid, long netSeparate, List<PaymentTransaction> payments, Map<String, Long> available) {}
+    record Funding(long netPaid, long netSeparate, List<PaymentTransaction> payments, Map<String, Long> available, String revision) {}
 
     Funding funding(Long reservationId, long issuedAmount) {
         var rows = transactions.findByReservationId(reservationId).stream()
                 .sorted(Comparator.comparing(PaymentTransaction::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
                         .thenComparing(PaymentTransaction::getId)).toList();
-        var refundsByPayment = refundRows.findByReservationId(reservationId).stream()
+        var obligations = refundRows.findByReservationId(reservationId);
+        var refundsByPayment = obligations.stream()
                 .filter(r -> r.getPaymentTransaction() != null)
                 .collect(Collectors.groupingBy(r -> r.getPaymentTransaction().getId()));
         Map<String, Long> available = new LinkedHashMap<>();
@@ -55,7 +56,18 @@ public class RoomFolioPayments {
             }
         }
         long unapplied = available.values().stream().mapToLong(Long::longValue).sum();
-        return new Funding(netPaid, netPaid - unapplied, rows, available);
+        // A closed folio consumes receipts without changing transaction versions.
+        // Bind the same FIFO order and remaining amounts as issue(). A pending QR
+        // provides no credit and may still be returned on an identical request.
+        var sources = rows.stream().filter(row -> row.getStatus() != PaymentStatus.PENDING
+                && row.getStatus() != PaymentStatus.CANCELLED).toList();
+        var evidence = new StringBuilder(PaymentRefundService.paymentRevision(sources, obligations));
+        for (var row : sources) {
+            evidence.append('|').append(row.getId()).append(':').append(available.get(row.getId()))
+                    .append(':').append(row.getRoomFolioCollectionId());
+        }
+        String revision = UUID.nameUUIDFromBytes(evidence.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        return new Funding(netPaid, netPaid - unapplied, rows, available, revision);
     }
 
     void issue(Long reservationId, Long collectionId, long total, long previouslyIssued) {

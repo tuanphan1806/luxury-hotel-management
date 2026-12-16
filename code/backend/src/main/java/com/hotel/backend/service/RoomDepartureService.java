@@ -42,10 +42,12 @@ public class RoomDepartureService {
                           BigDecimal groupDiscount, BigDecimal groupTax, List<RoomFolio> folios,
                           RoomFolioPayments.Progress collection) {}
     public record Command(@NotNull RoomBillingMode billingMode, @NotNull @Valid RoomFolioSelection selection,
-                          @NotNull @PositiveOrZero Long expectedTotal, @NotNull @PositiveOrZero Long cashReceived) {}
+                          @NotNull @PositiveOrZero Long expectedTotal, @NotNull @PositiveOrZero Long cashReceived,
+                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                          String paymentRevision) {}
     public record Quote(BigDecimal roomCharge, BigDecimal extraCharge, BigDecimal serviceCharge,
                         long additionalFee, long total, long availableCredit, long minimumCredit, long maximumCredit, long cashDue,
-                        long cashCollected, long qrCollected) {}
+                        long cashCollected, long qrCollected, String paymentRevision) {}
 
     @Transactional(readOnly = true)
     public Options options(Long id) {
@@ -205,8 +207,16 @@ public class RoomDepartureService {
         }
         boolean last = all.stream().filter(s -> s.getStatus() == AssignStatus.CHECKED_IN).count() == selected.size();
         var quote = new Quote(room, extra, service, selection.additionalFee(), total, credit, minimumCredit, maximumCredit,
-                total - credit - tendered, cashTender, qrTender);
+                total - credit - tendered, cashTender, qrTender,
+                funding.revision() + (tendered > 0 ? ":" + collection.id() : ""));
         return new Calculation(charges, services, leavingGuests, last, previouslyIssued, projected.longValueExact() - allocated, quote, collection);
+    }
+
+    private void checkFunding(Quote quote, String paymentRevision) {
+        if (!quote.paymentRevision().equals(paymentRevision)) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Nguồn tiền trên phiếu đã thay đổi. Hãy mở lại phiếu và kiểm tra khoản cấn trừ.");
+        }
     }
 
     private void checkRoom(Room physical, RoomFolioSelection.RoomSnapshot expected) {
@@ -246,6 +256,7 @@ public class RoomDepartureService {
         if (command.expectedTotal() != quote.total() || command.cashReceived() != cash) {
             throw invalid("Chi phí hoặc tiền đã thu vừa thay đổi. Hãy xem lại trước khi xác nhận.");
         }
+        checkFunding(quote, command.paymentRevision());
         ReservationRoom first = selected.get(0);
         String folioNumber = r.getReservationCode() + "-P" + first.getId();
         Long collectionId = separate ? (collection != null ? collection.id()
@@ -297,7 +308,9 @@ public class RoomDepartureService {
     }
 
     public record Tender(@NotNull PaymentProvider provider, @NotNull @Valid RoomFolioSelection selection,
-                         @NotNull @PositiveOrZero Long expectedTotal, @NotNull @Positive Long expectedDue) {}
+                         @NotNull @PositiveOrZero Long expectedTotal, @NotNull @Positive Long expectedDue,
+                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                          String paymentRevision) {}
 
     @Transactional
     public PaymentResponse collect(Long id, List<Long> slotIds, Tender tender, User operator, HttpServletRequest request) {
@@ -313,6 +326,7 @@ public class RoomDepartureService {
                         || quote.cashDue() != tender.expectedDue() || quote.total() != tender.expectedTotal()) {
                     throw invalid("Mệnh giá QR đang chờ khác báo giá mới. Kiểm tra giao dịch trước khi hủy hoặc tạo mã mới.");
                 }
+                checkFunding(quote, tender.paymentRevision());
                 return cashier.replayPaymentResponse(collection.pendingTransactionId(), operator, null);
             }
             throw invalid("Mã QR đang chờ. Hãy kiểm tra trạng thái hoặc hủy mã trước khi thu tiền mặt.");
@@ -320,6 +334,7 @@ public class RoomDepartureService {
         if (quote.cashDue() != tender.expectedDue() || quote.total() != tender.expectedTotal()) {
             throw invalid("Số tiền phải thu đã đổi. Hãy cập nhật phiếu trước khi thu.");
         }
+        checkFunding(quote, tender.paymentRevision());
         Long collectionId = collection == null ? folioPayments.start(id, new RoomFolioCollection.Pick(slotIds, tender.selection())) : collection.id();
         return cashier.collectRoomFolio(id, collectionId, quote.cashDue(), tender.provider(), request, operator);
     }

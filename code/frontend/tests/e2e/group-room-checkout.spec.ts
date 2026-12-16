@@ -9,7 +9,7 @@ import { orderedQaRooms } from "../qa/fixture-rooms";
 type Slots = { occupied: OccupiedSlot[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
 type Folio = { slotId: number; billingMode: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; cashCollected: number; qrCollected: number; allocatedPayment: number; number: string };
 type QaPayment = { transactionId: string; transactionReference: string; transferContent: string; expectedAmount: number; status: string };
-type Quote = { total: number; cashDue: number; availableCredit: number; serviceCharge: number };
+type Quote = { paymentRevision: string; total: number; cashDue: number; availableCredit: number; serviceCharge: number };
 type Invoice = { totalAmount: number; netPaidAmount: number; actualRoomCharge: number; extraGuestCharge: number; checkoutAdditionalFee: number; addOnServiceAmount: number; balanceAmount: number; separatelySettledAmount: number; roomFolios: Folio[] };
 
 test("three-room folio, shared bill, housekeeping and cashier reconciliation", async ({ page, request }, info) => {
@@ -96,7 +96,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(reservedCredit.cashDue).toBe(quote.total);
   expect((await post(endpoint + "/quote", {...selection, useCredit: 20001})).status()).toBe(400);
   expect((await post(endpoint + "/quote", { ...selection, additionalFee: 45001 })).status()).toBe(400);
-  const command = { billingMode: "SEPARATE", selection, expectedTotal: quote.total, cashReceived: quote.cashDue };
+  const command = { billingMode: "SEPARATE", selection, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, cashReceived: quote.cashDue };
   expect((await post(endpoint, { ...command, cashReceived: quote.cashDue - 1 })).status()).toBe(400);
   const pending = await json<{transactionId: string; status: string}>(await post("/api/payments/create", {
     bookingId: unit.id, purpose: "FINAL_PAYMENT", provider: "SEPAY",
@@ -266,7 +266,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   const pairSlots = await get<Slots>(pairPath);
   const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(pairSlots.occupied)};
   const pairQuotes = await Promise.all(pairSlots.occupied.map(s => post(pairPath + "/" + s.id + "/quote", selection2).then(r => json<Quote>(r))));
-  const attempts = await Promise.all(pairSlots.occupied.map((s, i) => post(pairPath + "/" + s.id, {billingMode: "GROUP", selection: selection2, expectedTotal: pairQuotes[i].total, cashReceived: 0})));
+  const attempts = await Promise.all(pairSlots.occupied.map((s, i) => post(pairPath + "/" + s.id, {billingMode: "GROUP", selection: selection2, paymentRevision: pairQuotes[i].paymentRevision, expectedTotal: pairQuotes[i].total, cashReceived: 0})));
   expect(attempts.map(r => r.status()).sort()).toEqual([200, 400]);
   const groupFolio = await json<Folio>(attempts.find(r => r.ok())!);
   expect(groupFolio.allocatedPayment).toBe(0);
@@ -283,13 +283,16 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     const price = await json<Quote>(await post(endpoint + "/quote", selection2));
     if (price.cashDue > 0) {
       const paymentPath = base(stay) + "/room-departures/payments";
-      const command = {slotIds: [slot], tender: {provider: "CASH", selection: selection2, expectedTotal: price.total, expectedDue: price.cashDue}};
+      const command = {slotIds: [slot], tender: {provider: "CASH", selection: selection2, paymentRevision: price.paymentRevision, expectedTotal: price.total, expectedDue: price.cashDue}};
       const key = randomUUID();
       const first = await json<QaPayment>(await post(paymentPath, command, key));
       expect((await json<QaPayment>(await post(paymentPath, command, key))).transactionId).toBe(first.transactionId);
       expect((await post(paymentPath, command)).status()).toBe(400);
     }
+    const received = await json<Quote>(await post(endpoint + "/quote", selection2));
+    expect(received.cashDue).toBe(0);
     const result = await json<Folio>(await post(endpoint, {billingMode: "SEPARATE", selection: selection2,
+      paymentRevision: received.paymentRevision,
       expectedTotal: price.total, cashReceived: 0}));
     expect(result.cashCollected).toBe(price.cashDue);
     return result;
@@ -337,13 +340,16 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
       (await get<Slots>(endpoint)).occupied.filter(s => ids.includes(s.id)))};
     const quote = await json<Quote>(await post(endpoint + "/quote", {slotIds: ids, billingMode: mode, selection: selection2}));
     if (payByQr) {
-      const tender = {provider: "SEPAY", selection: selection2, expectedTotal: quote.total, expectedDue: quote.cashDue};
+      const tender = {provider: "SEPAY", selection: selection2, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, expectedDue: quote.cashDue};
       const payment = await json<QaPayment>(await post(endpoint + "/payments", {slotIds: ids, tender}));
       expect(payment.expectedAmount).toBe(quote.cashDue);
       expect(quote.cashDue).toBeGreaterThan(0);
       await settleThroughSignedWebhook(request, payment, 102);
     }
-    const command = {billingMode: mode, selection: selection2, expectedTotal: quote.total,
+    const reviewed = payByQr ? await json<Quote>(await post(endpoint + "/quote",
+      {slotIds:ids, billingMode:mode, selection:selection2})) : quote;
+    expect(reviewed.total).toBe(quote.total);
+    const command = {billingMode: mode, selection: selection2, paymentRevision: reviewed.paymentRevision, expectedTotal: quote.total,
       cashReceived: mode === "GROUP" || payByQr ? 0 : quote.cashDue};
     const key = randomUUID();
     const receipt = await json<Folio & {rooms: {slotId: number}[]}>(await post(endpoint, {slotIds: ids, command}, key));

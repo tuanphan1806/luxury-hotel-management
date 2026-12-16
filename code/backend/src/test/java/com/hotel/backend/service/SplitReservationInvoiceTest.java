@@ -46,7 +46,7 @@ class SplitReservationInvoiceTest {
         var services = mock(ReservationAddOnService.class);
         var journal = mock(FinancialJournalService.class);
         var funding = mock(RoomFolioPayments.class);
-        when(funding.funding(7L, 165000L)).thenReturn(new RoomFolioPayments.Funding(385000,165000,List.of(),java.util.Map.of()));
+        when(funding.funding(7L, 165000L)).thenReturn(new RoomFolioPayments.Funding(385000,165000,List.of(),java.util.Map.of(),"scope-7"));
         var snapshots = new ReservationInvoiceSnapshotService(invoices, transactions, refunds, services,
                 mock(ReservationRateSnapshotRepository.class), new ObjectMapper().findAndRegisterModules(), journal,
                 new LegacyRoomDeparturePricing(mock(PricingService.class)), funding);

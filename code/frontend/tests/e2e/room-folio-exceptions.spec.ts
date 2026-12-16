@@ -7,7 +7,7 @@ import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData, type QaRoom 
 import { orderedQaRooms } from "../qa/fixture-rooms";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
-type Quote = {total: number; cashDue: number};
+type Quote = {paymentRevision: string; total: number; cashDue: number};
 type BankPayment = {transactionId: string; expectedAmount: number; transferContent: string; transactionReference: string; expiresAtUtc: string};
 type Options = {occupied: OccupiedSlot[]; services: {id: number; quantity: number; amount: number}[]; collection: {id: number; cash: number; qr: number; pendingAmount: number | null} | null};
 type Folio = {number: string; cashCollected: number; qrCollected: number; allocatedPayment: number};
@@ -45,9 +45,15 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
   const expectedRooms = roomSnapshots(slots);
   const selection = {services: [], additionalFee: 0, expectedRooms};
   const quote = (slotIds: number[]) => api.post(folios + "/quote", {slotIds, selection, billingMode: "SEPARATE"}).then(r => qaData<Quote>(r));
-  const command = (total: number) => ({billingMode: "SEPARATE", selection, expectedTotal: total, cashReceived: 0});
+  const command = (q: Quote) => ({billingMode: "SEPARATE", selection, paymentRevision:q.paymentRevision, expectedTotal: q.total, cashReceived: 0});
+  const reviewed = async (slotIds:number[], original:Quote, pick:unknown=selection) => {
+    const current = await qaData<Quote>(await api.post(folios + "/quote", {slotIds,selection:pick,billingMode:"SEPARATE"}));
+    expect(current.total).toBe(original.total);
+    expect(current.cashDue).toBe(0);
+    return command(current);
+  };
   const tender = (slotIds: number[], q: Quote, provider: "SEPAY" | "CASH") =>
-    ({slotIds, tender: {provider, selection, expectedTotal: q.total, expectedDue: q.cashDue}});
+    ({slotIds, tender: {provider, selection, paymentRevision:q.paymentRevision, expectedTotal: q.total, expectedDue: q.cashDue}});
   async function cleanRooms() {
     for (const room of rooms) {
       expect(await api.read<QaRoom>("/api/rooms/" + room.id)).toMatchObject({status: "AVAILABLE", cleaningStatus: "DIRTY"});
@@ -64,7 +70,7 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
     await cleanRooms();
     return bill;
   }
-  return {api, stay, path, folios, options, ids, expectedRooms, command, quote, tender, closeAndClean, cleanRooms};
+  return {api, stay, path, folios, options, ids, expectedRooms, command, reviewed, quote, tender, closeAndClean, cleanRooms};
 }
 
 // Legacy bookings cannot be created by today's booking form. Seed their historical terms on the
@@ -92,7 +98,7 @@ test("legacy discounted stay closes with a zero invoice and no unfunded refund",
   const ids = [d.ids[0]];
   const selection = {expectedRooms: d.expectedRooms, services: [], additionalFee: 0};
   const q = await qaData<Quote>(await d.api.post(d.folios + "/quote", {slotIds: ids, selection, billingMode: "GROUP"}));
-  await qaData(await d.api.post(d.folios, {slotIds: ids, command: {...d.command(q.total), billingMode: "GROUP"}}));
+  await qaData(await d.api.post(d.folios, {slotIds: ids, command: {...d.command(q), billingMode: "GROUP"}}));
   const bill = await d.closeAndClean();
   expect(bill.totalAmount).toBe(0);
   expect(bill.grossPaidAmount).toBe(0);
@@ -105,9 +111,9 @@ test("first legacy folio uses the same tax-inclusive balance for quoting and col
   const selection = {expectedRooms: d.expectedRooms, services: [], additionalFee: 0, useCredit: 100000};
   const q = await qaData<Quote>(await d.api.post(d.folios + "/quote", {slotIds:d.ids, selection, billingMode:"SEPARATE"}));
   expect(q.cashDue).toBe(100000);
-  const tender = {provider:"CASH", selection, expectedTotal:q.total, expectedDue:q.cashDue};
+  const tender = {provider:"CASH", selection, paymentRevision:q.paymentRevision, expectedTotal:q.total, expectedDue:q.cashDue};
   await qaData(await d.api.post(d.folios + "/payments", {slotIds:d.ids,tender}));
-  await qaData(await d.api.post(d.folios, {slotIds:d.ids, command:{...d.command(q.total),selection}}));
+  await qaData(await d.api.post(d.folios, {slotIds:d.ids, command:{...await d.reviewed(d.ids,q,selection),selection}}));
   const bill = await d.api.read<Invoice>(d.path + "/invoice");
   expect(bill.totalAmount).toBe(220000);
   expect(bill.balanceAmount).toBe(0);
@@ -120,7 +126,7 @@ for (const separate of [false, true]) test("refunded folio keeps its net allocat
   const a = [d.ids[0]], b = [d.ids[1]];
   const quoteA = await d.quote(a);
   await qaData(await d.api.post(d.folios + "/payments", d.tender(a, quoteA, "CASH")));
-  await qaData(await d.api.post(d.folios, {slotIds:a,command:d.command(quoteA.total)}));
+  await qaData(await d.api.post(d.folios, {slotIds:a,command:await d.reviewed(a,quoteA)}));
   const checkout = "/api/reservations/check-out/" + d.stay.id;
   const setFee = (fee: number) => d.api.patch(checkout + "/additional-fee", {additionalFee:fee, reasonCode:"QA_ADJUSTMENT", reason:"Điều chỉnh phụ phí chung trên QA"}).then(qaData);
   await setFee(0);
@@ -132,13 +138,13 @@ for (const separate of [false, true]) test("refunded folio keeps its net allocat
     "/api/reservation-operations/refunds/" + refund.refundId + "/begin-cash", {version:refund.refundVersion}));
   await qaData(await d.api.patch("/api/payments/refund/" + refund.refundId + "/cash-complete",
     {confirmed:true, version:claim.refundVersion}));
-  if (!separate) await qaData(await d.api.post(d.folios, {slotIds:b,command:{...d.command(100000),billingMode:"GROUP"}}));
+  if (!separate) await qaData(await d.api.post(d.folios, {slotIds:b,command:{...d.command(await qaData<Quote>(await d.api.post(d.folios+"/quote", {slotIds:b, billingMode:"GROUP",selection:{services:[],additionalFee:0,expectedRooms:d.expectedRooms}}))), expectedTotal:100000,billingMode:"GROUP"}}));
   await setFee(100000);
   if (separate) {
     const quoteB = await d.quote(b);
     expect(quoteB.cashDue).toBe(100000);
     await qaData(await d.api.post(d.folios + "/payments", d.tender(b, quoteB, "CASH")));
-    await qaData(await d.api.post(d.folios, {slotIds:b,command:d.command(quoteB.total)}));
+    await qaData(await d.api.post(d.folios, {slotIds:b,command:await d.reviewed(b,quoteB)}));
   }
   await d.closeAndClean();
   const bill = await d.api.read<Invoice & {netSeparatelySettledAmount:number}>(d.path + "/invoice");
@@ -209,7 +215,7 @@ for (const scenario of ["underpaid", "overpaid", "cancelled QR paid later", "exp
     expect(relevant).toHaveLength(1);
     const refund = relevant[0];
     expect(refund.amount).toBe(excess ? 10000 : transferred);
-    const checkout = {slotIds: ids, command: d.command(q.total)};
+    const checkout = {slotIds: ids, command: d.command(q)};
     expect((await d.api.post(d.folios, checkout)).status()).toBe(400);
     expect((await d.options()).occupied).toHaveLength(2);
     await qaData(await d.api.put("/api/payments/refunds/" + refund.refundId + "/recipient",
@@ -220,7 +226,8 @@ for (const scenario of ["underpaid", "overpaid", "cancelled QR paid later", "exp
     const updated = await d.quote(ids);
     expect(updated.cashDue).toBe(excess ? 0 : q.cashDue);
     if (updated.cashDue) await qaData(await d.api.post(d.folios + "/payments", d.tender(ids, updated, "CASH")));
-    const paid = await qaData<Folio>(await d.api.post(d.folios, checkout));
+    expect((await d.api.post(d.folios,checkout)).status()).toBe(409);
+    const paid = await qaData<Folio>(await d.api.post(d.folios, {slotIds:ids,command:await d.reviewed(ids,q)}));
     expect(paid.qrCollected).toBe(excess ? q.cashDue : 0);
     expect(paid.cashCollected).toBe(excess ? 0 : q.cashDue);
     const invoice = await d.closeAndClean();
@@ -246,7 +253,7 @@ test("on-time transfer delivered after expiry settles the open folio once at its
     {timeout: 110_000, intervals: [3000]}).toBe("CANCELLED");
   await settleThroughSignedWebhook(request, pay, 401, pay.expectedAmount, transferDate);
   expect((await d.quote(ids)).cashDue).toBe(0);
-  const folio = await qaData<Folio>(await d.api.post(d.folios, {slotIds: ids, command: d.command(q.total)}));
+  const folio = await qaData<Folio>(await d.api.post(d.folios, {slotIds: ids, command: await d.reviewed(ids,q)}));
   expect(folio.qrCollected).toBe(pay.expectedAmount);
   expect((await d.closeAndClean()).completedRefundAmount).toBe(0);
 });
@@ -282,7 +289,7 @@ for (const newestFirst of [false, true]) test("two expired QRs settle the same r
     accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT, content:"HOAN " + refund.refundCode, transferType:"out",
     transferAmount:refund.amount, accumulated:0, referenceCode:"QA-FOLIO-OUT-" + randomUUID()});
   expect((await d.quote(ids)).cashDue).toBe(0);
-  const receipt = await qaData<Folio>(await d.api.post(d.folios, {slotIds:ids, command:d.command(quote.total)}));
+  const receipt = await qaData<Folio>(await d.api.post(d.folios, {slotIds:ids, command:await d.reviewed(ids,quote)}));
   expect(receipt.qrCollected).toBe(quote.cashDue);
   expect((await d.closeAndClean()).completedRefundAmount).toBe(quote.cashDue);
 });
@@ -291,7 +298,7 @@ test("new per-guest services default to guests still in house after a room leave
   const d = await folioStay(request, "QA số khách dùng dịch vụ sau trả căn");
   const ids = [d.ids[0]];
   const q = await d.quote(ids);
-  await qaData(await d.api.post(d.folios, {slotIds: ids, command: {...d.command(q.total), billingMode: "GROUP"}}));
+  await qaData(await d.api.post(d.folios, {slotIds: ids, command: {...d.command(q), billingMode: "GROUP"}}));
   const stay = await d.api.read<{guestCount: number; inHouseGuestCount: number}>(d.path);
   expect(stay.guestCount).toBe(2);
   expect(stay.inHouseGuestCount).toBe(1);
@@ -320,7 +327,7 @@ test("per-cycle service can be split one billed unit at a time across a room fol
   const q = await qaData<Quote & {serviceCharge: number}>(await d.api.post(d.folios + "/quote", {slotIds, selection, billingMode: "SEPARATE"}));
   expect(q.serviceCharge).toBe(order.unitPrice);
   await qaData(await d.api.post(d.folios + "/payments", {slotIds, tender: {...d.tender(slotIds, q, "CASH").tender, selection}}));
-  await qaData(await d.api.post(d.folios, {slotIds, command: {...d.command(q.total), selection}}));
+  await qaData(await d.api.post(d.folios, {slotIds, command: {...await d.reviewed(slotIds,q,selection), selection}}));
   expect((await d.options()).services.find(s => s.id === order.id)).toMatchObject({quantity: order.billableQuantity - 1, amount: order.totalPrice - order.unitPrice});
   const invoice = await d.closeAndClean();
   expect(invoice.separatelySettledAmount).toBe(q.total);
