@@ -15,6 +15,7 @@ import com.hotel.backend.service.PaymentRefundService;
 import com.hotel.backend.service.PaymentService;
 import com.hotel.backend.service.RefundRecipientService;
 import com.hotel.backend.service.ReservationService;
+import com.hotel.backend.service.CheckoutProjectionPort;
 import com.hotel.backend.service.RoomInventoryService;
 import com.hotel.backend.service.CashierShiftService;
 import com.hotel.backend.service.ReservationAuditCorrectionService;
@@ -59,6 +60,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class ReservationScenarioIntegrationTest {
 
     @Autowired ReservationService reservationService;
+    @Autowired CheckoutProjectionPort projection;
     @Autowired RoomInventoryService roomInventory;
     @Autowired ReservationRepository reservationRepository;
     @Autowired ReservationRoomTypeRepository reservationRoomTypeRepository;
@@ -2204,7 +2206,53 @@ class ReservationScenarioIntegrationTest {
         }
     }
 
-    private void verifyEarlyCheckoutReductionIsRefundedBeforeCheckoutPersistsActualUsagePrice() {
+    @Test
+    void wholeStayAdvanceOnEarlyDepartureUsesDepositOnceAndRetainsOneDongUntilSettlement() {
+        try (MockedStatic<LocalDateTime> ignored = freezeAtDaytime()) {
+            Long id = checkedInStayWithDeposit().id();
+            User operator = userRepository.save(staff());
+            openCashierShift(operator);
+            var quote = projection.getCheckoutReconciliation(id, operator);
+            assertTrue(quote.getEarlyCheckoutAdjustment() > 0);
+            long deposit = paymentTransactionRepository.findByReservationId(id).get(0).getAmount();
+            assertEquals(deposit, quote.getAcceptedAmount());
+            long amount = quote.getOutstandingAmount() + 1;
+            PaymentRequest command = new PaymentRequest();
+            command.setBookingId(id);
+            command.setPurpose(PaymentPurpose.FINAL_PAYMENT);
+            command.setPaymentRevision(quote.getPaymentRevision());
+            command.setExpectedAmount(amount);
+            command.setWholeStay(new PaymentRequest.WholeStay("ADVANCE", quote.getOutstandingAmount(),
+                    quote.getReservationVersion(), "STAFF:" + operator.getId(), cashierShiftService.current(operator).id()));
+            var receipt = paymentService.createCashPayment(command,
+                    new org.springframework.mock.web.MockHttpServletRequest(), operator);
+            assertEquals(amount, receipt.getAcceptedAmount());
+            reloadPersistenceContext();
+            var after = projection.getCheckoutReconciliation(id, operator);
+            assertEquals(deposit + amount, after.getAcceptedAmount());
+            assertEquals(1L, after.getDeltaAmount());
+            assertTrue(paymentRefundRepository.findByReservationId(id).isEmpty());
+            assertEquals(ReservationStatus.CHECKED_IN, reservationRepository.findById(id).orElseThrow().getStatus());
+
+            reservationService.requestCheckoutRefund(id, refundRequest(RefundChannel.CASH_AT_COUNTER));
+            reloadPersistenceContext();
+            var refunds = paymentRefundRepository.findByReservationId(id);
+            assertEquals(1, refunds.size());
+            var row = refunds.get(0);
+            assertEquals(1L, row.getAmount());
+            assertEquals(receipt.getTransactionId(), row.getPaymentTransaction().getId());
+            var complete = new CashRefundCompleteRequest();
+            complete.setConfirmed(true);
+            complete.setVersion(paymentRefundService.beginCashPayout(row.getId(), row.getVersion(), operator).getRefundVersion());
+            paymentRefundService.completeCashAtCounter(row.getId(), complete, operator);
+            assertEquals(ReservationStatus.CHECKED_OUT, reservationService.checkOut(id).getStatus());
+            assertEquals(quote.getRequiredAmount(), projection.getInvoice(id, operator).getTotalAmount().longValueExact());
+        }
+    }
+
+    private record DepositStay(Long id, Room room) {}
+
+    private DepositStay checkedInStayWithDeposit() {
         RoomType roomType = IntegrationPricingFixture.persist(
                 roomTypeRepository,
                 roomRateProfileRepository,
@@ -2256,8 +2304,15 @@ class ReservationScenarioIntegrationTest {
                 reservation.getId(),
                 List.of(assignment(room.getId(), "Khách trả sớm")));
 
-        Long reservationId = reservation.getId();
-        reservation = reservationRepository.findById(reservationId).orElseThrow();
+        reloadPersistenceContext();
+        return new DepositStay(reservation.getId(), room);
+    }
+
+    private void verifyEarlyCheckoutReductionIsRefundedBeforeCheckoutPersistsActualUsagePrice() {
+        var stay = checkedInStayWithDeposit();
+        Long reservationId = stay.id();
+        Room room = stay.room();
+        Reservation reservation = reservationRepository.findById(reservationId).orElseThrow();
         long alreadyPaid = paymentTransactionRepository.findByReservationId(reservationId)
                 .stream()
                 .filter(transaction -> transaction.getStatus() == PaymentStatus.SUCCESS)
