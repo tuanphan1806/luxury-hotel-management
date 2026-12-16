@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, type APIRequestContext, type Page } from '@playwright/test';
 import { requireIsolation } from '../qa/require-isolation';
 import { createFolioStay, qaData, type QaRoom } from '../qa/room-folio-stay';
+import { orderedQaRooms } from '../qa/fixture-rooms';
 import { createShiftStaff, openStaffShift } from '../qa/staff-shift';
 
 export type Balance = {
@@ -28,7 +29,7 @@ export async function desk(request: APIRequestContext, username = 'admin', passw
     { version: r.refundVersion }).then(res => qaData<Refund>(res));
   const complete = (r: Refund, key?: string) => patch('/api/payments/refund/' + r.refundId + '/cash-complete',
     { confirmed: true, version: r.refundVersion }, key);
-  const rooms = () => read<QaRoom[]>('/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN');
+  const rooms = () => read<QaRoom[]>('/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN').then(orderedQaRooms);
   return { token, post, patch, read, begin, complete, rooms };
 }
 

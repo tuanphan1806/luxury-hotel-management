@@ -4,6 +4,7 @@ import { requireIsolation } from "../qa/require-isolation";
 import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { settleThroughSignedWebhook } from "../qa/sepay-fixture";
 import { createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
+import { orderedQaRooms } from "../qa/fixture-rooms";
 
 type Slots = { occupied: { id: number; name: string }[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
 type Folio = { slotId: number; billingMode: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; cashCollected: number; qrCollected: number; allocatedPayment: number; number: string };
@@ -48,7 +49,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   const patch = (path: string, data: unknown) =>
     request.patch(api + path, { data, headers: { ...headers, "Idempotency-Key": randomUUID() } });
   const get = <T>(path: string) => request.get(api + path, { headers }).then(r => json<T>(r));
-  const rooms = await get<Room[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN");
+  const rooms = orderedQaRooms(await get<Room[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN"));
   const selected = rooms.filter(r => rooms.filter(o => o.roomTypeId === r.roomTypeId).length >= 3);
   const three = selected.filter(r => r.roomTypeId === selected[0]?.roomTypeId).slice(0, 3);
   expect(three).toHaveLength(3);
@@ -281,7 +282,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(splitInvoice.balanceAmount).toBe(0);
   for (const room of three) await clean(room.id);
 
-  const four = [...three, rooms.find(r => !three.some(other => r.id === other.id))!];
+  const otherType = rooms.find(r => r.roomTypeId !== three[0].roomTypeId);
+  expect(otherType, "The mixed group must include a second room type").toBeDefined();
+  const four = [...three, otherType!];
   const mixed = await create(four, "Đoàn bốn căn", 0);
   const mixedSlots = await get<Slots>(base(mixed) + "/room-departures");
   for (const room of mixedSlots.occupied.slice(0, 2)) await departSeparately(mixed, room.id);

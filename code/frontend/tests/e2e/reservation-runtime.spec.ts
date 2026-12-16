@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation } from '../qa/require-isolation';
 import { qaData } from "../qa/room-folio-stay";
+import { orderedQaRooms } from "../qa/fixture-rooms";
 import { createShiftStaff, openStaffShift } from '../qa/staff-shift';
 
 const QA_API = process.env.E2E_QA_API || "http://localhost:18080";
@@ -103,7 +104,7 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     expect(roomsResponse.status()).toBe(200);
     const availableRooms = await roomsResponse.json() as Room[];
     expect(availableRooms.length).toBeGreaterThan(0);
-    const room = availableRooms[0];
+    const room = orderedQaRooms(availableRooms)[0];
 
     const suffix = randomUUID().slice(0, 8);
     const createKey = randomUUID();

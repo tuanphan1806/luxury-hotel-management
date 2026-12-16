@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation, verifiedQaPostgres } from "../qa/require-isolation";
 import { createFolioStay, qaData, type QaRoom } from "../qa/room-folio-stay";
+import { orderedQaRooms } from "../qa/fixture-rooms";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
 type Quote = {total: number; cashDue: number};
@@ -32,7 +33,8 @@ async function desk(request: APIRequestContext, username = "admin", password = "
 
 async function folioStay(request: APIRequestContext, name: string, hours = 1, count = 2, paid = 0) {
   const api = await desk(request);
-  const rooms = (await api.read<QaRoom[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN")).slice(0, count);
+  const available = await api.read<QaRoom[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN");
+  const rooms = orderedQaRooms(available).slice(0, count);
   expect(rooms).toHaveLength(count);
   const stay = await createFolioStay(api.post, rooms, name, paid, false, hours);
   const path = "/api/reservations/" + stay.id;

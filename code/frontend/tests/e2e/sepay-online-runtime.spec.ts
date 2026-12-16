@@ -107,6 +107,7 @@ async function findAvailability(
   });
   expect(response.status(), await response.text()).toBe(200);
   const available = (await response.json() as ApiEnvelope<Availability[]>).data
+    .sort((a, b) => a.roomTypeId - b.roomTypeId)
     .find((item) => item.availableRooms > 0);
   expect(available, "QA seed phải có ít nhất một loại phòng trống").toBeTruthy();
   return available!;
