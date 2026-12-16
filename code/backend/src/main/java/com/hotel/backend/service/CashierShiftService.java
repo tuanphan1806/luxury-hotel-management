@@ -379,10 +379,11 @@ public class CashierShiftService {
 
         Instant now = clock.instant();
         shift.setExpectedCashAmount(expected);
-        // Compatibility columns remain populated, but operators no longer
-        // re-enter a total already derived from completed transactions.
-        shift.setCountedCashAmount(expected);
-        shift.setVarianceAmount(BigDecimal.ZERO);
+        // A refund can be paid on a later shift than the receipt. Preserve
+        // signed net cash, but never invent a negative physical count.
+        boolean netOutflow = expected.signum() < 0;
+        shift.setCountedCashAmount(netOutflow ? null : expected);
+        shift.setVarianceAmount(netOutflow ? null : BigDecimal.ZERO);
         shift.setClosedBy(actor);
         shift.setClosedByName(actor != null ? displayName(actor) : "Hệ thống");
         shift.setClosedByRole(actor != null ? actor.getType().name() : "SYSTEM");

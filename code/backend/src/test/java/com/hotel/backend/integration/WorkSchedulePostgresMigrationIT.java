@@ -18,6 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 @ActiveProfiles("test")
 @Testcontainers
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
@@ -80,6 +81,48 @@ class WorkSchedulePostgresMigrationIT {
 
     private int count(String sql) {
         return db.queryForObject("SELECT count(*) FROM " + sql, Integer.class);
+    }
+
+    @Test
+    @org.junit.jupiter.api.Order(Integer.MAX_VALUE)
+    void aRefundOnlyShiftClosesOnceWithSignedNetAndNoFictitiousCount() {
+        db.execute("""
+                INSERT INTO users(id,username,email,email_verified,full_name,type,status)
+                    VALUES(90401,'net90401','net90401@example.invalid',true,'QA net','STAFF','ACTIVE');
+                INSERT INTO work_shift_templates(id,code,name,start_time,end_time)
+                    VALUES(90401,'QA_NET','QA','22:00','06:00');
+                INSERT INTO work_schedule_assignments(id,employee_id,employee_name_snapshot,shift_template_id,
+                    shift_code_snapshot,shift_name_snapshot,shift_color_snapshot,check_in_early_minutes_snapshot,
+                    late_tolerance_minutes_snapshot,work_date,scheduled_start_utc,scheduled_end_utc,created_by)
+                    VALUES(90401,90401,'QA net',90401,'QA_NET','QA','#0F2A43',30,15,current_date-5,
+                        now()-interval '5 days',now()-interval '4 days',90401);
+                INSERT INTO work_shift_sessions(id,assignment_id,employee_id,status,actual_check_in_utc,check_in_by)
+                    VALUES(90401,90401,90401,'ACTIVE',now()-interval '5 days',90401);
+                INSERT INTO cashier_shifts(id,shift_code,business_date,status,opened_by,opened_by_name,opened_by_role,
+                    opened_at_utc,opening_cash_amount,work_shift_session_id)
+                    VALUES(90401,'QA90401',current_date-5,'OPEN',90401,'QA net','STAFF',now()-interval '5 days',0,90401);
+                INSERT INTO cash_movements(cashier_shift_id,movement_type,direction,amount,source_type,source_id,
+                    created_by,created_by_name,created_by_role,occurred_at_utc)
+                    VALUES(90401,'CASH_REFUND','OUT',37000,'PAYMENT_REFUND','qa-net-90401',
+                        90401,'QA net','STAFF',now()-interval '4 days 1 hour');
+                """);
+        // Exercise the checks while the drawer is still open. A closed
+        // drawer has a separate immutability trigger that would mask them.
+        String close = "UPDATE cashier_shifts SET status='CLOSED', closed_at_utc=now(), ";
+        var negativeCount = assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
+                db.update(close + "expected_cash_amount=0,counted_cash_amount=-37000 WHERE id=90401"));
+        assertTrue(negativeCount.getMostSpecificCause().getMessage().contains("chk_cashier_shift_counted_cash"));
+        var falseCount = assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
+                db.update(close + "expected_cash_amount=-37000,counted_cash_amount=0,variance_amount=0 WHERE id=90401"));
+        assertTrue(falseCount.getMostSpecificCause().getMessage().contains("chk_cashier_shift_expected_cash"));
+        assertEquals(1, schedules.autoCloseForgottenAssignments(30));
+        assertEquals(0, schedules.autoCloseForgottenAssignments(30));
+        assertEquals(1, count("""
+                cashier_shifts d JOIN work_shift_sessions s ON s.id=d.work_shift_session_id
+                WHERE d.id=90401 AND s.status='AUTO_CLOSED' AND d.status='CLOSED'
+                  AND d.expected_cash_amount=-37000 AND d.counted_cash_amount IS NULL AND d.variance_amount IS NULL
+                """));
+        assertEquals(1, count("cash_movements WHERE cashier_shift_id=90401"));
     }
 
     @Test
