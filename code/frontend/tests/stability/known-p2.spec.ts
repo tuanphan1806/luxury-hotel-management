@@ -27,7 +27,8 @@ test('P2-01 creating another QR in the same tab must return a usable intent', as
         } catch (error) { reject(error); await route.abort(); }
       });
     });
-    await page.getByRole('button', { name: 'Tạo QR', exact: true }).click();
+    await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+    await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
     const result = await issued;
     await page.unroute('**/backend_proxy/api/payments/create');
     return result;

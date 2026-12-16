@@ -7,7 +7,8 @@ test('S07 a full-page QR navigation does not rotate the desk cookie before leavi
   await openDesk(page, s.url);
   const click = (name: string) => page.getByRole('button', {name, exact:true}).click();
   await click('Đối soát & trả phòng');
-  await click('Tạo QR');
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await page.waitForURL(/payment-result/);
   const id = new URL(page.url()).searchParams.get('transactionId');
   expect(id).toBeTruthy();
@@ -28,7 +29,8 @@ test('S07 a full-page QR navigation does not rotate the desk cookie before leavi
   await s.fee(13000);
   await page.goto(s.url);
   await click('Đối soát & trả phòng');
-  await click('Tạo QR');
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await page.waitForURL(/payment-result/);
   const fresh = new URL(page.url()).searchParams.get('transactionId');
   expect(fresh).toBeTruthy();
@@ -82,7 +84,8 @@ test('a QR opened by a cashier cannot keep the old desk after another tab signs 
   await openDesk(page,s.url);
   await page.getByRole('button',{name:'Đối soát & trả phòng',exact:true}).click();
   const issued=page.waitForResponse(r=>r.url().endsWith('/api/payments/create') && r.ok());
-  await page.getByRole('button',{name:'Tạo QR',exact:true}).click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await issued;
   await page.waitForURL(/payment-result/);
   const second=await context.newPage();
@@ -96,7 +99,8 @@ test('S07 a cold QR retires even if another cashier signs in during the mobile a
   const s = await stay(request);
   await openDesk(page, s.url);
   await page.getByRole('button', {name:'Đối soát & trả phòng',exact:true}).click();
-  await page.getByRole('button', {name:'Tạo QR',exact:true}).click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await page.waitForURL(/payment-result/);
   const id = new URL(page.url()).searchParams.get('transactionId');
   expect(id).toBeTruthy();
@@ -151,11 +155,13 @@ test('lost connection before QR submission has no side effects and a retry settl
   await button('Đối soát & trả phòng').click();
   const endpoint='**/backend_proxy/api/payments/create';
   await page.route(endpoint,route=>route.abort('internetdisconnected'));
-  await button('Tạo QR').click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await expect(page.getByRole('dialog').getByRole('alert')).toBeVisible();
   expect((await s.balance()).acceptedAmount).toBe(0);
   await page.unroute(endpoint);
-  await button('Tạo QR').click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await page.waitForURL(/payment-result/);
   const id=new URL(page.url()).searchParams.get('transactionId');
   expect(id).toBeTruthy();

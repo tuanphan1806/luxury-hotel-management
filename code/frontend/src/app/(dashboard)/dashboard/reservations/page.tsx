@@ -60,6 +60,7 @@ const ReservationInvoiceModal = dynamic(
   () => import("@/components/reservations/ReservationInvoiceModal"),
   { ssr: false },
 );
+import CheckoutTenderDialog, { type Tender } from "@/components/reservations/CheckoutTenderDialog";
 import CheckoutTenderActions from "@/components/reservations/CheckoutTenderActions";
 const RoomDepartureModal = dynamic(() => import("@/components/reservations/RoomDepartureModal"), { ssr: false });
 
@@ -179,6 +180,9 @@ interface WalkInPriceOverrideDraft {
 interface FinalPayment {
   reservationId: number;
   paymentRevision?: string;
+  reservationVersion?: number;
+  pendingWholeStayAmount?: number;
+  qrMismatch?: boolean;
   calculatedAt?: string;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
   totalAmount: number;
@@ -261,6 +265,9 @@ interface CheckoutExtraGuestChargeLine {
 interface CheckoutReconciliationApi {
   reservationId: number;
   paymentRevision?: string;
+  reservationVersion?: number;
+  pendingWholeStayAmount?: number;
+  qrMismatch?: boolean;
   calculatedAt?: string;
   requiredAmount: number;
   acceptedAmount: number;
@@ -811,6 +818,8 @@ export default function ReservationsManagement() {
   const [reservations, setReservations] = useState<ReservationItem[]>([]);
   const [availableRooms, setAvailableRooms] = useState<RoomItem[]>([]);
   const [selectedReservation, setSelectedReservation] = useState<ReservationItem | null>(null);
+  const [tender, setTender] = useState<Tender | null>(null);
+  const tenderBusy = useRef(false);
   const [finalPayment, setFinalPayment] = useState<FinalPayment | null>(null);
   const [isChargeBreakdownOpen, setIsChargeBreakdownOpen] = useState(false);
   const [cashierShiftRequired, setCashierShiftRequired] = useState(false);
@@ -1160,6 +1169,7 @@ export default function ReservationsManagement() {
   }));
 
   const closeReservationModal = () => {
+    setTender(null);
     checkInRequest.current++;
     setIsActionLoading(false);
     setIsChargeBreakdownOpen(false);
@@ -1882,6 +1892,9 @@ export default function ReservationsManagement() {
         reservationId: reconciliation.reservationId,
         calculatedAt: reconciliation.calculatedAt,
         paymentRevision: reconciliation.paymentRevision,
+        reservationVersion: reconciliation.reservationVersion,
+        pendingWholeStayAmount: reconciliation.pendingWholeStayAmount,
+        qrMismatch: reconciliation.qrMismatch,
         pricingVersion: reconciliation.pricingVersion,
         totalAmount: reconciliation.requiredAmount,
         roomCharge,
@@ -1901,7 +1914,8 @@ export default function ReservationsManagement() {
         refundableAmount: Math.max(0, reconciliation.deltaAmount ?? 0) + (reconciliation.uncoveredRefundAmount ?? 0),
         fullyPaid: reconciliation.status === "MATCHED",
         reconciliationStatus: reconciliation.status,
-        blockingReasons: reconciliation.blockingReasons || [],
+        blockingReasons: (reconciliation.blockingReasons || []).filter(reason =>
+          !/^Còn thừa \d+ VND cần hoàn$/.test(reason) || reconciliation.refundPending),
         reservedRefundAmount: reconciliation.reservedRefundAmount || 0,
         uncoveredRefundAmount: reconciliation.uncoveredRefundAmount || 0,
         paymentPending: reconciliation.paymentPending,
@@ -1940,22 +1954,21 @@ export default function ReservationsManagement() {
     }
   };
 
-  const handleCashPayment = async () => {
-    if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading
-      || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id || finalPayment.remainingAmount <= 0) return;
-    const operationScope = ["payment", operatorScope, selectedReservation.id, "CASH_FINAL",
-      finalPayment.paymentRevision, finalPayment.remainingAmount].join(":");
+  const openTender = async (method: Tender["method"]) => {
+    if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading || tenderBusy.current
+      || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id) return;
     setCashNotice(null);
+    if (method === "SEPAY") {
+      setTender({ method, operator: operatorScope });
+      return;
+    }
+    tenderBusy.current = true;
     setIsActionLoading(true);
     try {
-      // ApiResponse omits a null data field when the operator has no active drawer.
       const { data: current } = await apiClient.get<{
         success: boolean; data?: { id: number; status: string } | null;
-      }>("/api/accounting/cashier-shifts/current");
-      if (current?.success !== true) {
-        setCashNotice({ message: localize("Không thể xác minh ca thu ngân. Hãy kiểm tra lại.", "Unable to verify the cashier shift.") });
-        return;
-      }
+      }>("/api/accounting/cashier-shifts/current", { headers: { "X-Desk-Operator": operatorScope } });
+      if (!current?.success) throw new Error("Missing cashier shift data");
       const shift = current.data;
       if ((!shift && !isAdmin) || (shift && shift.status !== "OPEN")) {
         setCashierShiftRequired(true);
@@ -1964,24 +1977,68 @@ export default function ReservationsManagement() {
         return;
       }
       setCashierShiftRequired(false);
-      const { data: receipt } = await apiClient.post<{
-        transactionId: string; status: string; acceptedAmount: number; replayed?: boolean;
-      }>("/api/payments/cash", {
-        bookingId: selectedReservation.id,
-        expectedAmount: finalPayment.remainingAmount,
-        paymentRevision: finalPayment.paymentRevision,
-      }, {
-        headers: {
-          "X-Desk-Operator": operatorScope,
-          "X-Cashier-Shift": String(shift?.id ?? 0),
-          "Idempotency-Key": getOrCreateIdempotencyKey(operationScope),
-        },
+      setTender({ method, operator: operatorScope, shiftId: shift?.id ?? 0 });
+    } catch (error: unknown) {
+      setCashNotice({ message: getApiErrorMessage(error, localize("Không thể xác minh ca thu ngân. Hãy kiểm tra lại.",
+        "Unable to verify the cashier shift.")) });
+    } finally {
+      tenderBusy.current = false;
+      setIsActionLoading(false);
+    }
+  };
+
+  const confirmTender = async (amount: number) => {
+    if (!selectedReservation || !finalPayment || !tender || isActionLoading || tenderBusy.current
+      || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id) return;
+    if (operatorScope !== tender.operator || !finalPayment.paymentRevision || finalPayment.reservationVersion == null) {
+      setTender(null);
+      setCashNotice({ message: localize("Phiên thu tiền đã thay đổi. Hãy mở lại đơn.", "Session changed. Reopen the reservation.") });
+      return;
+    }
+    const cash = tender.method === "CASH";
+    const balance = finalPayment.totalAmount - finalPayment.paidAmount;
+    const wholeStay = {
+      intent: amount > balance ? "ADVANCE" : amount === balance ? "FULL" : "PARTIAL",
+      operator: tender.operator, shiftId: tender.shiftId, balance, version: finalPayment.reservationVersion,
+    };
+    const body = {
+      bookingId: selectedReservation.id, provider: tender.method, purpose: "FINAL_PAYMENT",
+      expectedAmount: amount, paymentRevision: finalPayment.paymentRevision, wholeStay,
+    };
+    const operationScope = ["payment", operatorScope, selectedReservation.id, tender.method, tender.shiftId,
+      wholeStay.intent, wholeStay.version, balance, body.paymentRevision, amount].join(":");
+    const issue = () => apiClient.post(cash ? "/api/payments/cash" : "/api/payments/create", body, {
+      headers: {
+        "X-Desk-Operator": operatorScope,
+        ...(cash ? { "X-Cashier-Shift": String(tender.shiftId) } : {}),
+        "Idempotency-Key": getOrCreateIdempotencyKey(operationScope),
+      },
+    });
+    tenderBusy.current = true;
+    setIsActionLoading(true);
+    setCashNotice(null);
+    try {
+      // Only an explicitly cancelled or expired QR permits replacing the key.
+      const res = await issue().catch((error: unknown) => {
+        if (cash || getApiErrorCode(error) !== 5085) throw error;
+        clearIdempotencyKey(operationScope);
+        return issue();
       });
+      const payment = toData<PaymentUrlPayload & { acceptedAmount?: number; replayed?: boolean }>(res);
+      if (!payment?.transactionId || payment.bookingId !== selectedReservation.id
+        || payment.expectedAmount !== amount) throw new Error("Unverified payment response");
+      if (!cash && payment.status === "PENDING" && payment.qrCodeUrl
+        && payment.expiresAtUtc && Date.parse(payment.expiresAtUtc) > Date.now()) {
+        clearIdempotencyKey(operationScope);
+        browserSession.setItem("staff_final_payment_reservation_id", String(selectedReservation.id));
+        router.push(`/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`);
+        return;
+      }
+      if (payment.status !== "SUCCESS") throw new Error("Unverified payment status");
       clearIdempotencyKey(operationScope);
       const latest = await openFinalPayment(selectedReservation);
-      if (receipt?.transactionId && receipt.status === "SUCCESS" && !receipt.replayed
-        && receipt.acceptedAmount === finalPayment.remainingAmount
-        && latest?.acceptedAmount === finalPayment.paidAmount + receipt.acceptedAmount) {
+      if (cash && !payment.replayed && payment.acceptedAmount === amount
+        && latest?.acceptedAmount === finalPayment.paidAmount + amount) {
         setCashNotice({ success: true, message: "Đã ghi nhận thanh toán tiền mặt" });
       } else if (latest) {
         setCashNotice({ message: "Hãy đối chiếu giao dịch đã ghi nhận trước khi thu tiếp." });
@@ -1989,64 +2046,17 @@ export default function ReservationsManagement() {
         showToast("Chưa tải được số dư mới. Kiểm tra giao dịch trước khi thu tiếp.", "info");
       }
     } catch (error: unknown) {
-      const message = getApiErrorMessage(error, "Chưa rõ kết quả. Kiểm tra giao dịch trước khi nhận tiền.");
-      if (getApiErrorCode(error) === 5090) {
-        setCashierShiftRequired(true);
-        setCashNotice({ message });
-      } else {
-        const latest = await openFinalPayment(selectedReservation);
-        if (!latest) showToast(message, "error");
-        else setCashNotice({ message: latest.acceptedAmount > finalPayment.paidAmount
+      const message = getApiErrorMessage(error, "Chưa rõ kết quả. Hãy đối chiếu trước khi thu tiếp.");
+      const latest = await openFinalPayment(selectedReservation);
+      if (!latest) showToast(message, "error");
+      else {
+        if (getApiErrorCode(error) === 5090) setCashierShiftRequired(true);
+        setCashNotice({ message: latest.acceptedAmount > finalPayment.paidAmount
           ? "Số tiền đã thu vừa được cập nhật. Hãy đối chiếu trước khi thu tiếp." : message });
       }
     } finally {
-      setIsActionLoading(false);
-    }
-  };
-
-  const handleOnlinePayment = async () => {
-    if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading
-      || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id || finalPayment.remainingAmount <= 0) return;
-    const operationScope = ["payment", operatorScope, selectedReservation.id, "FINAL_PAYMENT",
-      finalPayment.paymentRevision, finalPayment.totalAmount, finalPayment.paidAmount, finalPayment.remainingAmount].join(":");
-    const issue = () => apiClient.post("/api/payments/create", {
-      bookingId: selectedReservation.id,
-      provider: "SEPAY",
-      purpose: "FINAL_PAYMENT",
-      paymentRevision: finalPayment.paymentRevision,
-      expectedAmount: finalPayment.remainingAmount,
-      orderInfo: `Thanh toan phan con lai reservation ${selectedReservation.reservationCode || selectedReservation.id}`,
-    }, {
-      headers: {
-        "X-Desk-Operator": operatorScope,
-        "Idempotency-Key": getOrCreateIdempotencyKey(operationScope),
-      },
-    });
-    setCashNotice(null);
-    setIsActionLoading(true);
-    try {
-      // Only a definitive cancellation can turn a lost response into a fresh
-      // request. Retry once with the same quote, still checked under lock.
-      const res = await issue().catch((error: unknown) => {
-        if (getApiErrorCode(error) !== 5085) throw error;
-        clearIdempotencyKey(operationScope);
-        return issue();
-      });
-      const payment = toData<PaymentUrlPayload>(res);
-      clearIdempotencyKey(operationScope);
-      if (payment?.status === "PENDING" && payment.transactionId && payment.qrCodeUrl
-        && payment.bookingId === selectedReservation.id && payment.expectedAmount === finalPayment.remainingAmount
-        && payment.expiresAtUtc && Date.parse(payment.expiresAtUtc) > Date.now()) {
-        browserSession.setItem("staff_final_payment_reservation_id", String(selectedReservation.id));
-        router.push(`/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`);
-        return;
-      }
-      throw new Error("Invalid checkout QR");
-    } catch (error: unknown) {
-      const message = getApiErrorMessage(error, "Chưa xác minh được mã QR. Hãy kiểm tra số tiền và trạng thái thanh toán.");
-      if (await openFinalPayment(selectedReservation)) setCashNotice({ message });
-      else showToast(message, "error");
-    } finally {
+      setTender(null);
+      tenderBusy.current = false;
       setIsActionLoading(false);
     }
   };
@@ -2067,7 +2077,9 @@ export default function ReservationsManagement() {
       setFinalPayment(null);
       await loadReservations();
     } catch (error: unknown) {
-      showToast(getApiErrorMessage(error, "Không thể check-out reservation"), "error");
+      const message = getApiErrorMessage(error, "Không thể trả phòng. Hãy kiểm tra lại đơn.");
+      if (await openFinalPayment(selectedReservation)) setCashNotice({ message });
+      else showToast(message, "error");
     } finally {
       setIsActionLoading(false);
     }
@@ -3851,7 +3863,14 @@ export default function ReservationsManagement() {
         </ViewportModal>
       )}
 
-      {selectedReservation && finalPayment && !departureTarget && (
+      {tender && selectedReservation && finalPayment && !departureTarget && (
+        <CheckoutTenderDialog tender={tender} paid={finalPayment.paidAmount}
+          due={finalPayment.totalAmount - finalPayment.paidAmount} busy={isActionLoading}
+          pending={tender.method === "SEPAY" ? finalPayment.pendingWholeStayAmount : undefined}
+          onCancel={() => setTender(null)} onConfirm={confirmTender} />
+      )}
+
+      {selectedReservation && finalPayment && !departureTarget && !tender && (
         <ViewportModal open onClose={closeReservationModal} labelledBy="checkout-reconciliation-title" busy={isActionLoading} panelClassName="max-w-3xl" testId="checkout-modal">
           {cashNotice && <p role={cashNotice.success ? "status" : "alert"}
             className={`shrink-0 border-b px-5 py-3 text-sm font-semibold ${cashNotice.success
@@ -3876,7 +3895,7 @@ export default function ReservationsManagement() {
               <p className={`text-xs font-black uppercase tracking-wider ${finalPayment.reconciliationStatus === "MATCHED" ? "text-emerald-700" : "text-amber-800"}`}>{finalPayment.reconciliationStatus === "MATCHED" ? localize("Đối soát đã khớp", "Reconciliation matched") : localize("Đối soát chưa khớp", "Reconciliation mismatch")}</p>
               <div className="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-lg font-bold tabular-nums text-[#0F2A43]">
                 <p>{finalPayment.refundPending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Đã thu", "Collected")}: {formatVND(finalPayment.paidAmount)}</p>
-                <p>{finalPayment.refundPending ? localize("Tổng hóa đơn", "Bill total") : localize("Cần thu", "Required")}: {formatVND(finalPayment.totalAmount)}</p>
+                <p>{finalPayment.refundPending ? localize("Tổng hóa đơn", "Bill total") : localize("Tổng chi phí", "Total charges")}: {formatVND(finalPayment.totalAmount)}</p>
               </div>
               {finalPayment.blockingReasons.length > 0 && <ul className="mt-3 list-disc space-y-1 pl-5 text-xs font-medium text-amber-900">{finalPayment.blockingReasons.map((reason) => <li key={reason}>{checkoutReason(reason, localize)}</li>)}</ul>}
             </div>
@@ -3926,6 +3945,8 @@ export default function ReservationsManagement() {
               <div className="space-y-4">
                 {finalPayment.refundPending ? (
                   <div className="rounded-xl border border-amber-300 bg-amber-50 p-5 text-amber-950">
+                    {finalPayment.qrMismatch && <p className="mb-2 text-sm font-bold">{localize(
+                      "Chờ đối soát · Tiền đã nhận chưa khớp lệnh QR.", "Reconciliation pending · The receipt does not match the QR order.")}</p>}
                     {finalPayment.reservedRefundAmount > 0 && <p className="font-bold">{localize("Đang chờ hoàn tiền", "Refund pending")} · {formatVND(finalPayment.reservedRefundAmount)}</p>}
                     {finalPayment.uncoveredRefundAmount > 0 && <p className="font-bold">{localize("Cần lập lại khoản hoàn", "Refund needs reissuing")} · {formatVND(finalPayment.uncoveredRefundAmount)}</p>}
                     <p className="mt-2 text-sm">{localize("Tạm dừng thu thêm. Hãy xử lý khoản hoàn và kiểm tra lại số dư trước khi trả phòng.", "Collection is paused. Resolve the refund and recheck the balance before checkout.")}</p>
@@ -3933,13 +3954,39 @@ export default function ReservationsManagement() {
                 ) : <>
                 <div className="rounded-xl border border-[#0F2A43]/10 p-5"><p className="text-sm text-[#66727C]">{localize("Khách đã thanh toán", "Guest paid")}</p><p className="mt-1 text-2xl font-extrabold tabular-nums text-[#0F2A43]">{formatVND(finalPayment.paidAmount)}</p></div>
                 <div className={`rounded-xl border p-5 ${finalPayment.remainingAmount > 0 ? "border-rose-200 bg-rose-50" : (finalPayment.refundableAmount || 0) > 0 ? "border-emerald-200 bg-emerald-50" : "border-emerald-200 bg-emerald-50"}`}>
-                  <p className={`text-sm font-bold ${finalPayment.remainingAmount > 0 ? "text-rose-700" : "text-emerald-700"}`}>{finalPayment.remainingAmount > 0 ? localize("Khách cần thanh toán thêm", "Additional payment required") : (finalPayment.refundableAmount || 0) > 0 ? localize("Khách được hoàn lại", "Refund due to guest") : localize("Đã thanh toán đủ", "Paid in full")}</p>
+                  <p className={`text-sm font-bold ${finalPayment.remainingAmount > 0 ? "text-rose-700" : "text-emerald-700"}`}>{finalPayment.remainingAmount > 0 ? localize("Còn phải thu", "Outstanding balance") : (finalPayment.refundableAmount || 0) > 0 ? localize("Khách đã trả trước dư", "Guest credit") : localize("Đã thanh toán đủ", "Paid in full")}</p>
                   <p className={`mt-1 text-3xl font-extrabold tabular-nums ${finalPayment.remainingAmount > 0 ? "text-rose-700" : "text-emerald-700"}`}>{formatVND(finalPayment.remainingAmount > 0 ? finalPayment.remainingAmount : finalPayment.refundableAmount || 0)}</p>
-                  <p className="mt-2 text-xs leading-5 text-[#66727C]">{finalPayment.remainingAmount > 0 ? localize("Thu đủ khoản còn thiếu trước khi trả phòng.", "Collect the remaining balance before checkout.") : (finalPayment.refundableAmount || 0) > 0 ? localize("Xử lý hoàn tiền trước khi trả phòng.", "Process the refund before checkout.") : localize("Không còn khoản phải thu hoặc phải hoàn.", "No payment or refund remains.")}</p>
+                  <p className="mt-2 text-xs leading-5 text-[#66727C]">{finalPayment.remainingAmount > 0 ? localize("Thu đủ khoản còn thiếu trước khi trả phòng.", "Collect the remaining balance before checkout.") : (finalPayment.refundableAmount || 0) > 0 ? localize("Khoản này được trừ vào chi phí phát sinh và đối soát khi trả phòng.", "Applied to new charges and settled at checkout.") : localize("Không còn khoản phải thu hoặc phải hoàn.", "No payment or refund remains.")}</p>
                 </div>
                 </>}
               </div>
             </div>
+            {!finalPayment.refundPending && !finalPayment.roomFolioInProgress && (
+              <div className="mx-6 mb-5 rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4 text-[#0F2A43]">
+                <p className="text-sm font-bold">{finalPayment.remainingAmount > 0
+                  ? localize("Còn thiếu tiền", "Outstanding balance") + " · " + formatVND(finalPayment.remainingAmount)
+                  : localize("Thu thêm", "Collect more")}</p>
+                <p className="mt-1 text-sm">{localize("Chọn phương thức để thu tiền hoặc nhận thêm tiền trả trước.",
+                  "Choose a method to collect a payment or take an advance.")}</p>
+                {cashierShiftRequired ? (
+                  <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
+                    <p className="text-xs font-bold text-amber-900">{localize("Bạn chưa vào ca làm việc", "You have not checked in")}</p>
+                    <p className="mt-1 text-xs leading-5 text-amber-800">{localize("Hãy vào ca theo lịch được phân công. Hệ thống sẽ tự mở ca thu ngân. Sau đó, quay lại đơn và chọn Thu tiền mặt.", "Check in for your assigned shift. Your cashier shift will open automatically. Then return to the reservation and select Collect cash.")}</p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <Link href="/dashboard/work-schedules" className="inline-flex min-h-10 items-center rounded-lg bg-[#0F2A43] px-4 text-xs font-bold text-white transition hover:bg-[#173D5F]">
+                        {localize("Check-in ca làm việc", "Check in to work shift")}
+                      </Link>
+                      <button type="button" disabled={isActionLoading} onClick={() => void openTender("CASH")} className="min-h-10 rounded-lg border border-amber-400 bg-white px-4 text-xs font-bold text-amber-900 transition hover:bg-amber-100 disabled:opacity-60">
+                        {localize("Đã mở ca · thử lại", "Shift opened · retry")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <CheckoutTenderActions disabled={isActionLoading || !operatorScope} pending={finalPayment.paymentPending}
+                    onCash={() => void openTender("CASH")} onQr={() => void openTender("SEPAY")} />
+                )}
+              </div>
+            )}
             {finalPayment.reconciliationStatus === "MISMATCH" && (
               <div className="mx-6 mb-5 rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3954,29 +4001,7 @@ export default function ReservationsManagement() {
                       {localize("Mở phiếu đang xử lý", "Open active room folio")}
                     </button>
                   </div>}
-                  {finalPayment.remainingAmount > 0 && !finalPayment.refundPending && !finalPayment.roomFolioInProgress && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
-                      <p className="text-sm font-bold text-rose-800">{localize("Còn thiếu tiền", "Outstanding balance")}: {formatVND(finalPayment.remainingAmount)}</p>
-                      <p className="mt-1 text-xs leading-5 text-rose-700">{localize("Thu đúng số còn thiếu bằng tiền mặt hoặc tạo QR thanh toán cuối.", "Collect the exact balance in cash or create a final-payment QR.")}</p>
-                      {cashierShiftRequired ? (
-                        <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3">
-                          <p className="text-xs font-bold text-amber-900">{localize("Bạn chưa vào ca làm việc", "You have not checked in")}</p>
-                          <p className="mt-1 text-xs leading-5 text-amber-800">{localize("Hãy vào ca theo lịch được phân công. Hệ thống sẽ tự mở ca thu ngân. Sau đó, quay lại đơn và chọn Thu tiền mặt.", "Check in for your assigned shift. Your cashier shift will open automatically. Then return to the reservation and select Collect cash.")}</p>
-                          <div className="mt-3 flex flex-wrap gap-2">
-                            <Link href="/dashboard/work-schedules" className="inline-flex min-h-10 items-center rounded-lg bg-[#0F2A43] px-4 text-xs font-bold text-white transition hover:bg-[#173D5F]">
-                              {localize("Check-in ca làm việc", "Check in to work shift")}
-                            </Link>
-                            <button type="button" disabled={isActionLoading} onClick={handleCashPayment} className="min-h-10 rounded-lg border border-amber-400 bg-white px-4 text-xs font-bold text-amber-900 transition hover:bg-amber-100 disabled:opacity-60">
-                              {localize("Đã mở ca · thử lại", "Shift opened · retry")}
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <CheckoutTenderActions disabled={isActionLoading || !operatorScope} onCash={handleCashPayment} onQr={handleOnlinePayment}/>
-                      )}
-                    </div>
-                  )}
-                  {(finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Cần tạo khoản hoàn", "Refund must be created")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Tạo yêu cầu hoàn đúng số tiền. Hệ thống sẽ đối soát lại khi hoàn tất.", "Request the exact refund amount. Reconciliation runs again when the refund is complete.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
+                  {(finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Khi trả phòng · Cần hoàn lại", "Refund at checkout")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Chỉ xử lý khoản dư khi khách thực sự trả phòng.", "Settle the remaining credit when the guest checks out.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
                   {finalPayment.paymentPending && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm font-bold text-sky-900">{localize("Giao dịch đang chờ xác nhận", "Payment is pending")}</p><p className="mt-1 text-xs leading-5 text-sky-800">{localize("Hãy chờ hệ thống xác nhận hoặc kiểm tra giao dịch SePay trước khi thu tiếp.", "Wait for confirmation or check the pending SePay transaction before collecting again.")}</p></div>}
                   <div className="rounded-xl border border-orange-200 bg-orange-50/60 p-4">
                     <p className="text-sm font-bold text-orange-900">

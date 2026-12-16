@@ -65,6 +65,7 @@ test('P1-01 old tab reloads the quote and reconciles a lost cash response withou
   await expect(page.getByText(/Còn thiếu tiền/).last()).toContainText(amount.toLocaleString('vi-VN'));
   const stale = page.waitForResponse(r => r.url().endsWith('/api/payments/cash') && r.status() !== 401);
   await cash.click();
+  await page.getByRole('button', { name: /^Xác nhận đã thu / }).click();
   const res = await stale;
   expect(res.request().postDataJSON().expectedAmount).toBe(amount);
   expect(res.status()).toBe(400);
@@ -85,13 +86,18 @@ test('P1-01 old tab reloads the quote and reconciles a lost cash response withou
     await route.abort('connectionreset');
   });
   await cash.click();
+  await page.getByRole('button', { name: /^Xác nhận đã thu / }).click();
   await expect(page.getByRole('button', { name: 'Hoàn tất trả phòng' })).toBeVisible();
   await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Hãy đối chiếu trước khi thu tiếp');
   expect(accepted).toBe(amount + 25000);
   await page.reload();
   await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Hoàn tất trả phòng' })).toBeVisible();
-  await expect(cash).toHaveCount(0);
+  await cash.click();
+  await expect(page.getByLabel('Số tiền muốn thu')).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Xác nhận đã thu' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Hủy', exact: true }).click();
+  expect((await s.balance()).acceptedAmount).toBe(accepted);
   expect(await s.close()).toMatchObject({ grossPaidAmount: accepted });
   const renewed = await desk(request, operator.user.username, operator.user.password);
   await operator.close(renewed.token);
@@ -103,6 +109,7 @@ test('P1-01 admin can still collect outside a cashier shift', async ({ request, 
   await openDesk(page, s.url, { username: 'admin', password: '123456' });
   await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
   await page.getByRole('button', { name: 'Thu tiền mặt', exact: true }).click();
+  await page.getByRole('button', { name: /^Xác nhận đã thu / }).click();
   await expect(page.getByRole('button', { name: 'Hoàn tất trả phòng' })).toBeVisible();
   const admin = await desk(request);
   await qaData(await admin.patch(s.checkout, {}));
@@ -119,7 +126,7 @@ test('P1-01 staff without a shift must check in before taking cash', async ({ pa
   await expect(page.getByRole('link', { name: 'Check-in ca làm việc', exact: true }))
     .toHaveAttribute('href', '/dashboard/work-schedules');
   await expect(page.getByRole('button', { name: 'Đã mở ca · thử lại', exact: true })).toBeVisible();
-  await expect(page.getByRole('dialog').getByRole('button', { name: /^(Thu tiền mặt|Tạo QR)$/ })).toHaveCount(0);
+  await expect(page.getByRole('dialog').getByRole('button', { name: /^(Thu tiền mặt|Thanh toán QR|Tạo QR)$/ })).toHaveCount(0);
   expect((await s.balance()).acceptedAmount).toBe(0);
   const staff = await desk(request, 'staff1');
   const blocked = await staff.post('/api/payments/cash', s.tender(await s.balance()));

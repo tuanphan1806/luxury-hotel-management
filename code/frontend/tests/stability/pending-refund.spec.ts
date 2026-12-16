@@ -52,8 +52,8 @@ test('P1-02 desktop, tablet and mobile keep collection paused until the refund i
     const dialog = page.getByRole('dialog');
     await expect(dialog).not.toContainText(/\b(?:MISMATCH|MATCHED|PENDING)\b|100000 VND/);
     await expect(dialog.getByRole('listitem').filter({hasText:/chờ hoàn tiền/i})).toContainText(/100\.000\s*₫/);
-    await expect(page.getByRole('button', { name: /^(Thu tiền mặt|Tạo QR|Hoàn tất trả phòng)$/ })).toHaveCount(0);
-    await expect(page.getByRole('dialog').getByText(/Khách cần thanh toán thêm|Đã thanh toán đủ/)).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /^(Thu tiền mặt|Thanh toán QR|Tạo QR|Hoàn tất trả phòng)$/ })).toHaveCount(0);
+    await expect(page.getByRole('dialog').getByText(/Khách cần thanh toán thêm|Còn phải thu|Khách đã trả trước dư|Đã thanh toán đủ/)).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath('pending-' + width + '.png') });
   }
@@ -76,8 +76,12 @@ test('P1-02 desktop, tablet and mobile keep collection paused until the refund i
   expect(current).toMatchObject({ acceptedAmount: s.paid, outstandingAmount: 0, reservedRefundAmount: 0, deltaAmount: 60000 });
   expect((await s.post(path, stale)).status()).toBe(400);
   await page.getByRole('button', { name: 'Kiểm tra lại trạng thái', exact: true }).click();
-  await expect(page.getByText(/Cần tạo khoản hoàn/)).toContainText('60.000');
-  await expect(page.getByRole('button', { name: 'Thu tiền mặt' })).toHaveCount(0);
+  await expect(page.getByText(/Khi trả phòng · Cần hoàn lại/)).toContainText('60.000');
+  // Cancellation releases the reserve. Further credit requires a new explicit confirmation.
+  await expect(page.getByRole('button', { name: 'Thu tiền mặt' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Thanh toán QR' })).toBeEnabled();
+  await expect(page.getByLabel('Số tiền muốn thu')).toHaveCount(0);
+  expect((await s.balance()).acceptedAmount).toBe(s.paid);
   await s.fee(100000);
   expect(await s.close()).toMatchObject({ totalAmount: s.paid, completedRefundAmount: 0 });
 });

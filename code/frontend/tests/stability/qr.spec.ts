@@ -95,13 +95,15 @@ test('P2-01 lost QR response then explicit cancellation permits one replacement 
     }
     return route.fulfill({ response });
   });
-  await button('Tạo QR').click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await expect(page.getByRole('dialog').getByRole('alert')).toBeVisible();
   expect(calls).toHaveLength(1);
   expect((await s.post(result + calls[0].id + '/abandon', {})).status()).toBe(204);
   await page.reload();
   await button('Đối soát & trả phòng').click();
-  await button('Tạo QR').click();
+  await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
+  await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await page.waitForURL(/payment-result/);
   expect(calls).toHaveLength(2);
   expect(calls[1].id).not.toBe(calls[0].id);

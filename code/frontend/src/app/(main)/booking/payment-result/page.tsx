@@ -30,6 +30,7 @@ interface VerifiedPaymentResult {
   accountHolder?: string;
   expectedAmount?: number;
   receivedAmount?: number;
+  orderMatched?: boolean;
   refundedAmount?: number;
   refundOutstandingAmount?: number;
   refundChannel?: string;
@@ -268,6 +269,7 @@ function PaymentResultContent() {
     && refundedAmount > 0;
   const isSuccess = verification.state === "verified"
     && status === "SUCCESS"
+    && payment?.orderMatched !== false
     && !isPartiallyRefunded
     && !isRefundPending;
   const isRawPending = verification.state === "verified" && PENDING_STATUSES.has(status);
@@ -418,7 +420,9 @@ function PaymentResultContent() {
         ? localize("Tiền đặt cọc đã được ghi nhận. Đơn đang chờ khách sạn xác nhận.", "Your deposit was recorded. The reservation is awaiting hotel confirmation.")
         : purpose === "WALK_IN"
           ? localize("Thanh toán cho đơn walk-in đã được ghi nhận.", "The walk-in payment was recorded.")
-          : localize("Khoản thanh toán cuối đã được ghi nhận vào đơn đặt phòng.", "The final payment was recorded on the reservation.")
+          : payment?.orderMatched === true
+                ? localize("Đã ghi nhận đúng số tiền trên mã QR vào đơn.", "The QR amount has been credited to the stay.")
+                : localize("Khoản thanh toán cuối đã được ghi nhận vào đơn đặt phòng.", "The final payment was recorded on the reservation.")
       : isRefunded
         ? completedRefundDescription
       : isRefundPending
@@ -445,7 +449,9 @@ function PaymentResultContent() {
       : isRefunded
         ? localize("ĐÃ HOÀN TIỀN", "REFUNDED")
       : isRefundPending
-        ? localize("CHỜ HOÀN TIỀN", "REFUND PENDING")
+        ? payment?.orderMatched === false
+          ? localize("CHỜ ĐỐI SOÁT", "RECONCILIATION PENDING")
+          : localize("CHỜ HOÀN TIỀN", "REFUND PENDING")
         : isPending
           ? localize("ĐANG XỬ LÝ", "PROCESSING")
           : isExpired
@@ -697,6 +703,15 @@ function PaymentResultContent() {
                 <dd className="font-bold tabular-nums text-[#0F2A43]">{formatCurrency(receivedAmount, localeTag)}</dd>
               </div>
             )}
+              {payment?.orderMatched === false && typeof receivedAmount === "number" && typeof expectedAmount === "number" && (
+                <div className="rounded-lg bg-amber-50 p-3 text-sm font-bold text-amber-950">
+                  <dt>{localize("Chưa khớp lệnh QR", "QR order not matched")}</dt>
+                  <dd>{receivedAmount === expectedAmount
+                    ? localize("Kiểm tra lại hiệu lực của mã và khoản hoàn.", "Check QR validity and refund details.")
+                    : (receivedAmount < expectedAmount ? localize("Chuyển thiếu", "Short by") : localize("Chuyển dư", "Over by")) + " "
+                      + formatCurrency(Math.abs(receivedAmount - expectedAmount), localeTag)}</dd>
+                </div>
+              )}
             {refundedAmount > 0 && (
               <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
                 <dt className="font-semibold text-[#66727C]">{localize("Đã hoàn thực tế", "Completed refund")}</dt>
