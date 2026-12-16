@@ -7,12 +7,19 @@ test('a second tab without Web Locks waits for the rotated cookie before restori
   await expect(page.locator('#dashboard-main-content')).toBeVisible();
   const second=await context.newPage();
   const responses:number[]=[];
+  const rejected:string[]=[];
+  let held=false;
+  const initialReads=['/api/rooms','/api/reservations'].map(path=>page.waitForResponse(r=>
+    held && new URL(r.url()).pathname.endsWith(path) && r.request().method()==='GET' && r.status()===200));
+  context.on('response',r=>{
+    if (r.status()===401 && r.request().headers().authorization) rejected.push(new URL(r.url()).pathname);
+  });
   let started=0;
   let reveal!:()=>void;
   const hold=new Promise<void>(resolve=>{reveal=resolve;});
   await context.route('**/backend_proxy/auth/refresh-token',async route=>{
     const ordinal=++started;
-    if (ordinal===1) await hold;
+    if (ordinal===1) { held=true; await hold; }
     const result=await route.fetch();
     responses.push(result.status());
     await route.fulfill({response:result});
@@ -25,6 +32,8 @@ test('a second tab without Web Locks waits for the rotated cookie before restori
     expect.soft(started).toBe(1);
   } finally { reveal(); }
   for(const tab of [page,second]) await expect(tab.locator('#dashboard-main-content')).toBeVisible();
+  await Promise.all(initialReads);
+  expect(rejected).toEqual([]);
   expect(responses).toEqual([200,200]);
   await second.reload();
   await expect(second.locator('#dashboard-main-content')).toBeVisible();

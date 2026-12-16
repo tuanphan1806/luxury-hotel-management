@@ -36,6 +36,72 @@ export async function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
   return navigator.locks ? navigator.locks.request('hotel:session', run) : withDatabaseLock(run);
 }
 
+// A staff refresh also revokes the previous access token. Restoring /me
+// alone leaves a window in which a second tab invalidates the first reads.
+// Release the cookie lock before mounting. Share only a bounded deadline.
+type DashboardStartup = {
+  reads: Set<InternalAxiosRequestConfig>;
+  mounted: boolean;
+  release: () => void;
+};
+let startup: DashboardStartup | undefined;
+
+const bootKey = 'hotel:dashboard-reads-until';
+
+async function restoreDashboard<T>(restore: () => Promise<T>): Promise<T> {
+  return withSessionLock(async () => {
+    // Wait for the previous tab's initial reads. Keep the deadline short
+    // and independent of refresh rotation so navigation cannot orphan a lock.
+    const remaining = Math.min(3000, Number(browserLocal.getItem(bootKey)) - Date.now());
+    if (remaining > 0) {
+      await new Promise<void>(resolve => {
+        const timeout = window.setTimeout(done, remaining);
+        function done() {
+          window.clearTimeout(timeout);
+          window.removeEventListener('storage', changed);
+          resolve();
+        }
+        function changed(event: StorageEvent) {
+          if (event.key === bootKey && !browserLocal.getItem(bootKey)) done();
+        }
+        window.addEventListener('storage', changed);
+        if (!browserLocal.getItem(bootKey)) done();
+      });
+    }
+    const response = await restore();
+    if (!deskOperator) return response;
+    const deadline = String(Date.now() + 3000);
+    browserLocal.setItem(bootKey, deadline);
+    const timeout = window.setTimeout(release, 3000);
+    function release() {
+      window.clearTimeout(timeout);
+      window.removeEventListener('pagehide', release);
+      if (startup?.release !== release) return;
+      startup = undefined;
+      if (browserLocal.getItem(bootKey) === deadline) browserLocal.removeItem(bootKey);
+    }
+    startup = { reads: new Set(), mounted: false, release };
+    window.addEventListener('pagehide', release);
+    return response;
+  });
+}
+
+export function dashboardMounted() {
+  const batch = startup;
+  if (!batch) return;
+  // Child effects have started their reads. Let Axios run its request hooks.
+  queueMicrotask(() => {
+    batch.mounted = true;
+    if (!batch.reads.size) batch.release();
+  });
+}
+
+function finishStartupRead(config?: InternalAxiosRequestConfig) {
+  if (config && startup?.reads.delete(config) && startup.mounted && !startup.reads.size) {
+    startup.release();
+  }
+}
+
 function operatorOf(profile?: { role?: string; type?: string; id?: number }) {
   const role = String(profile?.role || profile?.type || "").toUpperCase().replace(/^ROLE_/, "");
   return profile?.id && (role === "ADMIN" || role === "STAFF") ? `${role}:${profile.id}` : null;
@@ -218,6 +284,7 @@ apiClient.interceptors.request.use(
       && !config.headers.has("X-Walk-In-Operator") && !config.headers.has("X-Desk-Operator")) {
       config.headers.set("X-Desk-Operator", deskOperator);
     }
+    if (startup && !startup.mounted && config.method === 'get') startup.reads.add(config);
     return config;
   },
   (error) => {
@@ -324,6 +391,7 @@ const refreshAccessToken = async (generation: number) => {
 
 apiClient.interceptors.response.use(
   (response) => {
+    finishStartupRead(response.config);
     const generation = (response.config as RetriableRequestConfig)._session;
     if (generation != null && generation !== sessionGeneration) throw new OperatorChangedError();
     if (response.config.url === "/api/user/me") {
@@ -343,6 +411,7 @@ apiClient.interceptors.response.use(
     return response;
   },
   async (error: AxiosError) => {
+    finishStartupRead(error.config);
     const originalRequest = error.config as RetriableRequestConfig | undefined;
 
     if (!originalRequest || originalRequest._retry || !canRefreshAfterUnauthorized(error)) {
@@ -353,7 +422,10 @@ apiClient.interceptors.response.use(
     const generation = originalRequest._session ?? sessionGeneration;
     const attempted = originalRequest.headers?.Authorization;
 
-    return withSessionLock(async () => {
+    const lock = !attempted && originalRequest.url === '/api/user/me'
+      && typeof window !== 'undefined' && window.location.pathname.startsWith('/dashboard')
+      ? restoreDashboard : withSessionLock;
+    return lock(async () => {
       if (generation !== sessionGeneration || operatorChanged) throw new OperatorChangedError();
       // A delayed 401 may belong to the token just replaced by another request.
       if (!accessToken || attempted === `Bearer ${accessToken}`) {

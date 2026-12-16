@@ -5,7 +5,7 @@ import Toast from "@/components/UI/Toast";
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { apiClient, authSession, cachedGet, watchAccountChange } from "@/lib/api";
+import { apiClient, authSession, cachedGet, dashboardMounted, watchAccountChange } from "@/lib/api";
 import { LanguageSwitcher, useLanguage } from "@/components/i18n/LanguageProvider";
 import HotelBrand from "@/components/HotelBrand";
 import { shouldConserveData } from "@/lib/performance";
@@ -140,6 +140,10 @@ export default function DashboardLayout({
       unwatch();
     };
   }, [router]);
+
+  useEffect(() => {
+    if (accessChecked) dashboardMounted();
+  }, [accessChecked]);
 
   useEffect(() => {
     setIsMobileOpen(false);
