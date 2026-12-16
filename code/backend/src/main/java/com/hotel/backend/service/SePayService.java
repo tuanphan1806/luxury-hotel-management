@@ -1089,7 +1089,9 @@ public class SePayService {
         transaction.setStatus(PaymentStatus.SUCCESS);
         transaction.setAcceptedAmount(acceptedAmount);
         transaction.setRefundRequiredAmount(Math.max(0L, receivedAmount - acceptedAmount));
-        transaction.setMessage("SePay đã xác nhận tiền vào tài khoản khách sạn");
+        transaction.setMessage(Boolean.FALSE.equals(transaction.wholeStayQrMatched())
+                ? "Đã nhận tiền nhưng chưa khớp lệnh QR. Hãy kiểm tra khoản chênh lệch."
+                : "SePay đã xác nhận tiền vào tài khoản khách sạn");
         transactionRepository.save(transaction);
         financialJournalService.postSePayPayment(event, transaction);
         if (transaction.getPurpose() == PaymentPurpose.DEPOSIT) {

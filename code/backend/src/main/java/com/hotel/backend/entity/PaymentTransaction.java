@@ -84,6 +84,14 @@ public class PaymentTransaction {
     @Column(name = "confirmed_version", updatable = false)
     private Long confirmedVersion;
 
+    /** SUCCESS records a bank receipt. Only this comparison verifies the ordered amount. */
+    public Boolean wholeStayQrMatched() {
+        if (collectionIntent == null || provider != PaymentProvider.SEPAY || receivedAmount == null
+                || status != PaymentStatus.SUCCESS) return null;
+        return receivedAmount.equals(expectedAmount)
+                && receivedAmount.equals(acceptedAmount);
+    }
+
     public long authorizedAdvance() {
         if (!"ADVANCE".equals(collectionIntent) || confirmedBalance == null || expectedAmount == null
                 || purpose != PaymentPurpose.FINAL_PAYMENT || roomFolioCollectionId != null) return 0;

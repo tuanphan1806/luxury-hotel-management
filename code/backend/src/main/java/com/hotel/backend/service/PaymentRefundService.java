@@ -1605,7 +1605,12 @@ public class PaymentRefundService {
         return paymentRevision(previous, refundRepository.findByReservationId(id));
     }
 
-    public record CheckoutFunds(long paid, long reserved, long uncovered, String revision) {
+    public record CheckoutFunds(long paid, long reserved, long uncovered, String revision,
+                                Long pendingWholeStayAmount, boolean qrMismatch) {
+        public CheckoutFunds(long paid, long reserved, long uncovered, String revision) {
+            this(paid, reserved, uncovered, revision, null, false);
+        }
+
         public boolean blocked() { return reserved > 0 || uncovered > 0; }
     }
 
@@ -1614,9 +1619,19 @@ public class PaymentRefundService {
     public CheckoutFunds checkoutFunds(Long reservationId) {
         var payments = transactionRepository.findByReservationId(reservationId);
         var refunds = refundRepository.findByReservationId(reservationId);
+        Long pending = payments.stream()
+                .filter(p -> p.getCollectionIntent() != null && p.getStatus() == PaymentStatus.PENDING && p.hasLiveExpiry())
+                .map(PaymentTransaction::effectiveExpectedAmount).findFirst().orElse(null);
+        boolean mismatch = payments.stream().filter(p -> Boolean.FALSE.equals(p.wholeStayQrMatched()))
+                .anyMatch(p -> value(p.getRefundRequiredAmount()) > refunds.stream()
+                        .filter(r -> r.getStatus() == RefundStatus.SUCCEEDED
+                                && REQUIRED_OBLIGATION_SOURCES.contains(r.getSourceType())
+                                && r.getPaymentTransaction() != null
+                                && p.getId().equals(r.getPaymentTransaction().getId()))
+                        .mapToLong(r -> value(r.getAmount())).sum());
         return new CheckoutFunds(getNetPaidAmount(payments, refunds),
                 ledgerCalculator.getOutstandingReservedRefundAmount(refunds, RESERVED_STATUSES),
-                uncovered(payments, refunds), paymentRevision(payments, refunds));
+                uncovered(payments, refunds), paymentRevision(payments, refunds), pending, mismatch);
     }
 
     public long getNetPaidAmount(

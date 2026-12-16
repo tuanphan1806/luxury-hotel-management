@@ -28,6 +28,8 @@ public class PaymentResponse {
     private Long receivedAmount;
     private Long acceptedAmount;
     private Long refundRequiredAmount;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean orderMatched;
     private Long refundAmount;
     private PaymentProvider refundProvider;
     private String bankCode;
@@ -62,6 +64,7 @@ public class PaymentResponse {
                 .receivedAmount(transaction.getReceivedAmount())
                 .acceptedAmount(transaction.getAcceptedAmount())
                 .refundRequiredAmount(transaction.getRefundRequiredAmount())
+                .orderMatched(transaction.wholeStayQrMatched())
                 .refundAmount(transaction.getRefundAmount())
                 .refundProvider(transaction.getRefundProvider())
                 .bankCode(transaction.getBankCode())

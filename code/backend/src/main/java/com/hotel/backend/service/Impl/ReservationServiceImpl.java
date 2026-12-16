@@ -3202,6 +3202,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .checkoutAdditionalFee(projected.checkoutAdditionalFee())
                 .addOnServiceAmount(projected.addOnServiceAmount())
                 .paymentPending(paymentPending)
+                .pendingWholeStayAmount(funds.pendingWholeStayAmount())
+                .qrMismatch(funds.qrMismatch())
                 .roomFolioInProgress(roomFolioInProgress)
                 .refundPending(funds.blocked())
                 .status(matched
