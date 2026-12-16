@@ -344,6 +344,10 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     // A reservation is for a time slot. Handing over this exact room, above, requires it to be clean.
     expect(await publicCount(arrival, end)).toBe(dirtyCount);
     expect(await publicCount(futureStart, futureEnd)).toBe(futureCount);
+    const reviewed = await qaData<{ total: number; shiftId: number; operatorId: number }>(
+      await request.post(qaUrl("/api/reservations/walk-in/v2/quote"), { headers: staffHeaders, data: nextArrival }));
+    Object.assign(nextArrival, { paymentAmount: reviewed.total, expectedTotal: reviewed.total,
+      expectedShiftId: reviewed.shiftId, expectedOperatorId: reviewed.operatorId });
     const nextStay = await handOver();
     expect(nextStay.status(), await nextStay.text()).toBe(201);
     const nextId = (await nextStay.json() as ApiEnvelope<WalkInResponse>).data.reservation.id;

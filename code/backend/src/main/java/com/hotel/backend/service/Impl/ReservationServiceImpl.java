@@ -715,12 +715,24 @@ public class ReservationServiceImpl implements ReservationService {
      * committed together. A SEPAY session is intentionally created by the
      * controller only after this transaction returns and commits.
      */
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public WalkInReservationResponse createWalkInCheckedIn(
-            CreateWalkInCheckedInRequest request,
-            User currentUser,
-            String ipAddress) {
+    private record WalkInPlan(
+            LocalDateTime actualCheckIn,
+            Map<Long, RoomType> lockedRoomTypes,
+            Map<Long, Room> lockedRooms,
+            Map<Long, List<AssignRoomRequest>> assignmentsByRoomType,
+            Map<Long, WalkInPriceOverrideRequest> priceOverrides,
+            WalkInPricingService.Calculation pricingCalculation,
+            Map<Long, BigDecimal> priceByRoomType,
+            Map<Long, BigDecimal> systemPriceByRoomType,
+            Map<Long, WalkInPricingService.CalculatedLine> calculatedLineByRoomType,
+            ReservationAddOnService.BookingQuote bookingServices,
+            int submittedGuestCount,
+            BigDecimal totalAmount,
+            long remainingAmount) {}
+
+    // Both paths validate the same rooms and rates in the same lock order.
+    // No guest, reservation, hold or payment is persisted while quoting.
+    private WalkInPlan prepareWalkIn(CreateWalkInCheckedInRequest request, User currentUser) {
         if (currentUser == null
                 || !List.of(UserType.ADMIN, UserType.STAFF).contains(currentUser.getType())) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -902,6 +914,39 @@ public class ReservationServiceImpl implements ReservationService {
         totalAmount = totalAmount.add(bookingServices.totalAmount());
 
         long remainingAmount = totalAmount.setScale(0, RoundingMode.CEILING).longValueExact();
+        return new WalkInPlan(actualCheckIn, lockedRoomTypes, lockedRooms, assignmentsByRoomType,
+                priceOverrides, pricingCalculation, priceByRoomType, systemPriceByRoomType,
+                calculatedLineByRoomType, bookingServices, submittedGuestCount, totalAmount, remainingAmount);
+    }
+
+    @Override
+    @Transactional
+    public WalkInQuote quoteWalkIn(CreateWalkInCheckedInRequest request, User currentUser) {
+        WalkInPlan plan = prepareWalkIn(request, currentUser);
+        var shift = cashierShiftService.current(currentUser);
+        return new WalkInQuote(plan.remainingAmount(), shift == null ? 0L : shift.id(), currentUser.getId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public WalkInReservationResponse createWalkInCheckedIn(
+            CreateWalkInCheckedInRequest request,
+            User currentUser,
+            String ipAddress) {
+        WalkInPlan plan = prepareWalkIn(request, currentUser);
+        long remainingAmount = plan.remainingAmount();
+        if (request.getPaymentOption() == WalkInPaymentOption.CASH) {
+            if (request.getPaymentAmount() == null || request.getExpectedTotal() == null
+                    || request.getExpectedOperatorId() == null || request.getExpectedShiftId() == null) {
+                throw new AppException(ErrorCode.INVALID_REQUEST,
+                        "Hãy tải lại báo giá và xác nhận số tiền mặt thực nhận trước khi nhận phòng.");
+            }
+            if (!Objects.equals(request.getExpectedOperatorId(), currentUser.getId())
+                    || request.getExpectedTotal() != remainingAmount) {
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                        "Tổng tiền hoặc người thu đã thay đổi. Hãy kiểm tra lại trước khi nhận phòng.");
+            }
+        }
         Long paymentAmount = null;
         if (request.getPaymentOption() != WalkInPaymentOption.UNPAID) {
             paymentAmount = request.getPaymentAmount() != null
@@ -917,37 +962,37 @@ public class ReservationServiceImpl implements ReservationService {
         Reservation reservation = Reservation.builder()
                 .reservationCode(generateCode())
                 .customerProfile(customerProfile)
-                .checkIn(actualCheckIn)
+                .checkIn(plan.actualCheckIn())
                 .checkOut(request.getCheckOut())
-                .actualCheckIn(actualCheckIn)
-                .pricingVersion(priceOverrides.isEmpty()
+                .actualCheckIn(plan.actualCheckIn())
+                .pricingVersion(plan.priceOverrides().isEmpty()
                         ? PricingAlgorithmVersion.MOTEL_PACKAGE_V2
                         : PricingAlgorithmVersion.LEGACY_V1)
-                .displayPackageSummary(priceOverrides.isEmpty()
-                        ? pricingCalculation.displayPackage()
+                .displayPackageSummary(plan.priceOverrides().isEmpty()
+                        ? plan.pricingCalculation().displayPackage()
                         : null)
-                .inventoryProtectedUntil(priceOverrides.isEmpty()
-                        ? pricingCalculation.inventoryProtectedUntil()
+                .inventoryProtectedUntil(plan.priceOverrides().isEmpty()
+                        ? plan.pricingCalculation().inventoryProtectedUntil()
                         : null)
-                .totalAmount(totalAmount)
+                .totalAmount(plan.totalAmount())
                 .paymentPlan(PaymentPlan.PAY_AT_HOTEL)
                 .requiredInitialPayment(BigDecimal.ZERO)
                 .guestCount(request.getGuestCount())
                 .note(request.getNote())
                 .status(ReservationStatus.CHECKED_IN)
-                .lastActivityAt(actualCheckIn)
+                .lastActivityAt(plan.actualCheckIn())
                 .build();
         reservation = reservationRepository.save(reservation);
         reservationAddOnService.attachBookingTime(
-                reservation, bookingServices, currentUser);
+                reservation, plan.bookingServices(), currentUser);
 
         Map<Long, ReservationRoomType> savedReservationLines =
                 new LinkedHashMap<>();
-        for (Map.Entry<Long, List<AssignRoomRequest>> entry : assignmentsByRoomType.entrySet()) {
-            RoomType roomType = lockedRoomTypes.get(entry.getKey());
-            BigDecimal price = priceByRoomType.get(entry.getKey());
+        for (Map.Entry<Long, List<AssignRoomRequest>> entry : plan.assignmentsByRoomType().entrySet()) {
+            RoomType roomType = plan.lockedRoomTypes().get(entry.getKey());
+            BigDecimal price = plan.priceByRoomType().get(entry.getKey());
             WalkInPricingService.CalculatedLine calculatedLine =
-                    calculatedLineByRoomType.get(entry.getKey());
+                    plan.calculatedLineByRoomType().get(entry.getKey());
             BigDecimal subtotal = price
                     .multiply(BigDecimal.valueOf(entry.getValue().size()))
                     .add(calculatedLine.breakdown().extraGuestCharge());
@@ -967,8 +1012,8 @@ public class ReservationServiceImpl implements ReservationService {
             savedReservationLines.put(
                     roomType.getId(), reservationRoomType);
 
-            WalkInPriceOverrideRequest override = priceOverrides.get(entry.getKey());
-            BigDecimal systemPrice = systemPriceByRoomType.get(entry.getKey());
+            WalkInPriceOverrideRequest override = plan.priceOverrides().get(entry.getKey());
+            BigDecimal systemPrice = plan.systemPriceByRoomType().get(entry.getKey());
             if (override != null && systemPrice.compareTo(price) != 0) {
                 auditService.record(
                         reservation,
@@ -993,7 +1038,7 @@ public class ReservationServiceImpl implements ReservationService {
             }
 
             for (AssignRoomRequest assignment : entry.getValue()) {
-                Room room = lockedRooms.get(assignment.getRoomId());
+                Room room = plan.lockedRooms().get(assignment.getRoomId());
                 ensureRoomHasNoOverlappingAssignment(room, reservation);
                 ReservationRoom reservationRoom = reservationRoomRepository.save(
                         ReservationRoom.builder()
@@ -1020,12 +1065,12 @@ public class ReservationServiceImpl implements ReservationService {
             }
         }
 
-        if (priceOverrides.isEmpty()) {
+        if (plan.priceOverrides().isEmpty()) {
             rateSnapshotService.createWalkInSnapshots(
                     reservation,
                     savedReservationLines,
-                    pricingCalculation,
-                    bookingServices.totalAmount());
+                    plan.pricingCalculation(),
+                    plan.bookingServices().totalAmount());
         }
 
         PaymentResponse paymentResponse = null;
@@ -1046,13 +1091,13 @@ public class ReservationServiceImpl implements ReservationService {
                             .currency("VND")
                             .orderInfo("Thu tiền mặt walk-in " + reservation.getReservationCode())
                             .ipAddress(ipAddress)
-                            .paidAt(actualCheckIn)
-                            .paidAtUtc(actualCheckIn.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant())
+                            .paidAt(plan.actualCheckIn())
+                            .paidAtUtc(plan.actualCheckIn().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant())
                             .message("Thanh toán tiền mặt walk-in thành công")
                             .build());
             paymentResponse = PaymentResponse.from(cashPayment);
             paymentCreationStatus = "SUCCESS";
-            cashierShiftService.recordCashPayment(cashPayment, currentUser);
+            cashierShiftService.recordCashPayment(cashPayment, currentUser, request.getExpectedShiftId().toString());
             financialJournalService.postPayment(cashPayment);
             auditService.record(reservation, ReservationAuditAction.PAYMENT_RECEIVED,
                     "Thu tiền mặt walk-in " + paymentAmount + " VND");
@@ -1061,8 +1106,8 @@ public class ReservationServiceImpl implements ReservationService {
         }
 
         auditService.record(reservation, ReservationAuditAction.CHECK_IN,
-                "Tạo walk-in và check-in nguyên tử " + assignments.size()
-                        + " phòng, " + submittedGuestCount + " khách");
+                "Tạo walk-in và check-in nguyên tử " + plan.lockedRooms().size()
+                        + " phòng, " + plan.submittedGuestCount() + " khách");
         ReservationResponse reservationResponse = responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
         return WalkInReservationResponse.builder()

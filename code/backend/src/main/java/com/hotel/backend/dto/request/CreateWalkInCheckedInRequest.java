@@ -61,4 +61,12 @@ public class CreateWalkInCheckedInRequest {
 
     @Positive(message = "Số tiền thanh toán phải lớn hơn 0")
     private Long paymentAmount;
+
+    // Keep the serialized form of historical, already accepted commands.
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedTotal;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedShiftId;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedOperatorId;
 }

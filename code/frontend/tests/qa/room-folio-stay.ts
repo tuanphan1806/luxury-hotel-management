@@ -20,7 +20,12 @@ function guest(fullName: string) {
 export async function createFolioStay(
   post: (path: string, data: unknown) => Promise<APIResponse>, chosen: QaRoom[], name: string, paid = 0, manual = false, hours = 1,
 ): Promise<QaStay> {
-  const response = await post("/api/reservations/walk-in/v2", walkInBody(chosen, name, paid, manual, hours));
+  const path = "/api/reservations/walk-in/v2";
+  const body = walkInBody(chosen, name, paid, manual, hours);
+  const quote = paid ? await qaData<{ total: number; shiftId: number; operatorId: number }>(
+    await post(path + "/quote", body)) : null;
+  const response = await post(path, quote ? { ...body, expectedTotal: quote.total,
+    expectedShiftId: quote.shiftId, expectedOperatorId: quote.operatorId } : body);
   return (await qaData<{ reservation: QaStay }>(response)).reservation;
 }
 

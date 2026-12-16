@@ -1823,6 +1823,7 @@ class ReservationScenarioIntegrationTest {
                 .checkOut(LocalDateTime.now().plusHours(hours)).guestCount(occupants)
                 .rooms(List.of(assignment(assigned.getId(), names))).priceOverrides(List.of(override))
                 .paymentOption(WalkInPaymentOption.CASH).paymentAmount(base + extra).build();
+        confirmCashQuote(request, actor);
         var stay = reservationService.createWalkInCheckedIn(request, actor, "127.0.0.1").getReservation();
         assertEquals(500_000L + extra, stay.getTotalAmount().longValueExact());
         reloadPersistenceContext();
@@ -1839,6 +1840,13 @@ class ReservationScenarioIntegrationTest {
         var invoice = reservationService.getInvoice(stay.getId(), actor);
         assertEquals(extra, invoice.getExtraGuestCharge().longValueExact());
         assertEquals(base + extra, invoice.getTotalAmount().longValueExact());
+    }
+
+    private void confirmCashQuote(CreateWalkInCheckedInRequest request, User actor) {
+        var quote = reservationService.quoteWalkIn(request, actor);
+        request.setExpectedTotal(quote.total());
+        request.setExpectedOperatorId(quote.operatorId());
+        request.setExpectedShiftId(quote.shiftId());
     }
 
     @Test
@@ -1860,6 +1868,7 @@ class ReservationScenarioIntegrationTest {
                 .paymentOption(WalkInPaymentOption.CASH)
                 .paymentAmount(collected)
                 .build();
+        confirmCashQuote(request, staff);
 
         WalkInReservationResponse response = reservationService.createWalkInCheckedIn(
                 request, staff, "127.0.0.1");

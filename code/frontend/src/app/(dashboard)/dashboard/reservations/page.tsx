@@ -2537,9 +2537,13 @@ export default function ReservationsManagement() {
     setManualTransferError("");
   };
 
+  const walkInPending = useRef(false);
+  const walkInCashRetry = useRef<{ request: string; total: number; shiftId: number; operatorId: number } | null>(null);
+
   const handleCreateWalkIn = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const errors: Record<string, string> = {};
+    if (walkInPending.current) return;
     const expectedCheckOut = new Date(walkInForm.checkOut);
     if (!walkInForm.checkOut || Number.isNaN(expectedCheckOut.getTime()) || expectedCheckOut <= new Date()) {
       errors.checkOut = localize("Thời gian trả phòng phải sau thời điểm hiện tại.", "Check-out must be after the current time.");
@@ -2619,9 +2623,11 @@ export default function ReservationsManagement() {
     setIsActionLoading(true);
     let createdReservation: ReservationItem | null = null;
     let checkedIn = false;
+    let submitting = false;
+    walkInPending.current = true;
+    const walkInOperationScope = "walk-in:create-current";
     try {
-      const walkInOperationScope = "walk-in:create-current";
-      const createRes = await apiClient.post("/api/reservations/walk-in/v2", {
+      const draft = {
         customer: {
           fullName: walkInForm.customerName.trim(),
           phone: walkInForm.customerPhone.trim(),
@@ -2647,9 +2653,37 @@ export default function ReservationsManagement() {
         })),
         services: walkInSelectedAddOns,
         paymentOption: walkInPaymentMethod === "NONE" ? "UNPAID" : walkInPaymentMethod,
-      }, {
+      };
+      const path = "/api/reservations/walk-in/v2";
+      const request = JSON.stringify(draft);
+      let confirmed = walkInCashRetry.current;
+      if (confirmed && confirmed.request !== request) {
+        setWalkInErrors({ form: "Chưa rõ kết quả lần nhận phòng trước. Hãy kiểm tra đơn và sổ ca trước khi thay đổi thông tin." });
+        return;
+      }
+      if (draft.paymentOption === "CASH" && !confirmed) {
+        const quote = toData<{ total: number; shiftId: number; operatorId: number }>(
+          await apiClient.post(path + "/quote", draft),
+        );
+        if (!Number.isSafeInteger(quote.total) || quote.total <= 0) {
+          setWalkInErrors({ form: "Không có số tiền hợp lệ để thu. Hãy xem lại báo giá." });
+          return;
+        }
+        const amount = formatVND(quote.total);
+        if (!window.confirm(localize(
+          "Tổng tiền " + amount + ". Bạn đã nhận đủ " + amount + " tiền mặt và muốn nhận phòng cho khách?",
+          "The total is " + amount + ". Have you received this amount in cash and want to check in the guest?",
+        ))) return;
+        confirmed = { ...quote, request };
+        walkInCashRetry.current = confirmed;
+      }
+      const command = confirmed ? { ...draft, paymentAmount: confirmed.total, expectedTotal: confirmed.total,
+        expectedOperatorId: confirmed.operatorId, expectedShiftId: confirmed.shiftId } : draft;
+      submitting = true;
+      const createRes = await apiClient.post(path, command, {
         headers: { "Idempotency-Key": getOrCreateIdempotencyKey(walkInOperationScope) },
       });
+      walkInCashRetry.current = null;
       clearIdempotencyKey(walkInOperationScope);
       const walkInResult = toData<WalkInOperationResponse>(createRes);
       createdReservation = walkInResult.reservation;
@@ -2689,7 +2723,12 @@ export default function ReservationsManagement() {
       setSelectedWalkInRoomIds([]);
       await loadReservations();
     } catch (error: unknown) {
-      const errorMessage = getApiErrorMessage(error, "Không thể tạo walk-in reservation");
+      const status = getApiErrorStatus(error);
+      const unknown = submitting && !createdReservation && (!status || status >= 500 || status === 408);
+      if (submitting && !unknown) walkInCashRetry.current = null;
+      const errorMessage = unknown
+        ? "Chưa rõ kết quả nhận phòng. Không thu lại tiền. Kiểm tra đơn và sổ ca hoặc gửi lại đúng thông tin vừa xác nhận."
+        : getApiErrorMessage(error, "Chưa thể nhận phòng. Hãy kiểm tra lại thông tin.");
       if (createdReservation && checkedIn) {
         // Create/check-in là các request đã commit. Không giữ form ở trạng
         // thái có thể submit lại và tạo trùng reservation khi bước thu
@@ -2712,6 +2751,7 @@ export default function ReservationsManagement() {
         showToast(errorMessage, "error");
       }
     } finally {
+      walkInPending.current = false;
       setIsActionLoading(false);
     }
   };

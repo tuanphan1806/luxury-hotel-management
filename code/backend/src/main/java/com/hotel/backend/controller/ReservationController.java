@@ -133,6 +133,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     @Operation(summary = "Create atomic walk-in reservation",
             description = "Atomically creates the stay, assigns physical rooms and guests, and checks in. CASH is atomic; optional SEPAY failure leaves the stay checked in without duplicating it on retry.")
+    @PostMapping("/walk-in/v2/quote")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<com.hotel.backend.service.ReservationCreationUseCases.WalkInQuote> quoteWalkIn(
+            @Valid @RequestBody CreateWalkInCheckedInRequest request,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        return ApiResponse.success(reservationService.quoteWalkIn(request, currentUser));
+    }
+
     @PostMapping("/walk-in/v2")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     @ResponseStatus(HttpStatus.CREATED)
