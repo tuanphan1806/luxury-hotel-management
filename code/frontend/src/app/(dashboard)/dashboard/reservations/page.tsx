@@ -3983,6 +3983,7 @@ export default function ReservationsManagement() {
                   </div>
                 ) : (
                   <CheckoutTenderActions disabled={isActionLoading || !operatorScope} pending={finalPayment.paymentPending}
+                    qrLabel={localize("Thanh toán QR", "QR payment")}
                     onCash={() => void openTender("CASH")} onQr={() => void openTender("SEPAY")} />
                 )}
               </div>
