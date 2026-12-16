@@ -2,7 +2,7 @@
 
 import { browserSession } from '@/lib/browser-storage';
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorCode, getApiErrorMessage } from "@/lib/api";
@@ -15,7 +15,7 @@ type Units = { orderId: number; quantity: number };
 type Mode = "GROUP" | "SEPARATE";
 type Selection = { services: Units[]; additionalFee: number; useCredit: number | null };
 type Collection = { id: number; pick: {slotIds: number[]; selection: Selection}; pendingTransactionId: string | null; pendingAmount?: number | null; cash: number; qr: number };
-type Options = { occupied: { id: number; name: string }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
+type Options = { occupied: { id: number; name: string; roomId: number; roomVersion: number }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
 type Quote = { roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number };
 type Props = { id: number; code: string; onClose: () => void; onSaved: () => void; onEditFee: () => void; feeEditorOpen: boolean };
 
@@ -39,6 +39,9 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const url = `/api/reservations/${id}/room-departures`;
+  const expectedRooms = useMemo(() => Object.fromEntries((options?.occupied ?? [])
+    .filter(room => slotIds.includes(room.id))
+    .map(room => [room.id, { roomId: room.roomId, version: room.roomVersion }])), [options, slotIds]);
   const lastRooms = !!options?.occupied.length && options.occupied.length === slotIds.length;
   const collection = options?.collection;
   const pendingQr = collection?.pendingTransactionId;
@@ -70,11 +73,11 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   useEffect(() => {
     if (!slotIds.length || !options?.occupied.length || folio || feeEditorOpen) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => { void apiClient.post<{ data: Quote }>(`${url}/quote`, { slotIds, billingMode, selection: { services, additionalFee, useCredit } }, { signal: controller.signal }).then(({ data }) => {
+    const timer = window.setTimeout(() => { void apiClient.post<{ data: Quote }>(`${url}/quote`, { slotIds, billingMode, selection: { services, additionalFee, useCredit, expectedRooms } }, { signal: controller.signal }).then(({ data }) => {
       if (!controller.signal.aborted) setQuote(data.data);
     }).catch(e => { if (!controller.signal.aborted) setError(getApiErrorMessage(e, t("Không tính được chi phí.", "Could not price these rooms."))); }); }, 160);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [url, slotIds, billingMode, services, additionalFee, useCredit, options, folio, feeEditorOpen, t]);
+  }, [url, slotIds, billingMode, services, additionalFee, useCredit, expectedRooms, options, folio, feeEditorOpen, t]);
 
   function resetQuote() {
     setQuote(null);
@@ -96,7 +99,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   async function collect(provider: "CASH" | "SEPAY") {
     if (!quote || busy || pendingQr || quote.cashDue <= 0) return;
-    const tender = {provider, selection: {services, additionalFee, useCredit}, expectedTotal: quote.total, expectedDue: quote.cashDue};
+    const tender = {provider, selection: {services, additionalFee, useCredit, expectedRooms}, expectedTotal: quote.total, expectedDue: quote.cashDue};
     const scope = "room-payment:" + id + ":" + slotIds.join(",") + ":" + JSON.stringify(tender);
     setBusy(true);
     setError("");
@@ -133,7 +136,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   async function submit() {
     if (!quote || busy || pendingQr || (billingMode === "SEPARATE" && quote.cashDue > 0)) return;
-    const body = { billingMode, selection: { services, additionalFee, useCredit }, expectedTotal: quote.total, cashReceived: 0 };
+    const body = { billingMode, selection: { services, additionalFee, useCredit, expectedRooms }, expectedTotal: quote.total, cashReceived: 0 };
     const scope = `room-departure:${id}:${slotIds.join(",")}:${JSON.stringify(body)}`;
     setBusy(true);
     setError("");

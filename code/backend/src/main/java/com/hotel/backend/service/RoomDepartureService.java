@@ -37,7 +37,7 @@ public class RoomDepartureService {
     private final ReservationAddOnService addOns;
     private final RoomFolioPayments folioPayments;
 
-    public record RoomOption(Long id, String name) {}
+    public record RoomOption(Long id, String name, Long roomId, Long roomVersion) {}
     public record Options(List<RoomOption> occupied, List<RoomFolio.ServiceLine> services, long remainingFee,
                           BigDecimal groupDiscount, BigDecimal groupTax, List<RoomFolio> folios,
                           RoomFolioPayments.Progress collection) {}
@@ -55,7 +55,8 @@ public class RoomDepartureService {
         var services = orders.findDetailedByReservationId(id);
         return new Options(allSlots.stream().filter(slot -> slot.getStatus() == AssignStatus.CHECKED_IN)
                 .sorted(Comparator.comparing(ReservationRoom::getId))
-                .map(slot -> new RoomOption(slot.getId(), slot.getRoom().getRoomName())).toList(),
+                .map(slot -> new RoomOption(slot.getId(), slot.getRoom().getRoomName(),
+                        slot.getRoom().getId(), slot.getRoom().getVersion())).toList(),
                 availableServices(allSlots, services), remainingFee(reservation, allSlots),
                 reservation.getDiscountAmount(), reservation.getTaxAmount(), RoomFolio.issued(allSlots), folioPayments.current(id));
     }
@@ -149,6 +150,15 @@ public class RoomDepartureService {
         if (selected.stream().anyMatch(s -> s.getStatus() != AssignStatus.CHECKED_IN || s.getDeparture() != null || s.getRoom() == null)) {
             throw invalid("Một căn đã trả hoặc chưa nhận. Hãy tải lại danh sách.");
         }
+        // A transfer keeps the stay slot. The original physical room may even
+        // be assigned to this slot again, so compare both id and version.
+        for (var slot : selected) {
+            var snapshot = selection.expectedRooms() == null ? null : selection.expectedRooms().get(slot.getId());
+            if (snapshot == null || snapshot.roomId() == null || snapshot.version() == null) {
+                throw invalid("Thiếu thông tin phòng đã chọn. Hãy mở lại phiếu trả phòng.");
+            }
+            checkRoom(slot.getRoom(), snapshot);
+        }
         var services = allocateServices(r, all, selection);
         var leavingGuests = guests.findAllByReservationId(r.getId()).stream()
                 .filter(g -> g.getCheckedOutAt() == null && wanted.contains(g.getReservationRoom().getId())).toList();
@@ -199,16 +209,32 @@ public class RoomDepartureService {
         return new Calculation(charges, services, leavingGuests, last, previouslyIssued, projected.longValueExact() - allocated, quote, collection);
     }
 
+    private void checkRoom(Room physical, RoomFolioSelection.RoomSnapshot expected) {
+        if (!expected.roomId().equals(physical.getId()) || !expected.version().equals(physical.getVersion())
+                || physical.getStatus() != RoomStatus.CHECKED_IN) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Phòng đã thay đổi. Hãy mở lại phiếu và kiểm tra phòng trước khi tiếp tục.");
+        }
+    }
+
+    // As in transfers, lock the reservation first and then physical rooms in id order.
+    private void lockSelected(Calculation calculation, RoomFolioSelection selection) {
+        var selected = calculation.charges().stream().map(Charge::slot)
+                .sorted(Comparator.comparing(slot -> slot.getRoom().getId())).toList();
+        for (var slot : selected) {
+            var physical = rooms.findByIdForUpdate(slot.getRoom().getId())
+                    .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
+            checkRoom(physical, selection.expectedRooms().get(slot.getId()));
+        }
+    }
+
     @Transactional
     public RoomFolio depart(Long id, List<Long> slotIds, Command command, User operator, HttpServletRequest request) {
         Reservation r = reservations.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         LocalDateTime now = LocalDateTime.now();
         Calculation calculation = prepare(r, slotIds, command.selection(), now);
         List<ReservationRoom> selected = calculation.charges().stream().map(Charge::slot).toList();
-        for (Long roomId : selected.stream().map(s -> s.getRoom().getId()).sorted().toList()) {
-            Room physical = rooms.findByIdForUpdate(roomId).orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
-            if (physical.getStatus() != RoomStatus.CHECKED_IN) throw invalid("Trạng thái căn đã đổi. Hãy tải lại.");
-        }
+        lockSelected(calculation, command.selection());
         var quote = calculation.quote();
         boolean separate = command.billingMode() == RoomBillingMode.SEPARATE;
         checkSettlementAllowed(id, calculation, command.billingMode());
@@ -277,6 +303,7 @@ public class RoomDepartureService {
     public PaymentResponse collect(Long id, List<Long> slotIds, Tender tender, User operator, HttpServletRequest request) {
         Reservation reservation = reservations.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         var calculation = prepare(reservation, slotIds, tender.selection(), LocalDateTime.now());
+        lockSelected(calculation, tender.selection());
         checkSettlementAllowed(id, calculation, RoomBillingMode.SEPARATE);
         var collection = calculation.collection();
         var quote = calculation.quote();

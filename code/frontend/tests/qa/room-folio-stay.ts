@@ -42,3 +42,8 @@ export function walkInBody(chosen: QaRoom[], name: string, paid = 0, manual = fa
     ...(manual ? { priceOverrides: [{ roomTypeId: chosen[0].roomTypeId, newUnitPrice: 140000, reasonCode: "QA_RATE", note: "Giá đoàn QA" }] } : {}),
   };
 }
+
+export type OccupiedSlot = { id: number; name: string; roomId: number; roomVersion: number };
+export function roomSnapshots(slots: OccupiedSlot[]) {
+  return Object.fromEntries(slots.map(s => [s.id, { roomId: s.roomId, version: s.roomVersion }]));
+}

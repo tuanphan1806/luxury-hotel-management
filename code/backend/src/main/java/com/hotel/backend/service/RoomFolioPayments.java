@@ -103,7 +103,18 @@ public class RoomFolioPayments {
     }
 
     public void checkSelection(Progress progress, RoomFolioCollection.Pick pick) {
-        if (progress != null && !progress.pick().equals(pick)) {
+        if (progress == null) return;
+        var current = progress.pick();
+        var previous = current.selection();
+        var selected = pick.selection();
+        // Older open collections did not store a room snapshot. Require a fresh
+        // selection on the incoming request, preserving the original allocation.
+        if (!current.slotIds().equals(pick.slotIds()) || !previous.services().equals(selected.services())
+                || previous.additionalFee() != selected.additionalFee()
+                || !Objects.equals(previous.useCredit(), selected.useCredit())
+                || (previous.expectedRooms() != null && pick.slotIds().stream().anyMatch(id ->
+                        !Objects.equals(previous.expectedRooms().get(id),
+                                selected.expectedRooms() == null ? null : selected.expectedRooms().get(id))))) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn đang có phiếu thu cho các căn khác hoặc phân bổ khác. Hãy mở lại phiếu đang xử lý.");
         }
     }

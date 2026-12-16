@@ -3,13 +3,13 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation, verifiedQaPostgres } from "../qa/require-isolation";
-import { createFolioStay, qaData, type QaRoom } from "../qa/room-folio-stay";
+import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData, type QaRoom } from "../qa/room-folio-stay";
 import { orderedQaRooms } from "../qa/fixture-rooms";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
 type Quote = {total: number; cashDue: number};
 type BankPayment = {transactionId: string; expectedAmount: number; transferContent: string; transactionReference: string; expiresAtUtc: string};
-type Options = {occupied: {id: number}[]; services: {id: number; quantity: number; amount: number}[]; collection: {id: number; cash: number; qr: number; pendingAmount: number | null} | null};
+type Options = {occupied: OccupiedSlot[]; services: {id: number; quantity: number; amount: number}[]; collection: {id: number; cash: number; qr: number; pendingAmount: number | null} | null};
 type Folio = {number: string; cashCollected: number; qrCollected: number; allocatedPayment: number};
 type Invoice = {totalAmount: number; balanceAmount: number; netPaidAmount: number; grossPaidAmount: number;
   completedRefundAmount: number; roomFolios: Folio[]; separatelySettledAmount: number;
@@ -40,8 +40,10 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
   const path = "/api/reservations/" + stay.id;
   const folios = path + "/room-departures";
   const options = () => api.read<Options>(folios);
-  const ids = (await options()).occupied.map(r => r.id);
-  const selection = {services: [], additionalFee: 0};
+  const slots = (await options()).occupied;
+  const ids = slots.map(r => r.id);
+  const expectedRooms = roomSnapshots(slots);
+  const selection = {services: [], additionalFee: 0, expectedRooms};
   const quote = (slotIds: number[]) => api.post(folios + "/quote", {slotIds, selection, billingMode: "SEPARATE"}).then(r => qaData<Quote>(r));
   const command = (total: number) => ({billingMode: "SEPARATE", selection, expectedTotal: total, cashReceived: 0});
   const tender = (slotIds: number[], q: Quote, provider: "SEPAY" | "CASH") =>
@@ -62,7 +64,7 @@ async function folioStay(request: APIRequestContext, name: string, hours = 1, co
     await cleanRooms();
     return bill;
   }
-  return {api, stay, path, folios, options, ids, command, quote, tender, closeAndClean, cleanRooms};
+  return {api, stay, path, folios, options, ids, expectedRooms, command, quote, tender, closeAndClean, cleanRooms};
 }
 
 // Legacy bookings cannot be created by today's booking form. Seed their historical terms on the
@@ -88,7 +90,7 @@ test("legacy discounted stay closes with a zero invoice and no unfunded refund",
   const d = await folioStay(request, "QA giá cũ giảm hết tiền phòng");
   legacyTerms(d.stay.id, 24, 330000, 0, 250000, 0);
   const ids = [d.ids[0]];
-  const selection = {services: [], additionalFee: 0};
+  const selection = {expectedRooms: d.expectedRooms, services: [], additionalFee: 0};
   const q = await qaData<Quote>(await d.api.post(d.folios + "/quote", {slotIds: ids, selection, billingMode: "GROUP"}));
   await qaData(await d.api.post(d.folios, {slotIds: ids, command: {...d.command(q.total), billingMode: "GROUP"}}));
   const bill = await d.closeAndClean();
@@ -100,7 +102,7 @@ test("legacy discounted stay closes with a zero invoice and no unfunded refund",
 test("first legacy folio uses the same tax-inclusive balance for quoting and collecting", async ({request}) => {
   const d = await folioStay(request, "QA phiếu đầu có thuế", 2, 2, 120000);
   legacyTerms(d.stay.id, 2, 110000, 20000, 0, 0);
-  const selection = {services: [], additionalFee: 0, useCredit: 100000};
+  const selection = {expectedRooms: d.expectedRooms, services: [], additionalFee: 0, useCredit: 100000};
   const q = await qaData<Quote>(await d.api.post(d.folios + "/quote", {slotIds:d.ids, selection, billingMode:"SEPARATE"}));
   expect(q.cashDue).toBe(100000);
   const tender = {provider:"CASH", selection, expectedTotal:q.total, expectedDue:q.cashDue};
@@ -314,7 +316,7 @@ test("per-cycle service can be split one billed unit at a time across a room fol
   expect(order.billableQuantity).toBeGreaterThan(1);
   for (const status of ["CONFIRMED", "FULFILLED"]) await qaData(await d.api.patch(d.path + "/services/" + order.id + "/status", {status}));
   const slotIds = [d.ids[0]];
-  const selection = {services: [{orderId: order.id, quantity: 1}], additionalFee: 0};
+  const selection = {expectedRooms: d.expectedRooms, services: [{orderId: order.id, quantity: 1}], additionalFee: 0};
   const q = await qaData<Quote & {serviceCharge: number}>(await d.api.post(d.folios + "/quote", {slotIds, selection, billingMode: "SEPARATE"}));
   expect(q.serviceCharge).toBe(order.unitPrice);
   await qaData(await d.api.post(d.folios + "/payments", {slotIds, tender: {...d.tender(slotIds, q, "CASH").tender, selection}}));

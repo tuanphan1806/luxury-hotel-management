@@ -3,10 +3,10 @@ import { expect, test } from "@playwright/test";
 import { requireIsolation } from "../qa/require-isolation";
 import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { settleThroughSignedWebhook } from "../qa/sepay-fixture";
-import { createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
+import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
 import { orderedQaRooms } from "../qa/fixture-rooms";
 
-type Slots = { occupied: { id: number; name: string }[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
+type Slots = { occupied: OccupiedSlot[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
 type Folio = { slotId: number; billingMode: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; cashCollected: number; qrCollected: number; allocatedPayment: number; number: string };
 type QaPayment = { transactionId: string; transactionReference: string; transferContent: string; expectedAmount: number; status: string };
 type Quote = { total: number; cashDue: number; availableCredit: number; serviceCharge: number };
@@ -85,7 +85,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(options.occupied).toHaveLength(3);
   const first = options.occupied[0];
   const endpoint = departures + "/" + first.id;
-  const selection = { services: [{ orderId: service.id, quantity: 1 }], additionalFee: 15000 };
+  const selection = { expectedRooms: roomSnapshots([first]), services: [{ orderId: service.id, quantity: 1 }], additionalFee: 15000 };
   expect((await post(endpoint + "/quote", selection)).status()).toBe(400);
   for (const status of ["CONFIRMED", "FULFILLED"]) await json(await patch(path + "/services/" + service.id + "/status", { status }));
   const quote = await json<Quote>(await post(endpoint + "/quote", selection));
@@ -264,7 +264,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   const pair = await create(three.slice(0, 2), "Đoàn trả sau", 0);
   const pairPath = base(pair) + "/room-departures";
   const pairSlots = await get<Slots>(pairPath);
-  const selection2 = {services: [], additionalFee: 0};
+  const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(pairSlots.occupied)};
   const pairQuotes = await Promise.all(pairSlots.occupied.map(s => post(pairPath + "/" + s.id + "/quote", selection2).then(r => json<Quote>(r))));
   const attempts = await Promise.all(pairSlots.occupied.map((s, i) => post(pairPath + "/" + s.id, {billingMode: "GROUP", selection: selection2, expectedTotal: pairQuotes[i].total, cashReceived: 0})));
   expect(attempts.map(r => r.status()).sort()).toEqual([200, 400]);
@@ -278,6 +278,8 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   // Each departing guest gets their own paid folio, including the very last room.
   async function departSeparately(stay: Stay, slot: number) {
     const endpoint = base(stay) + "/room-departures/" + slot;
+    const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(
+      (await get<Slots>(base(stay) + "/room-departures")).occupied.filter(s => s.id === slot))};
     const price = await json<Quote>(await post(endpoint + "/quote", selection2));
     if (price.cashDue > 0) {
       const paymentPath = base(stay) + "/room-departures/payments";
@@ -331,6 +333,8 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   // One separate receipt can cover a chosen subset; unrelated rooms remain occupied.
   async function batch(stay: Stay, ids: number[], mode: "SEPARATE" | "GROUP", payByQr = false) {
     const endpoint = base(stay) + "/room-departures";
+    const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(
+      (await get<Slots>(endpoint)).occupied.filter(s => ids.includes(s.id)))};
     const quote = await json<Quote>(await post(endpoint + "/quote", {slotIds: ids, billingMode: mode, selection: selection2}));
     if (payByQr) {
       const tender = {provider: "SEPAY", selection: selection2, expectedTotal: quote.total, expectedDue: quote.cashDue};

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { desk, type Balance } from './settlement';
-import { createFolioStay, qaData, walkInBody, type QaRoom } from '../qa/room-folio-stay';
+import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData, walkInBody, type QaRoom } from '../qa/room-folio-stay';
 
 test('lost room updates cannot overwrite housekeeping after another desk changes the room',async({request})=>{
   const a=await desk(request);
@@ -71,4 +71,46 @@ test('room maintenance returns the version used for the next cleaning action',as
   const clean=await a.patch(path+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+completed.version,{});
   expect(clean.status()).toBe(200);
   expect((await a.read<Versioned>(path)).cleaningStatus).toBe('CLEAN');
+});
+
+test('R32-003 a stale folio cannot collect or release a transferred room, including a return trip',async({request})=>{
+  const a=await desk(request);
+  const b=await desk(request,'staff2');
+  const rooms=await a.rooms();
+  const group=rooms.filter(r=>rooms.filter(o=>o.roomTypeId===r.roomTypeId).length>=3);
+  const [one,two,three]=group.filter(r=>r.roomTypeId===group[0].roomTypeId);
+  const stay=await createFolioStay(a.post,[one,two],'QA room identity');
+  const path='/api/reservations/'+stay.id+'/room-departures';
+  const occupied=async()=>(await a.read<{occupied:OccupiedSlot[]}>(path)).occupied;
+  const original=await occupied();
+  const slotIds=[original.find(r=>r.roomId===one.id)!.id];
+  const selection={services:[],additionalFee:0,expectedRooms:roomSnapshots(original)};
+  const body={slotIds,selection,billingMode:'SEPARATE'};
+  const quote=await qaData<{total:number;cashDue:number}>(await a.post(path+'/quote',body));
+  expect(quote.cashDue).toBeGreaterThan(0);
+  const version=async(id:number)=>(await b.read<{version:number}>('/api/rooms/'+id)).version;
+  const move=async(from:number,to:number)=>{
+    const url='/api/rooms/'+from+'/transfer?expectedVersion='+await version(from)+'&targetVersion='+await version(to);
+    await qaData(await b.patch(url,{targetRoomId:to}));
+  };
+  for(const [from,to] of [[one.id,three.id],[three.id,one.id]]) {
+    if(from===three.id) await qaData(await b.patch('/api/rooms/'+to+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+await version(to),null));
+    await move(from,to);
+    const before=await occupied();
+    expect((await a.post(path+'/quote',body)).status()).toBe(409);
+    expect((await a.post(path+'/quote',{...body,slotIds:original.map(r=>r.id)})).status()).toBe(409);
+    expect((await a.post(path+'/payments',{slotIds,tender:{provider:'CASH',selection,
+      expectedDue:quote.cashDue,expectedTotal:quote.total}})).status()).toBe(409);
+    expect((await a.post(path,{slotIds,command:{billingMode:'GROUP',selection,
+      expectedTotal:quote.total,cashReceived:0}})).status()).toBe(409);
+    expect(await occupied()).toEqual(before);
+    expect(before.find(r=>r.id===slotIds[0])?.roomId).toBe(to);
+  }
+  const fresh={...selection,expectedRooms:roomSnapshots(await occupied())};
+  const price=await qaData<{total:number}>(await a.post(path+'/quote',{...body,selection:fresh,billingMode:'GROUP'}));
+  const key=randomUUID();
+  const send=()=>a.post(path,{slotIds,command:{billingMode:'GROUP',selection:fresh,expectedTotal:price.total,cashReceived:0}},key);
+  expect((await send()).status()).toBe(200);
+  expect((await send()).status()).toBe(200);
+  expect((await occupied()).map(r=>r.roomId)).toEqual([two.id]);
 });
