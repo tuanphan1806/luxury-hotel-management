@@ -56,24 +56,34 @@ test('50 pairs of walk-ins, replacement QRs and duplicate signed receipts leave 
       totalAmount:amount,completedRefundAmount:0,balanceAmount:0});
     // A balanced ledger can still belong to the wrong reservation. Check sources
     // and the physical room set before either desk reuses the rooms.
+    for (const tx of [old,qr]) expect(tx.transactionId).toMatch(/^[a-f0-9-]{36}$/i);
+    for (const room of rooms) expect(Number.isSafeInteger(room.id)).toBe(true);
     const links = execFileSync('docker',['exec',db,'psql','-XAtq','-U','hotel_qa','-d','hotel_qa','-v','ON_ERROR_STOP=1','-c',
       `BEGIN READ ONLY;
        SELECT (SELECT count(*) FROM reservations WHERE id=${id} AND status='CHECKED_OUT'),
               (SELECT count(*) FROM reservation_rooms s JOIN reservation_room_types t ON t.id=s.reservation_room_type_id
+                WHERE t.reservation_id=${id}),
+              (SELECT count(DISTINCT s.room_id) FROM reservation_rooms s JOIN reservation_room_types t ON t.id=s.reservation_room_type_id
                 WHERE t.reservation_id=${id} AND s.room_id IN (${rooms.map(r=>r.id).join(',')}) AND s.status='CHECKED_OUT'),
               (SELECT count(*) FROM payment_transactions WHERE reservation_id=${id}),
+              (SELECT count(*) FROM payment_transactions WHERE reservation_id=${id} AND id='${old.transactionId}'
+                AND status='CANCELLED' AND expected_amount=${amount} AND coalesce(received_amount,0)=0),
               (SELECT count(*) FROM payment_refunds WHERE reservation_id=${id}),
               (SELECT count(*) FROM reservation_invoices WHERE reservation_id=${id} AND total_amount=${amount} AND balance_amount=0),
               (SELECT count(*) FROM financial_journal_entries j JOIN payment_transactions p ON j.source_id=p.id
                 JOIN payment_provider_events e ON e.payment_transaction_id=p.id
                 WHERE p.reservation_id=${id} AND j.source_type='PAYMENT_TRANSACTION' AND j.reservation_id=${id}
+                AND p.id='${qr.transactionId}' AND p.status='SUCCESS' AND p.expected_amount=${amount}
+                AND j.payment_transaction_id=p.id AND j.provider_event_id=e.id AND j.posting_kind='PAYMENT_RECEIVED'
                 AND e.provider_event_id='${payload.id}' AND e.status='PROCESSED' AND e.amount=${amount}
                 AND p.received_amount=${amount} AND p.accepted_amount=${amount}
                 AND j.total_debit=${amount} AND j.total_credit=${amount}),
-              (SELECT count(*) FROM financial_journal_entries WHERE reservation_id=${id}
-                AND posting_kind='INVOICE_RECOGNIZED' AND total_debit=total_credit);
+              (SELECT count(*) FROM financial_journal_entries j JOIN reservation_invoices i ON j.invoice_id=i.id
+                WHERE i.reservation_id=${id} AND j.reservation_id=i.reservation_id AND j.source_id=i.id::text
+                AND j.source_type='RESERVATION_INVOICE' AND j.posting_kind='INVOICE_RECOGNIZED'
+                AND j.total_debit=j.total_credit AND j.total_debit=i.total_amount+coalesce(i.discount_amount,0));
        COMMIT`],{encoding:'utf8'});
-    expect(links.trim()).toBe([1,rooms.length,2,0,1,1,1].join('|'));
+    expect(links.trim()).toBe([1,rooms.length,rooms.length,2,1,0,1,1,1].join('|'));
     total+=amount;
     for(const r of rooms) await qaData(await a.patch('/api/rooms/'+r.id+'/cleaning-status?cleaningStatus=CLEAN&expectedVersion='+(await a.read<{version:number}>('/api/rooms/'+r.id)).version,{}));
     if((i+1)%10===0) console.log('verified pairs',i+1,'VND',total);
