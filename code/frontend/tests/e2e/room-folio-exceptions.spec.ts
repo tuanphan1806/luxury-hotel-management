@@ -8,7 +8,7 @@ import { orderedQaRooms } from "../qa/fixture-rooms";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
 type Quote = {total: number; cashDue: number};
-type BankPayment = {transactionId: string; expectedAmount: number; transferContent: string; transactionReference: string};
+type BankPayment = {transactionId: string; expectedAmount: number; transferContent: string; transactionReference: string; expiresAtUtc: string};
 type Options = {occupied: {id: number}[]; services: {id: number; quantity: number; amount: number}[]; collection: {id: number; cash: number; qr: number; pendingAmount: number | null} | null};
 type Folio = {number: string; cashCollected: number; qrCollected: number; allocatedPayment: number};
 type Invoice = {totalAmount: number; balanceAmount: number; netPaidAmount: number; grossPaidAmount: number;
@@ -187,12 +187,21 @@ for (const scenario of ["underpaid", "overpaid", "cancelled QR paid later", "exp
     const excess = scenario === "overpaid";
     const cancelled = scenario === "cancelled QR paid later";
     if (cancelled) expect((await d.api.post("/api/payments/result/" + payment.transactionId + "/abandon", {})).status()).toBe(204);
+    let transferDate: string | undefined;
     if (scenario === "expired QR paid later") {
       await expect.poll(async () => (await d.api.read<{status: string}>("/api/payments/" + payment.transactionId)).status,
         {timeout: 110_000, intervals: [3000]}).toBe("CANCELLED");
+      // SePay timestamps have whole seconds. Cancellation can happen within the
+      // expiry second, when the signed transfer would still look on time.
+      const expiresAt = Date.parse(payment.expiresAtUtc);
+      expect(Number.isFinite(expiresAt)).toBe(true);
+      await expect.poll(() => {
+        transferDate = sePayTransactionDate();
+        return Date.parse(transferDate.replace(" ", "T") + "+07:00");
+      }, {timeout: 5000, intervals: [100]}).toBeGreaterThan(expiresAt);
     }
     const transferred = q.cashDue + (excess ? 10000 : scenario === "underpaid" ? -10000 : 0);
-    await settleThroughSignedWebhook(request, payment, 301, transferred);
+    await settleThroughSignedWebhook(request, payment, 301, transferred, transferDate);
     const refunds = await d.api.read<{bookingId: number; refundId: string; refundCode: string; amount: number}[]>("/api/payments/refunds/pending");
     const relevant = refunds.filter(r => r.bookingId === d.stay.id);
     expect(relevant).toHaveLength(1);
