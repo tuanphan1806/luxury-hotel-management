@@ -1803,6 +1803,44 @@ class ReservationScenarioIntegrationTest {
         assertNull(holdOfOrNull(persisted.getId()));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "1,3,500000,50000", "3,3,480000,50000", "3,2,480000,0"
+    })
+    void agreedRoomPriceKeepsCommittedGuestsThroughCheckoutAndInvoice(
+            int hours, int occupants, long base, long extra) {
+        var type = roomType(3);
+        var assigned = room(type);
+        var actor = userRepository.save(staff());
+        openCashierShift(actor);
+        var override = com.hotel.backend.dto.request.WalkInPriceOverrideRequest.builder()
+                .roomTypeId(type.getId()).newUnitPrice(BigDecimal.valueOf(500_000))
+                .reasonCode("AGREED").note("Giá phòng thỏa thuận").build();
+        var names = occupants == 3 ? new String[]{"An", "Bình", "Chi"} : new String[]{"An", "Bình"};
+        var request = CreateWalkInCheckedInRequest.builder()
+                .customer(CustomerProfileRequest.builder().fullName("Khách " + suffix())
+                        .phone(uniquePhone()).idCardNumber("012345678901").build())
+                .checkOut(LocalDateTime.now().plusHours(hours)).guestCount(occupants)
+                .rooms(List.of(assignment(assigned.getId(), names))).priceOverrides(List.of(override))
+                .paymentOption(WalkInPaymentOption.CASH).paymentAmount(base + extra).build();
+        var stay = reservationService.createWalkInCheckedIn(request, actor, "127.0.0.1").getReservation();
+        assertEquals(500_000L + extra, stay.getTotalAmount().longValueExact());
+        reloadPersistenceContext();
+        for (int read = 0; read < 2; read++) {
+            var preview = reservationService.calculateFinalPayment(stay.getId(), actor);
+            assertEquals(base, preview.getRoomCharge());
+            assertEquals(extra, preview.getExtraGuestCharge());
+            assertEquals(base + extra, preview.getTotalAmount());
+            assertEquals(0L, preview.getRefundableAmount());
+            assertEquals(0L, preview.getRemainingAmount());
+        }
+        reservationService.checkOut(stay.getId());
+        reloadPersistenceContext();
+        var invoice = reservationService.getInvoice(stay.getId(), actor);
+        assertEquals(extra, invoice.getExtraGuestCharge().longValueExact());
+        assertEquals(base + extra, invoice.getTotalAmount().longValueExact());
+    }
+
     @Test
     void atomicWalkInCashPersistsAcceptedReceiptInSameAggregate() {
         RoomType roomType = roomType(2);

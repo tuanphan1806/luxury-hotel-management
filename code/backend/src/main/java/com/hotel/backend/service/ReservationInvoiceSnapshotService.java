@@ -102,7 +102,7 @@ public class ReservationInvoiceSnapshotService {
         BigDecimal lateFee = pricing.lateCheckoutFee();
         if (reservation.getPricingVersion() != PricingAlgorithmVersion.MOTEL_PACKAGE_V2
                 && LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
-            discount = discount.min(roomCharge.add(lateFee).add(addOnServiceAmount).add(additionalFee));
+            discount = discount.min(roomCharge.add(extraGuestCharge).add(lateFee).add(addOnServiceAmount).add(additionalFee));
         }
 
         List<PaymentTransaction> transactions = paymentTransactionRepository
@@ -302,14 +302,16 @@ public class ReservationInvoiceSnapshotService {
                     .subtract(additionalFee)
                     .subtract(addOnServiceAmount)
                     .max(BigDecimal.ZERO);
-            boolean multiRoom = LegacyRoomDeparturePricing.isMultiRoom(reservation)
+            BigDecimal guestCharge = LegacyRoomDeparturePricing.guestCharge(reservation);
+            boolean useLines = (LegacyRoomDeparturePricing.isMultiRoom(reservation) || guestCharge.signum() > 0)
                     && reservation.getActualCheckOut() != null && reservation.getCheckOut() != null;
             List<ReservationInvoiceResponse.RoomTypeLine> lines =
                     reservation.getRoomTypes().stream()
                             .map(item -> {
-                                BigDecimal actual = multiRoom
+                                BigDecimal extra = LegacyRoomDeparturePricing.guestCharge(item);
+                                BigDecimal actual = useLines
                                         ? legacyDeparturePricing.lineTotal(reservation, item, reservation.getActualCheckOut()).base()
-                                        : item.getSubtotal();
+                                        : item.getSubtotal().subtract(extra);
                                 return ReservationInvoiceResponse
                                     .RoomTypeLine.builder()
                                     .roomTypeCode(
@@ -321,28 +323,28 @@ public class ReservationInvoiceSnapshotService {
                                     .pricePerRoomForStay(
                                             item.getRoomPrice())
                                     .plannedRoomCharge(
-                                            item.getSubtotal())
+                                            item.getSubtotal().subtract(extra))
                                     .actualRoomCharge(
                                             actual)
                                     .plannedExtraGuestCharge(
-                                            BigDecimal.ZERO)
+                                            extra)
                                     .extraGuestCharge(
-                                            BigDecimal.ZERO)
+                                            extra)
                                     .plannedSubtotal(
                                             item.getSubtotal())
                                     .actualSubtotal(
-                                            actual)
+                                            actual.add(extra))
                                     .build();
                             })
                             .toList();
-            if (multiRoom) roomCharge = lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getActualRoomCharge)
+            if (useLines) roomCharge = lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getActualRoomCharge)
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
-            BigDecimal planned = multiRoom ? lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getPlannedRoomCharge)
+            BigDecimal planned = useLines ? lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getPlannedRoomCharge)
                     .reduce(BigDecimal.ZERO, BigDecimal::add) : roomCharge.add(earlyAdjustment);
             return new InvoicePricing(
                     planned,
                     roomCharge,
-                    BigDecimal.ZERO,
+                    guestCharge,
                     lateFee,
                     earlyAdjustment,
                     lateFee,

@@ -74,7 +74,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -2931,86 +2930,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             reservationRepository.save(reservation);
             return;
         }
-        if (LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
-            var projection = legacyDeparturePricing.project(reservation, now);
-            reservation.setTotalAmount(projection.total());
-            reservation.setEarlyCheckoutAdjustment(projection.early());
-            reservation.setLateCheckoutFee(projection.late());
-            reservationRepository.save(reservation);
-            return;
-        }
-        applyEarlyCheckoutAdjustment(reservation, now);
-        applyLateCheckoutFee(reservation, now);
-    }
-
-    private void applyEarlyCheckoutAdjustment(Reservation reservation, LocalDateTime now) {
-        BigDecimal currentAdjustment = reservation.getEarlyCheckoutAdjustment() != null
-                ? reservation.getEarlyCheckoutAdjustment() : BigDecimal.ZERO;
-
-        // A preview is not the final checkout. If the guest later stays until (or
-        // beyond) the planned checkout, restore the persisted early-checkout
-        // discount before applyLateCheckoutFee calculates any late charge.
-        if (!now.isBefore(reservation.getCheckOut()) || reservation.getActualCheckIn() == null) {
-            if (currentAdjustment.compareTo(BigDecimal.ZERO) > 0) {
-                reservation.setTotalAmount(reservation.getTotalAmount().add(currentAdjustment));
-                reservation.setEarlyCheckoutAdjustment(BigDecimal.ZERO);
-                reservationRepository.save(reservation);
-            }
-            return;
-        }
-
-        long bookedHours = pricingService.billableHours(reservation.getCheckIn(), reservation.getCheckOut());
-        // A reconciliation can be opened in the same clock tick as check-in.
-        // Pricing still has a one-hour minimum, so keep the interval valid instead of rejecting it.
-        LocalDateTime effectiveCheckout = now.isAfter(reservation.getActualCheckIn())
-                ? now
-                : reservation.getActualCheckIn().plusNanos(1);
-        long actualHours = pricingService.billableHours(reservation.getActualCheckIn(), effectiveCheckout);
-
-        BigDecimal actualUsageTotal = reservation.getRoomTypes().stream()
-                .map(item -> {
-                    BigDecimal snapshotBasePrice = pricingService.recoverFirstHourPrice(item.getRoomPrice(), bookedHours);
-                    BigDecimal actualPricePerRoom = pricingService.calculatePricePerRoom(snapshotBasePrice, actualHours);
-                    return actualPricePerRoom.multiply(BigDecimal.valueOf(item.getQuantity()));
-                })
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-        BigDecimal additionalFee = reservation.getCheckoutAdditionalFee() != null
-                ? reservation.getCheckoutAdditionalFee() : BigDecimal.ZERO;
-        // Tổng dự kiến gốc không bao gồm phụ phí do staff nhập. Giữ phụ phí tách biệt
-        // để các lần xem lại final-payment không vô tình trừ mất khoản vừa đối soát.
-        BigDecimal originalBookedTotal = reservation.getTotalAmount()
-                .add(currentAdjustment)
-                .subtract(additionalFee);
-        BigDecimal difference = originalBookedTotal.subtract(actualUsageTotal).max(BigDecimal.ZERO);
-        BigDecimal requiredAdjustment = difference;
-
-        BigDecimal requiredTotal = originalBookedTotal.subtract(requiredAdjustment).add(additionalFee);
-        if (requiredAdjustment.compareTo(currentAdjustment) != 0
-                || requiredTotal.compareTo(reservation.getTotalAmount()) != 0) {
-            reservation.setTotalAmount(requiredTotal);
-            reservation.setEarlyCheckoutAdjustment(requiredAdjustment);
-            reservationRepository.save(reservation);
-        }
-    }
-
-    private void applyLateCheckoutFee(Reservation reservation, LocalDateTime now) {
-        BigDecimal currentFee = reservation.getLateCheckoutFee() != null
-                ? reservation.getLateCheckoutFee() : BigDecimal.ZERO;
-        BigDecimal requiredFee = BigDecimal.ZERO;
-        if (now.isAfter(reservation.getCheckOut())) {
-            long lateMinutes = ChronoUnit.MINUTES.between(reservation.getCheckOut(), now);
-            long lateHours = Math.max(1, (lateMinutes + 59) / 60);
-            int roomCount = reservation.getRoomTypes().stream()
-                    .mapToInt(item -> item.getQuantity() != null ? item.getQuantity() : 0)
-                    .sum();
-            requiredFee = pricingService.calculateLateCheckoutFee(lateHours, roomCount);
-        }
-        if (requiredFee.compareTo(currentFee) > 0) {
-            reservation.setTotalAmount(reservation.getTotalAmount().add(requiredFee.subtract(currentFee)));
-            reservation.setLateCheckoutFee(requiredFee);
-            reservationRepository.save(reservation);
-        }
+        var projection = legacyDeparturePricing.project(reservation, now);
+        reservation.setTotalAmount(projection.total());
+        reservation.setEarlyCheckoutAdjustment(projection.early());
+        reservation.setLateCheckoutFee(projection.late());
+        reservationRepository.save(reservation);
     }
 
     /**
@@ -3057,61 +2981,12 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     PricingAlgorithmVersion.MOTEL_PACKAGE_V2);
         }
 
-        if (reservation.getStatus() == ReservationStatus.CHECKED_IN && LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
+        long guestCharge = LegacyRoomDeparturePricing.guestCharge(reservation).longValueExact();
+        if (reservation.getStatus() == ReservationStatus.CHECKED_IN) {
             var mixed = legacyDeparturePricing.project(reservation, now);
             return new ProjectedCheckout(mixed.total().longValueExact(), mixed.early().longValueExact(), mixed.late().longValueExact(),
                     additionalFee.longValueExact(), addOnServiceAmount.longValueExact(), mixed.planned().longValueExact(),
-                    mixed.actualBase().longValueExact(), List.of(), 0, List.of(), mixed.late().longValueExact(), PricingAlgorithmVersion.LEGACY_V1);
-        }
-        if (reservation.getStatus() == ReservationStatus.CHECKED_IN) {
-            if (!now.isBefore(reservation.getCheckOut()) || reservation.getActualCheckIn() == null) {
-                if (projectedEarly.signum() > 0) {
-                    projectedTotal = projectedTotal.add(projectedEarly);
-                    projectedEarly = BigDecimal.ZERO;
-                }
-            } else {
-                long bookedHours = pricingService.billableHours(
-                        reservation.getCheckIn(), reservation.getCheckOut());
-                LocalDateTime effectiveCheckout = now.isAfter(reservation.getActualCheckIn())
-                        ? now : reservation.getActualCheckIn().plusNanos(1);
-                long actualHours = pricingService.billableHours(
-                        reservation.getActualCheckIn(), effectiveCheckout);
-                BigDecimal actualUsageTotal = reservation.getRoomTypes().stream()
-                        .map(item -> {
-                            BigDecimal snapshotBasePrice = pricingService.recoverFirstHourPrice(
-                                    item.getRoomPrice(), bookedHours);
-                            BigDecimal actualPricePerRoom = pricingService.calculatePricePerRoom(
-                                    snapshotBasePrice, actualHours);
-                            return actualPricePerRoom.multiply(
-                                    BigDecimal.valueOf(item.getQuantity()));
-                        })
-                        .reduce(BigDecimal.ZERO, BigDecimal::add);
-                BigDecimal originalBookedTotal = projectedTotal
-                        .add(projectedEarly)
-                        .subtract(additionalFee)
-                        .subtract(addOnServiceAmount);
-                projectedEarly = originalBookedTotal
-                        .subtract(actualUsageTotal)
-                        .max(BigDecimal.ZERO);
-                projectedTotal = originalBookedTotal
-                        .subtract(projectedEarly)
-                        .add(additionalFee)
-                        .add(addOnServiceAmount);
-            }
-
-            BigDecimal requiredLate = BigDecimal.ZERO;
-            if (now.isAfter(reservation.getCheckOut())) {
-                long lateMinutes = ChronoUnit.MINUTES.between(reservation.getCheckOut(), now);
-                long lateHours = Math.max(1, (lateMinutes + 59) / 60);
-                int roomCount = reservation.getRoomTypes().stream()
-                        .mapToInt(item -> item.getQuantity() != null ? item.getQuantity() : 0)
-                        .sum();
-                requiredLate = pricingService.calculateLateCheckoutFee(lateHours, roomCount);
-            }
-            if (requiredLate.compareTo(projectedLate) > 0) {
-                projectedTotal = projectedTotal.add(requiredLate.subtract(projectedLate));
-                projectedLate = requiredLate;
-            }
+                    mixed.actualBase().longValueExact(), List.of(), guestCharge, List.of(), mixed.late().longValueExact(), PricingAlgorithmVersion.LEGACY_V1);
         }
 
         long actualRoomCharge = Math.max(
@@ -3119,7 +2994,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 projectedTotal.longValue()
                         - projectedLate.longValue()
                         - additionalFee.longValue()
-                        - addOnServiceAmount.longValue());
+                        - addOnServiceAmount.longValue() - guestCharge);
         return new ProjectedCheckout(
                 projectedTotal.longValue(),
                 projectedEarly.longValue(),
@@ -3129,7 +3004,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 actualRoomCharge + projectedEarly.longValue(),
                 actualRoomCharge,
                 List.of(),
-                0L,
+                guestCharge,
                 List.of(),
                 projectedLate.longValue(),
                 PricingAlgorithmVersion.LEGACY_V1);

@@ -20,6 +20,18 @@ public class LegacyRoomDeparturePricing {
         return reservation.getRoomTypes().stream().mapToInt(ReservationRoomType::getQuantity).sum() > 1;
     }
 
+    /** An overridden unit price replaces only room charge. The guest
+     * supplement was committed separately at check-in, per package cycle. */
+    public static BigDecimal guestCharge(ReservationRoomType line) {
+        if (line.getMinimumCommittedRoomCharge() == null || line.getSubtotal() == null) return BigDecimal.ZERO;
+        return line.getSubtotal().subtract(line.getMinimumCommittedRoomCharge()).max(BigDecimal.ZERO);
+    }
+
+    public static BigDecimal guestCharge(Reservation reservation) {
+        return reservation.getRoomTypes().stream().map(LegacyRoomDeparturePricing::guestCharge)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
     public RoomAmount active(Reservation r, ReservationRoomType line, LocalDateTime requested) {
         LocalDateTime end = r.getActualCheckOut() != null ? r.getActualCheckOut() : requested;
         BigDecimal base = line.getRoomPrice();
