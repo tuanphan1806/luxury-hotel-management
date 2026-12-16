@@ -193,7 +193,11 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await expect(page.getByRole("heading", {name: "Phiếu trả phòng"})).toBeVisible();
   await capture("04-phieu-can.png");
   const key = await saved.request().headerValue("idempotency-key");
-  expect((await json<Folio>(await post(endpoint, {...command, cashReceived: 0}, key!))).number).toBe(folio.number);
+  const issued = saved.request().postDataJSON().command;
+  expect(issued).toMatchObject({ ...command, cashReceived: 0, paymentRevision: expect.any(String) });
+  expect(issued.paymentRevision).not.toBe(command.paymentRevision);
+  expect((await post(endpoint, { ...command, cashReceived: 0 }, key!)).status()).toBe(409);
+  expect((await json<Folio>(await post(endpoint, issued, key!))).number).toBe(folio.number);
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await setFee(unit, 14999)).status()).toBe(400);
   options = await get<Slots>(departures);
