@@ -79,7 +79,7 @@ function legacyTerms(stay: number, hours: number, price: number, tax: number, di
   requireIsolation();
   const terms = {stay, hours, price, tax, discount, fee};
   for (const value of Object.values(terms)) expect(Number.isSafeInteger(value) && value >= 0).toBe(true);
-  execFileSync("docker", ["exec", "-i", verifiedQaPostgres(), "psql", "-X", "-U", "hotel_qa", "-d", "hotel_qa", "-v", "ON_ERROR_STOP=1",
+  const checked = execFileSync("docker", ["exec", "-i", verifiedQaPostgres(), "psql", "-XAtq", "-U", "hotel_qa", "-d", "hotel_qa", "-v", "ON_ERROR_STOP=1",
     ...Object.entries(terms).flatMap(([key, value]) => ["-v", key + "=" + value])], {input: `
     BEGIN;
     UPDATE reservation_room_types SET room_price=:price, subtotal=:price * quantity WHERE reservation_id=:stay;
@@ -87,9 +87,17 @@ function legacyTerms(stay: number, hours: number, price: number, tax: number, di
         check_out=clock.start_time + :hours * interval '1 hour', discount_amount=:discount, tax_amount=:tax,
         checkout_additional_fee=:fee, early_checkout_adjustment=0, late_checkout_fee=0,
         total_amount=(SELECT SUM(subtotal) FROM reservation_room_types WHERE reservation_id=:stay) - :discount + :tax + :fee
-    FROM (SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh') - interval '15 minutes' AS start_time) clock
+    -- Reuse the persisted arrival (JDBC writes timestamps in UTC). Converting
+    -- the server clock to local wall time here placed arrival seven hours ahead.
+    FROM (SELECT actual_check_in - interval '15 minutes' AS start_time
+          FROM reservations WHERE id=:stay AND status='CHECKED_IN') clock
     WHERE id=:stay AND status='CHECKED_IN';
+    -- A missing arrival or a stay outside the first hour invalidates this fixture.
+    SELECT count(*) FROM reservations WHERE id=:stay AND status='CHECKED_IN'
+      AND (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - actual_check_in
+          BETWEEN interval '15 minutes' AND interval '59 minutes';
     COMMIT;`});
+  expect(checked.toString().trim(), "Legacy fixture must be in its first hour").toBe("1");
 }
 
 test("legacy discounted stay closes with a zero invoice and no unfunded refund", async ({request}) => {
