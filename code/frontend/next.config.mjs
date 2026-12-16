@@ -1,10 +1,9 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import createNextIntlPlugin from 'next-intl/plugin';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendOrigin = (process.env.BACKEND_INTERNAL_URL || 'http://localhost:8080').replace(/\/+$/, '');
-const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
+const intlRequest = './src/i18n/request.ts';
 const standaloneOutputEnabled = process.env.NEXT_DISABLE_STANDALONE !== 'true'
   && (process.platform !== 'win32' || process.env.NEXT_ENABLE_STANDALONE === 'true');
 const localHttpSources = process.env.NODE_ENV === 'development'
@@ -78,6 +77,13 @@ const nextConfig = {
   distDir: process.env.NEXT_DIST_DIR
     || (process.env.NODE_ENV === 'development' ? '.next-dev' : '.next'),
   outputFileTracingRoot: __dirname,
+  // We only need the request config alias. Loading the extraction plugin also
+  // pulls in a dynamic codec import that Webpack cannot track in its disk cache.
+  turbopack: { resolveAlias: { 'next-intl/config': intlRequest } },
+  webpack(config) {
+    config.resolve.alias['next-intl/config'] = path.resolve(__dirname, intlRequest);
+    return config;
+  },
   images: {
     localPatterns: [{ pathname: '/**' }],
     remotePatterns,
@@ -109,4 +115,4 @@ const nextConfig = {
   },
 };
 
-export default withNextIntl(nextConfig);
+export default nextConfig;
