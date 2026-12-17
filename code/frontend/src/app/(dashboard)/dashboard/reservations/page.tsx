@@ -2190,9 +2190,12 @@ export default function ReservationsManagement() {
         reason: "Tính lại khoản chưa chi do chi phí lưu trú đã thay đổi", recheckCheckout: true,
       }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
       clearIdempotencyKey(scope);
-      await loadReservations();
+      // Keep the cancelled item out of the last known queue even if its refresh fails.
+      setPendingRefunds(current => current.filter(refund => refund.refundId !== id));
+      await Promise.all([loadReservations(), loadPendingRefunds()]);
     } catch (error: unknown) {
       warning = getApiErrorMessage(error, "Hãy kiểm tra lại khoản hoàn trước khi tiếp tục.");
+      await loadPendingRefunds();
     } finally {
       const updated = await openFinalPayment(selectedReservation);
       if (updated && warning) setCashNotice({ message: warning });

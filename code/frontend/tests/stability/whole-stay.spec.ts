@@ -786,3 +786,77 @@ test('R06 show a withdrawal conflict without cancelling a valid refund', async (
   expect(await qaData(await s.complete(payout))).toMatchObject({ status: 'SUCCEEDED' });
   await activeStay(s, 900000, 0);
 });
+
+test('R07 closing reconciliation cannot offer a withdrawn refund, including when the queue refresh fails', async ({ request, page }, info) => {
+  test.setTimeout(150000);
+  const observed: { mode: string; rows: number; badges: number; missedRefresh: boolean }[] = [];
+  for (const mode of ['credit', 'even', 'offline', 'other-counter'] as const) {
+    const s = await checkIn(request);
+    await qaData(await s.post(cash, s.command(await s.balance(), 1000000)));
+    const channel = mode === 'even' ? 'MANUAL_BANK_TRANSFER' : 'CASH_AT_COUNTER';
+    await qaData(await s.patch(s.checkout + '/refund', { refundChannel: channel }));
+    const pending = async () => (await s.read<Refund[]>('/api/payments/refunds/pending'))
+      .filter(row => row.bookingId === s.reservation.id);
+    const [proposal] = await pending();
+    expect(proposal.amount).toBe(100000);
+    const fee = mode === 'credit' ? 50000 : 100000;
+    await s.fee(fee);
+    if (mode === 'credit') await openDesk(page, s.url);
+    else await page.goto(s.url);
+    const row = page.locator('section[aria-labelledby="pending-refunds-title"] article').filter({ hasText: s.reservation.reservationCode });
+    await expect(row).toHaveCount(1);
+    await expect(row).toBeVisible();
+    const counter = deskButton(page, 'Đối soát & trả phòng');
+    await counter.click();
+    const withdraw = deskButton(page, 'Hủy đề nghị chưa chi và tính lại');
+    await expect(withdraw).toBeVisible();
+    const path = '/api/payments/refunds/' + proposal.refundId + '/cancel';
+    if (mode === 'other-counter') {
+      await qaData(await s.patch(path, { reason: 'Kiểm tra lại sau đổi phí', recheckCheckout: true }));
+    }
+    let failed = false;
+    const queue = '**/api/payments/refunds/pending';
+    if (mode === 'offline') {
+      await page.route(queue, route => { failed = true; return route.abort(); }, { times: 1 });
+    }
+    const cancellation = page.waitForResponse(r => r.url().endsWith(path));
+    await withdraw.click();
+    const response = await cancellation;
+    expect(response.status()).toBe(200);
+    const cancellationBody = await response.json();
+    expect(cancellationBody.data ?? cancellationBody).toMatchObject({ refundId: proposal.refundId, status: 'CANCELLED' });
+    await expect(withdraw).toHaveCount(0);
+    await activeStay(s, 1000000, fee - 100000);
+    await expect(page.getByTestId('checkout-modal')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('checkout-modal')).toHaveCount(0);
+    expect(await pending()).toHaveLength(0);
+    await page.screenshot({ path: info.outputPath('withdraw-' + mode + '.png') });
+    observed.push({ mode, rows: await row.count(), badges: await deskButton(page, 'Xử lý hoàn tiền (1)').count(),
+      missedRefresh: mode === 'offline' && !failed });
+    if (mode === 'offline') {
+      await page.unroute(queue);
+      if (failed) {
+        await deskButton(page, 'Thử lại').click();
+        await expect(page.getByText('Chưa tải được danh sách hoàn tiền.')).toHaveCount(0);
+      }
+    }
+    if (mode === 'credit') {
+      await counter.click();
+      await expect(page.getByTestId('checkout-modal').getByText('Khi trả phòng · Cần hoàn lại: 50.000 ₫', { exact: true })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
+      const [fresh] = await pending();
+      expect(fresh.refundId).not.toBe(proposal.refundId);
+      expect(fresh.amount).toBe(50000);
+      expect(await qaData(await s.complete(await s.begin(fresh)))).toMatchObject({ status: 'SUCCEEDED' });
+    }
+    await qaData(await s.patch(s.checkout, {}));
+    expect(await s.read<Invoice>(s.path + '/invoice')).toMatchObject({
+      totalAmount: 900000 + fee, balanceAmount: 0, completedRefundAmount: 100000 - fee,
+    });
+  }
+  expect(observed).toEqual(['credit', 'even', 'offline', 'other-counter'].map(mode => ({
+    mode, rows: 0, badges: 0, missedRefresh: false,
+  })));
+});
