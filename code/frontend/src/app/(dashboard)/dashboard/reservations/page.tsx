@@ -893,7 +893,11 @@ export default function ReservationsManagement() {
   const [roomHoldReleaseReasonCode, setRoomHoldReleaseReasonCode] = useState("CUSTOMER_ABANDONED_PAYMENT");
   const [roomHoldReleaseNote, setRoomHoldReleaseNote] = useState("");
   const [roomHoldReleaseError, setRoomHoldReleaseError] = useState("");
-  const [refundMethodTarget, setRefundMethodTarget] = useState<{ reservation: ReservationItem; context: RefundMethodContext } | null>(null);
+  const [refundMethodTarget, setRefundMethodTarget] = useState<{
+    reservation: ReservationItem;
+    context: RefundMethodContext;
+    quote?: { expectedRefundAmount: number; paymentRevision: string; reservationVersion: number };
+  } | null>(null);
   const [refundChannel, setRefundChannel] = useState<"MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER">("MANUAL_BANK_TRANSFER");
   const [manualRefundTarget, setManualRefundTarget] = useState<ManualRefundTarget | null>(null);
   const [manualRefundDetails, setManualRefundDetails] = useState<ManualRefundDetails | null>(null);
@@ -2172,17 +2176,29 @@ export default function ReservationsManagement() {
   const handleCheckoutRefund = () => {
     if (!selectedReservation || !finalPayment || (finalPayment.refundableAmount || 0) <= 0) return;
     setRefundChannel("MANUAL_BANK_TRANSFER");
-    setRefundMethodTarget({ reservation: selectedReservation, context: "CHECKOUT" });
+    if (!finalPayment.paymentRevision || finalPayment.reservationVersion == null
+      || finalPayment.reservationId !== selectedReservation.id) {
+      void openFinalPayment(selectedReservation);
+      return;
+    }
+    setRefundMethodTarget({
+      reservation: selectedReservation, context: "CHECKOUT",
+      quote: {
+        expectedRefundAmount: finalPayment.refundableAmount || 0,
+        paymentRevision: finalPayment.paymentRevision, reservationVersion: finalPayment.reservationVersion,
+      },
+    });
   };
 
   const executeCheckoutRefund = async () => {
-    if (!selectedReservation || !finalPayment || (finalPayment.refundableAmount || 0) <= 0) return;
-    const operationScope = `reservation:${selectedReservation.id}:CHECKOUT_REFUND:${refundChannel}`;
+    const quote = refundMethodTarget?.quote;
+    if (!selectedReservation || !quote || selectedReservation.id !== refundMethodTarget.reservation.id) return;
+    const operationScope = `reservation:${selectedReservation.id}:CHECKOUT_REFUND:${refundChannel}:${quote.paymentRevision}:${quote.reservationVersion}:${quote.expectedRefundAmount}`;
     setIsActionLoading(true);
     try {
       await apiClient.patch(
         `/api/reservations/check-out/${selectedReservation.id}/refund`,
-        { refundChannel },
+        { refundChannel, ...quote },
         { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(operationScope) } },
       );
       clearIdempotencyKey(operationScope);
@@ -2199,6 +2215,11 @@ export default function ReservationsManagement() {
       }
       await openFinalPayment(selectedReservation);
     } catch (error: unknown) {
+      if (isRecord(error) && isRecord(error.response) && error.response.status === 409) {
+        clearIdempotencyKey(operationScope);
+        setRefundMethodTarget(null);
+        await openFinalPayment(selectedReservation);
+      }
       showToast(getApiErrorMessage(error, "Không thể tạo yêu cầu hoàn tiền"), "error");
     } finally {
       setIsActionLoading(false);
@@ -4298,7 +4319,7 @@ export default function ReservationsManagement() {
             <header className="border-b border-[#0F2A43]/10 px-6 py-5">
               <p className="text-xs font-bold text-emerald-700">{localize("Xác nhận hoàn tiền", "Confirm refund")}</p>
               <h2 id="refund-method-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Tạo quy trình hoàn tiền", "Create refund workflow")}</h2>
-              <p className="mt-1 text-sm text-[#66727C]">{localize("Đơn", "Reservation")} {refundMethodTarget.reservation.reservationCode} · <span className="font-bold tabular-nums text-[#0F2A43]">{formatVND(refundMethodTarget.context === "CHECKOUT" ? finalPayment?.refundableAmount || 0 : refundMethodTarget.reservation.paidAmount || 0)}</span></p>
+              <p className="mt-1 text-sm text-[#66727C]">{localize("Đơn", "Reservation")} {refundMethodTarget.reservation.reservationCode} · <span className="font-bold tabular-nums text-[#0F2A43]">{formatVND(refundMethodTarget.context === "CHECKOUT" ? refundMethodTarget.quote?.expectedRefundAmount || 0 : refundMethodTarget.reservation.paidAmount || 0)}</span></p>
             </header>
             <div className="lux-scrollbar min-h-0 flex-1 overflow-y-auto px-6 py-5">
               {refundMethodTarget.context === "CANCELLATION" ? (

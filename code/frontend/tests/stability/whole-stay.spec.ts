@@ -103,6 +103,20 @@ test('whole-stay confirmation belongs to one stay and survives a lost response',
   await activeStay(other, 0, 900000);
 });
 
+test('whole-stay confirmation rechecks the proposed refund after a fee change', async ({ request }) => {
+  const s = await checkIn(request);
+  await qaData(await s.post(cash, s.command(await s.balance(), 1000000)));
+  const quote = await s.balance();
+  await s.fee(50000);
+  const body = { refundChannel: 'CASH_AT_COUNTER', paymentRevision: quote.paymentRevision };
+  expect((await s.patch(s.checkout + '/refund', { ...body, expectedRefundAmount: 100000 })).status()).toBe(409);
+  await activeStay(s, 1000000, -50000);
+  const current = await s.balance();
+  await qaData(await s.patch(s.checkout + '/refund', { ...body, expectedRefundAmount: 50000,
+    paymentRevision: current.paymentRevision, reservationVersion: current.reservationVersion }));
+  expect(await s.balance()).toMatchObject({ refundPending: true, reservedRefundAmount: 50000 });
+});
+
 test('only an exact, timely receipt matches a whole-stay QR, even at one dong variance', async ({ request }) => {
   for (const [index, received] of [900000, 999999, 1000000, 1000001].entries()) {
     const s = await checkIn(request);

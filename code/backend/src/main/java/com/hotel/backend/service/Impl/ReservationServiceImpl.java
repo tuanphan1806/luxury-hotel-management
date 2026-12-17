@@ -2588,12 +2588,20 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Chỉ có thể hoàn tiền khi reservation đang CHECKED_IN");
         }
         ensureNoPendingSettlementPayment(reservationId);
-        applyCheckoutPricing(
-                reservation, LocalDateTime.now(), false);
-        long refundableAmount = Math.max(0L,
-                getNetPaidAmount(reservationId) - reservation.getTotalAmount().longValue());
-        long uncoveredRequiredRefund = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservationId);
+        Long version = reservation.getVersion();
+        applyCheckoutPricing(reservation, LocalDateTime.now(), false);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        long refundableAmount = Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
+        long uncoveredRequiredRefund = funds.uncovered();
+        if (request.getExpectedRefundAmount() != null || request.getPaymentRevision() != null
+                || request.getReservationVersion() != null) {
+            if (!Objects.equals(request.getExpectedRefundAmount(), refundableAmount + uncoveredRequiredRefund)
+                    || !Objects.equals(request.getPaymentRevision(), funds.revision())
+                    || request.getReservationVersion() != null && !Objects.equals(request.getReservationVersion(), version)) {
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                        "Số tiền hoàn đã thay đổi. Hãy xem lại đối soát và xác nhận số tiền mới.");
+            }
+        }
         if (uncoveredRequiredRefund > 0L) {
             paymentRefundService.requestRequiredRefundReplacement(
                     reservationId,

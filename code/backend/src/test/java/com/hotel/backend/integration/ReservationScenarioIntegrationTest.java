@@ -2250,6 +2250,20 @@ class ReservationScenarioIntegrationTest {
         }
     }
 
+    @Test
+    void checkoutRefundRejectsAnAmountDifferentFromTheDisplayedCredit() {
+        try (MockedStatic<LocalDateTime> ignored = freezeAtDaytime()) {
+            Long id = checkedInStayWithDeposit().id();
+            User operator = userRepository.save(staff());
+            var quote = projection.getCheckoutReconciliation(id, operator);
+            var request = refundRequest(RefundChannel.CASH_AT_COUNTER);
+            request.setExpectedRefundAmount(Math.abs(quote.getDeltaAmount()) + 1);
+            request.setPaymentRevision(quote.getPaymentRevision());
+            assertThrows(AppException.class, () -> reservationService.requestCheckoutRefund(id, request));
+            assertTrue(paymentRefundRepository.findByReservationId(id).isEmpty());
+        }
+    }
+
     private record DepositStay(Long id, Room room) {}
 
     private DepositStay checkedInStayWithDeposit() {
