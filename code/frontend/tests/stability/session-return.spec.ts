@@ -15,23 +15,24 @@ function observe(page: Page) {
   return events;
 }
 
-for (const width of [1440, 768, 390]) {
-  test('S01 return a verified cashier to the requested desk page at ' + width, async ({ page, request }, info) => {
+for (const [width, section] of [[1440, 'rooms'], [768, 'rooms'], [390, 'rooms'], [1440, 'settings']] as const) {
+  const path = '/dashboard/' + section;
+  test('S01 return a verified cashier to ' + section + ' at ' + width, async ({ page, request }, info) => {
     const staff = await createShiftStaff(request, (await desk(request)).token);
     await page.setViewportSize({ width, height: 880 });
     const events = observe(page);
     try {
-      await page.goto('/dashboard/rooms');
+      await page.goto(path);
       await expect(page.locator('#login-email')).toBeVisible();
       await page.locator('#login-email').fill(staff.username);
       await page.locator('#login-password').fill(staff.password);
       await page.getByRole('button', { name: 'Đăng nhập', exact: true }).click();
       await expect(page.locator('#dashboard-main-content')).toBeVisible();
       await page.screenshot({ path: info.outputPath('returned-' + width + '.png') });
-      await expect(page).toHaveURL(/\/dashboard\/rooms$/);
+      await expect(page).toHaveURL(url => url.pathname === path);
       await page.reload();
       await expect(page.locator('#dashboard-main-content')).toBeVisible();
-      await expect(page).toHaveURL(/\/dashboard\/rooms$/);
+      await expect(page).toHaveURL(url => url.pathname === path);
       expect(events.filter(e => e.path.endsWith('/auth/login'))).toHaveLength(1);
     } finally {
       console.log('S01', width, JSON.stringify(events));
