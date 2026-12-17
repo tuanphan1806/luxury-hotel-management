@@ -860,3 +860,69 @@ test('R07 closing reconciliation cannot offer a withdrawn refund, including when
     mode, rows: 0, badges: 0, missedRefresh: false,
   })));
 });
+
+for (const [mode, width] of [['split', 1440], ['single', 390], ['not-sent', 768]] as const) {
+  test('R08 refresh paid total after interrupted refund withdrawal ' + mode, async ({ page, request }, info) => {
+    await page.setViewportSize({ width, height: 960 });
+    const s = await checkIn(request);
+    if (mode === 'split') {
+      const intent = await qaData<Qr>(await s.post(qr, s.command(await s.balance(), 960000, qr)));
+      await settleThroughSignedWebhook(request, intent, 9718);
+    }
+    const amount = mode === 'split' ? 40000 : 1000000;
+    await qaData(await s.post(cash, s.command(await s.balance(), amount)));
+    const propose = async () => qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
+    const pending = async () => (await s.read<Refund[]>('/api/payments/refunds/pending'))
+      .filter(r => r.bookingId === s.reservation.id);
+    await propose();
+    const original = await pending();
+    expect(original.map(r => r.amount).sort((a, b) => a - b)).toEqual(mode === 'split' ? [40000, 60000] : [100000]);
+    const fee = mode === 'split' ? 99999 : 100000;
+    await s.fee(fee);
+    await openDesk(page, s.url);
+    const counter = deskButton(page, 'Đối soát & trả phòng');
+    const paid = page.locator('tr:visible p').filter({ hasText: /^Đã trả:/ })
+      .or(page.locator('article:visible dt').filter({ hasText: /^Đã thanh toán$/ }).locator('+ dd'));
+    await expect(paid).toContainText(vnd(900000));
+    await counter.click();
+    const withdraw = deskButton(page, 'Hủy đề nghị chưa chi và tính lại');
+    let cancelled = 0;
+    await page.route('**/api/payments/refunds/*/cancel', async route => {
+      if (mode !== 'not-sent') {
+        const response = await qaData<Refund>(await route.fetch());
+        expect(response.status).toBe('CANCELLED');
+        cancelled = response.amount;
+      }
+      await route.abort('connectionreset');
+    }, { times: 1 });
+    const reload = page.waitForResponse(r => r.url().endsWith(s.path + '/checkout-reconciliation'));
+    await withdraw.click();
+    expect((await reload).status()).toBe(200);
+    const modal = page.getByTestId('checkout-modal');
+    await expect(modal).toContainText('Hãy kiểm tra lại khoản hoàn');
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    const remaining = await pending();
+    expect(remaining).toHaveLength(original.length - Number(mode !== 'not-sent'));
+    const net = 900000 + cancelled;
+    expect((await s.read<{ paidAmount: number }>(s.path)).paidAmount).toBe(net);
+    await page.screenshot({ path: info.outputPath('withdrawal-' + mode + '.png') });
+    await expect.soft(paid).toContainText(vnd(net));
+    for (const r of remaining) {
+      await qaData(await s.patch('/api/payments/refunds/' + r.refundId + '/cancel', {
+        reason: 'Kiểm tra lại khoản chưa giao', recheckCheckout: true,
+      }));
+    }
+    if (fee === 99999) {
+      await propose();
+      const [last] = await pending();
+      expect(last.amount).toBe(1);
+      await qaData(await s.complete(await s.begin(last)));
+    }
+    await activeStay(s, 900000 + fee, 0);
+    await qaData(await s.patch(s.checkout, {}));
+    expect(await s.read<Invoice>(s.path + '/invoice')).toMatchObject({
+      totalAmount: 900000 + fee, completedRefundAmount: 100000 - fee, balanceAmount: 0,
+    });
+  });
+}

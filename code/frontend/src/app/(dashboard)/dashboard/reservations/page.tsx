@@ -11,7 +11,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { checkoutIssue, checkoutIssueLabels, checkoutReason, formatVND } from "@/lib/checkout-reconciliation";
-import { apiClient, cachedGet, getApiErrorCode, getApiErrorStatus } from "@/lib/api";
+import { apiClient, cachedGet, getApiErrorCode, getApiErrorStatus, invalidateGetCache } from "@/lib/api";
 import Toast from "@/components/UI/Toast";
 import CancellationOperationsModal from "@/components/reservations/CancellationOperationsModal";
 import { RecipientVersionEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
@@ -2192,11 +2192,12 @@ export default function ReservationsManagement() {
       clearIdempotencyKey(scope);
       // Keep the cancelled item out of the last known queue even if its refresh fails.
       setPendingRefunds(current => current.filter(refund => refund.refundId !== id));
-      await Promise.all([loadReservations(), loadPendingRefunds()]);
     } catch (error: unknown) {
       warning = getApiErrorMessage(error, "Hãy kiểm tra lại khoản hoàn trước khi tiếp tục.");
-      await loadPendingRefunds();
+      // A lost PATCH response may hide a committed withdrawal and leave the list cached.
+      invalidateGetCache("/api/reservations?");
     } finally {
+      await Promise.all([loadReservations(), loadPendingRefunds()]);
       const updated = await openFinalPayment(selectedReservation);
       if (updated && warning) setCashNotice({ message: warning });
       setIsActionLoading(false);
