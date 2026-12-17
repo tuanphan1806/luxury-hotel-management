@@ -31,6 +31,9 @@ test('P1-01 stale amount must never become a larger cash receipt', async ({ requ
 
 test('P1-02 reserved refund cannot fund a new cash or QR collection', async ({ request }) => {
   const s = await excess(request);
+  // Cash has left the drawer before the other desk adds the charge. Until
+  // confirmation the claim remains reserved and cannot be spent a second time.
+  const claimed = await s.begin(s.refund);
   await s.fee(s.refund.amount);
   const b = await s.balance();
   expect(b.reservedRefundAmount).toBe(s.refund.amount);
@@ -48,7 +51,11 @@ test('P1-02 reserved refund cannot fund a new cash or QR collection', async ({ r
     expect.soft((await res.json()).message ?? '').toMatch(/hoàn/);
   }
   expect((await s.balance()).acceptedAmount).toBe(b.acceptedAmount);
-  const settled = await qaData<Refund>(await s.complete(await s.begin(s.refund)));
+  const restart = await s.post('/api/reservation-operations/refunds/' + claimed.refundId + '/begin-cash',
+    { version: claimed.refundVersion });
+  expect(restart.status()).toBe(409);
+  expect((await s.balance()).reservedRefundAmount).toBe(s.refund.amount);
+  const settled = await qaData<Refund>(await s.complete(claimed));
   expect(settled.status).toBe('SUCCEEDED');
   expect((await s.cash()).acceptedAmount).toBe(s.refund.amount);
   expect(await s.close()).toMatchObject({ grossPaidAmount: s.paid + s.refund.amount,
