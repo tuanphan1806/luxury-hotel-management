@@ -4,7 +4,7 @@ import { browserLocal } from '@/lib/browser-storage';
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { apiClient, authSession, withSessionLock, getApiErrorMessage, getApiErrorStatus } from '@/lib/api';
+import { apiClient, authSession, withSessionLock, verifyProfile, OperatorChangedError, getApiErrorMessage, getApiErrorStatus } from '@/lib/api';
 import {
   PLACEHOLDER_EMAIL,
   LABEL_PASSWORD,
@@ -19,12 +19,14 @@ import {
 } from '@/constants/auth';
 import { useLanguage } from '@/components/i18n/LanguageProvider';
 import { takeNoticeDestination } from "@/lib/booking-notice";
+import SessionCheckError from '@/components/auth/SessionCheckError';
 import SocialAuthOptions from '@/components/auth/SocialAuthOptions';
 
 interface CurrentUserProfile {
   fullName?: string;
   username?: string;
   type?: string;
+  role?: string;
 }
 
 export default function LoginForm() {
@@ -33,6 +35,7 @@ export default function LoginForm() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [verificationFailed, setVerificationFailed] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<{ identifier?: string; password?: string }>({});
@@ -44,6 +47,35 @@ export default function LoginForm() {
       setVerificationResult(result);
     }
   }, []);
+
+  const completeSignIn = async () => {
+    try {
+      const profile = await verifyProfile<CurrentUserProfile>();
+      const username = profile.username;
+      const role = String(profile.type || profile.role).replace("ROLE_", "").toUpperCase();
+      const fullName = profile?.fullName?.trim() || username;
+
+      browserLocal.setItem("user", JSON.stringify({
+        fullName: fullName,
+        username: username,
+        role: role
+      }));
+
+      // Chuyển hướng dựa trên quyền hạn
+      if (role === "ADMIN" || role === "STAFF") {
+        router.push("/dashboard");
+      } else {
+        router.push(takeNoticeDestination());
+      }
+    } catch (error) {
+      if (getApiErrorStatus(error) === 401 || error instanceof OperatorChangedError) {
+        setVerificationFailed(false);
+        setError(localize("Phiên đã thay đổi. Vui lòng đăng nhập lại.", "Session changed. Please sign in again."));
+      } else {
+        setVerificationFailed(true);
+      }
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,26 +107,9 @@ export default function LoginForm() {
       }
       authSession.setAccessToken(accessToken);
 
-      const profile = await authSession.getCurrentUser<CurrentUserProfile>(false);
-      const username = profile?.username || email.trim();
-      const role = String(profile?.type || "CUSTOMER").replace("ROLE_", "").toUpperCase();
-      const fullName = profile?.fullName?.trim() || username;
-
-      browserLocal.setItem("user", JSON.stringify({
-        fullName: fullName,
-        username: username,
-        role: role
-      }));
-
-      // Chuyển hướng dựa trên quyền hạn
-      if (role === "ADMIN" || role === "STAFF") {
-        router.push("/dashboard");
-      } else {
-        router.push(takeNoticeDestination());
-      }
-
+      setPassword('');
+      await completeSignIn();
     } catch (err: unknown) {
-      console.error(err);
       if (getApiErrorStatus(err) === 401) {
         setError("Tên đăng nhập hoặc mật khẩu không chính xác.");
       } else {
@@ -104,6 +119,14 @@ export default function LoginForm() {
       setIsLoading(false);
     }
   };
+
+  if (verificationFailed) {
+    if (isLoading) return <p role="status">{localize("Đang xác minh phiên...", "Checking session...")}</p>;
+    return <SessionCheckError retry={() => {
+      setIsLoading(true);
+      void completeSignIn().finally(() => setIsLoading(false));
+    }} />;
+  }
 
   return (
     <>

@@ -1,11 +1,12 @@
 "use client";
 
 import { browserLocal } from '@/lib/browser-storage';
+import SessionCheckError from "@/components/auth/SessionCheckError";
 import Toast from "@/components/UI/Toast";
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { apiClient, authSession, cachedGet, dashboardMounted, watchAccountChange } from "@/lib/api";
+import { apiClient, authSession, dashboardMounted, getApiErrorStatus, OperatorChangedError, verifyProfile, watchAccountChange } from "@/lib/api";
 import { LanguageSwitcher, useLanguage } from "@/components/i18n/LanguageProvider";
 import HotelBrand from "@/components/HotelBrand";
 import { shouldConserveData } from "@/lib/performance";
@@ -86,6 +87,8 @@ export default function DashboardLayout({
   const [user, setUser] = useState({ fullName: "Alexandre Martin", role: "General Manager", initials: "AM" });
   const [mounted, setMounted] = useState(false);
   const [logoutFailed, setLogoutFailed] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
+  const [checkAttempt, setCheckAttempt] = useState(0);
   const [accessChecked, setAccessChecked] = useState(false);
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
   const mobileDrawerRef = useRef<HTMLElement>(null);
@@ -107,10 +110,9 @@ export default function DashboardLayout({
     const validateDashboardAccess = async () => {
       try {
         // Backend là nguồn xác thực role; localStorage chỉ dùng để hiển thị nhanh.
-        const response = await cachedGet("/api/user/me", { ttlMs: 5_000 });
-        const profile = response.data?.data;
+        const profile = await verifyProfile<DashboardUserProfile>();
         if (!active) return;
-        const role = applyUser(profile || {});
+        const role = applyUser(profile);
         browserLocal.setItem("user", JSON.stringify({
           fullName: profile?.fullName,
           username: profile?.username,
@@ -124,8 +126,13 @@ export default function DashboardLayout({
           return;
         }
         if (active) setAccessChecked(true);
-      } catch {
-        if (active) router.replace("/login");
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof OperatorChangedError || getApiErrorStatus(error) === 401) {
+          router.replace("/login");
+        } else {
+          setCheckFailed(true);
+        }
       }
     };
 
@@ -139,7 +146,7 @@ export default function DashboardLayout({
       active = false;
       unwatch();
     };
-  }, [router]);
+  }, [router, checkAttempt]);
 
   useEffect(() => {
     if (accessChecked) dashboardMounted();
@@ -245,6 +252,17 @@ export default function DashboardLayout({
     setIsAccountMenuOpen(false);
     router.replace("/login");
   };
+
+  if (checkFailed) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F1F0EA] p-5">
+        <SessionCheckError retry={() => {
+          setCheckFailed(false);
+          setCheckAttempt(attempt => attempt + 1);
+        }} />
+      </div>
+    );
+  }
 
   if (!accessChecked) {
     return (

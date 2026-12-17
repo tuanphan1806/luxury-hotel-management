@@ -362,6 +362,7 @@ const refreshAccessToken = async (generation: number) => {
     null,
     {
       withCredentials: true,
+      timeout: 20_000,
       adapter: 'fetch',
       fetchOptions: { keepalive: true },
     }
@@ -382,6 +383,7 @@ const refreshAccessToken = async (generation: number) => {
 
   if (deskOperator) {
     const profile = await axios.get(`${API_BASE_URL}/api/user/me`, {
+      timeout: 20_000,
       headers: { Authorization: `Bearer ${nextAccessToken}` },
     });
     if (generation !== sessionGeneration) throw new OperatorChangedError();
@@ -491,6 +493,17 @@ export function watchAccountChange(onChanged: () => void) {
     channel?.close();
     window.removeEventListener('storage', handle);
   };
+}
+
+// Protected screens must distinguish an unavailable profile from a signed-out guest.
+// The screen owns navigation so the interceptor cannot redirect it a second time.
+export async function verifyProfile<T extends { type?: string; role?: string; username?: string }>() {
+  const response = await cachedGet<{ data?: T }>('/api/user/me', {
+    config: { skipAuthRedirect: true, timeout: 20_000 } as AxiosRequestConfig & AuthAwareRequestConfig,
+  });
+  const profile = response.data?.data;
+  if (!profile?.username || !(profile.type || profile.role)) throw new Error('Incomplete profile');
+  return profile;
 }
 
 export const authSession = {
