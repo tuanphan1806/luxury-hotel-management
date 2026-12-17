@@ -365,7 +365,14 @@ const refreshAccessToken = async (generation: number) => {
       adapter: 'fetch',
       fetchOptions: { keepalive: true },
     }
-  ).finally(() => { if (coordinated) rotationDeadline(0); });
+  ).catch((error: unknown) => {
+    // During navigation Chrome may reject the document's promise while the
+    // keepalive request still rotates the HttpOnly cookie. Leave the existing
+    // bounded deadline for the next document until receipt is certain.
+    if (coordinated && axios.isAxiosError(error) && error.response) rotationDeadline(0);
+    throw error;
+  });
+  if (coordinated) rotationDeadline(0);
   if (generation !== sessionGeneration) throw new OperatorChangedError();
 
   const nextAccessToken = response.data?.accessToken;
