@@ -9,8 +9,8 @@ type Qr = Payment & { transferContent: string; transactionReference: string; qrC
 const cash = '/api/payments/cash';
 const qr = '/api/payments/create';
 
-async function checkIn(request: APIRequestContext, price = 900000) {
-  const admin = await desk(request);
+async function checkIn(request: APIRequestContext, price = 900000, session?: Awaited<ReturnType<typeof desk>>) {
+  const admin = session ?? await desk(request);
   const [room] = await admin.rooms();
   const body = {
     ...walkInBody([room], 'QA whole stay'),
@@ -73,8 +73,9 @@ for (const method of [cash, qr]) {
 }
 
 test('whole-stay confirmation belongs to one stay and survives a lost response', async ({ request }) => {
-  const first = await checkIn(request);
-  const other = await checkIn(request);
+  const session = await desk(request);
+  const first = await checkIn(request, 900000, session);
+  const other = await checkIn(request, 900000, session);
   const quote = await first.balance();
   const otherQuote = await other.balance();
   expect(otherQuote.reservationVersion).toBe(quote.reservationVersion);
