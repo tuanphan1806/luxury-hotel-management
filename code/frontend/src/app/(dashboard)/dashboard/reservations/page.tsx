@@ -393,7 +393,7 @@ type ConfirmAction =
   | { kind: "CONFIRM_RESERVATION"; reservation: ReservationItem }
   | { kind: "CANCELLATION_DECISION"; reservation: ReservationItem; decision: CancellationDecision }
   | { kind: "NO_SHOW"; reservation: ReservationItem }
-  | { kind: "CASH_REFUND"; refund: PendingRefund; claimed?: boolean; error?: string };
+  | { kind: "CASH_REFUND"; refund: PendingRefund; claimed?: boolean; recordOnly?: boolean; error?: string };
 
 type ManualRefundTarget = Pick<PendingRefund, "refundId" | "refundCode" | "refundChannel" | "reservationCode" | "bookingId" | "amount">;
 
@@ -2283,7 +2283,7 @@ export default function ReservationsManagement() {
     }
   };
 
-  const completeCashRefund = async (refund: PendingRefund) => {
+  const completeCashRefund = async (refund: PendingRefund, recordOnly = false) => {
     if (!operatorScope || isActionLoading) return false;
     const operationScope = `refund:${operatorScope}:${refund.refundId}:CASH_COMPLETE:${refund.refundVersion}`;
     setIsActionLoading(true);
@@ -2301,7 +2301,7 @@ export default function ReservationsManagement() {
         await openFinalPayment(selectedReservation);
       }
     } catch (error: unknown) {
-      setConfirmAction({ kind: "CASH_REFUND", refund, claimed: true,
+      setConfirmAction({ kind: "CASH_REFUND", refund, claimed: true, recordOnly,
         error: getApiErrorMessage(error, "Chưa rõ kết quả. Hãy kiểm tra lịch sử trước khi xác nhận lại. Không giao tiền lần nữa.") });
       void loadPendingRefunds();
       return false;
@@ -2318,12 +2318,28 @@ export default function ReservationsManagement() {
         "/api/reservation-operations/refunds/" + refund.refundId + "/begin-cash",
         { version: refund.refundVersion }, { headers: { "X-Desk-Operator": operatorScope } });
       setConfirmAction({ kind: "CASH_REFUND", refund: response.data, claimed: true });
+      void loadPendingRefunds();
     } catch (error) {
+      const pending = await loadPendingRefunds();
+      // A blocked restart must not prevent recording cash already handed over by
+      // the same cashier. Completion still checks the claim, version and shift.
+      if (getApiErrorStatus(error) === 409 && refund.bookingId && refund.cashClaimedBy && refund.canCompleteCash) {
+        const current = pending.find(row => row.refundId === refund.refundId && row.bookingId === refund.bookingId
+          && row.refundVersion === refund.refundVersion && row.amount === refund.amount
+          && row.cashClaimedBy === refund.cashClaimedBy && row.canCompleteCash && row.status === "REQUESTED");
+        if (current) {
+          const review = await apiClient.get(`/api/reservations/${refund.bookingId}/checkout-reconciliation`)
+            .then(response => toData<CheckoutReconciliationApi>(response)).catch(() => null);
+          if (review?.reservationId === refund.bookingId && review.checkoutPayoutNeedsReview) {
+            setConfirmAction({ kind: "CASH_REFUND", refund: current, claimed: true, recordOnly: true });
+            return;
+          }
+        }
+      }
       setConfirmAction({ kind: "CASH_REFUND", refund,
         error: getApiErrorMessage(error, "Chưa thể nhận xử lý. Không giao tiền khi chưa có xác nhận.") });
     } finally {
       setIsActionLoading(false);
-      void loadPendingRefunds();
     }
   };
 
@@ -2341,7 +2357,7 @@ export default function ReservationsManagement() {
         await claimCashRefund(action.refund);
         return;
       }
-      if (await completeCashRefund(action.refund) === false) return;
+      if (await completeCashRefund(action.refund, action.recordOnly) === false) return;
     }
     setConfirmAction(null);
   };
@@ -3627,7 +3643,10 @@ export default function ReservationsManagement() {
                 ? !confirmAction.claimed
                   ? { eyebrow: localize("Hoàn tiền mặt", "Cash refund"), title: localize("Bắt đầu giao tiền tại quầy?", "Start cash handover?"), description: localize("Chỉ giao tiền sau khi hệ thống xác nhận bạn phụ trách. Nếu đã giao, kiểm tra lại trước khi hoàn tất.", "Only hand over cash once you have claimed this refund. Check any prior handover before confirming."), action: localize("Bắt đầu giao tiền", "Start cash handover"), tone: "bg-[#0F2A43]" }
                   : { eyebrow: localize("Hoàn tiền mặt", "Cash refund"), title: localize("Xác nhận đã giao tiền mặt cho khách?", "Confirm the cash handover?"),
-                      description: localize(`Bạn phụ trách khoản hoàn này. Chỉ xác nhận sau khi đã giao đủ ${formatVND(refund?.amount || 0)} cho khách. Nếu đã giao, không giao thêm lần nữa.`, `You are handling this refund. Confirm only after handing over ${formatVND(refund?.amount || 0)}. Do not pay again.`),
+                      description: confirmAction.recordOnly
+                        ? localize("Chi phí đã thay đổi. Không giao thêm tiền. Chỉ xác nhận nếu đã giao đủ số tiền trên. Nếu chưa giao hoặc chưa rõ, hãy quay lại để quản lý đối chiếu quỹ.",
+                          "Charges changed. Do not pay again. Only confirm if you already handed over the full amount above. Otherwise go back and ask a manager to check the drawer.")
+                        : localize(`Bạn phụ trách khoản hoàn này. Chỉ xác nhận sau khi đã giao đủ ${formatVND(refund?.amount || 0)} cho khách. Nếu đã giao, không giao thêm lần nữa.`, `You are handling this refund. Confirm only after handing over ${formatVND(refund?.amount || 0)}. Do not pay again.`),
                       action: localize("Xác nhận đã giao tiền mặt", "Confirm cash handover"), tone: "bg-emerald-700 hover:bg-emerald-800" }
                 : confirmAction.decision === "reject"
                   ? { eyebrow: localize("Yêu cầu hủy", "Cancellation request"), title: localize("Từ chối yêu cầu hủy?", "Reject cancellation request?"), description: localize(`Đơn ${reservation?.reservationCode} sẽ giữ nguyên và quyết định được lưu audit.`, `Reservation ${reservation?.reservationCode} remains active and the decision is audited.`), action: localize("Từ chối hủy", "Reject cancellation"), tone: "bg-[#0F2A43] hover:bg-[#091E30]" }

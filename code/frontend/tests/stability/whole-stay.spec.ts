@@ -674,3 +674,51 @@ for (const method of [cash, qr]) {
     });
   });
 }
+
+test('R05 record a prior cash handover after a fee change and reload without paying twice', async ({ request, page }, info) => {
+  const s = await checkIn(request);
+  const close = await openCounter(page, request, s);
+  const pending = async () => (await s.read<Refund[]>('/api/payments/refunds/pending'))
+    .filter(row => row.bookingId === s.reservation.id);
+  const button = (text: string) => deskButton(page, text);
+  await button(cashName).click();
+  await page.getByLabel('Số tiền muốn thu').fill('1000000');
+  await confirm(page, cash, 1000000);
+  await button('Xử lý hoàn tiền').click();
+  await page.getByTestId('refund-method-modal').getByText('Tiền mặt tại quầy', { exact: true }).click();
+  await button('Xác nhận tạo hoàn tiền').click();
+  await expect(page.getByTestId('checkout-modal')).toContainText('Đang chờ hoàn tiền');
+  await page.reload();
+  const row = page.locator('article').filter({ hasText: s.reservation.reservationCode });
+  await row.getByRole('button', { name: 'Nhận xử lý hoàn tiền' }).click();
+  const pay = button('Xác nhận đã giao tiền mặt');
+  await expect(pay).toBeEnabled();
+  const [claim] = await pending();
+  expect(claim.amount).toBe(100000);
+  // The cashier handed over the cash before the other desk changed the fee.
+  await s.fee(50000);
+  await page.reload();
+  await row.getByRole('button', { name: 'Tiếp tục xử lý' }).click();
+  await expect(page.getByRole('dialog')).toContainText('Không giao thêm tiền.');
+  await expect(button('Bắt đầu giao tiền')).toHaveCount(0);
+  await expect(pay).toBeEnabled();
+  await page.screenshot({ path: info.outputPath('prior-handover.png') });
+  expect((await pending()).map(r => r.refundId)).toEqual([claim.refundId]);
+  const complete = page.waitForResponse(r => r.url().endsWith('/cash-complete'));
+  await pay.click();
+  expect((await complete).status()).toBe(200);
+  await expect(pay).toHaveCount(0);
+  await activeStay(s, 900000, 50000);
+  expect(await pending()).toHaveLength(0);
+  await button('Đối soát & trả phòng').click();
+  await button(cashName).click();
+  await confirm(page, cash, 50000);
+  await activeStay(s, 950000, 0);
+  const done = page.waitForResponse(r => r.url().endsWith(s.checkout) && r.request().method() === 'PATCH');
+  await button('Hoàn tất trả phòng').click();
+  expect((await done).ok()).toBe(true);
+  expect(await s.read<Invoice>(s.path + '/invoice')).toMatchObject({
+    totalAmount: 950000, grossPaidAmount: 1050000, completedRefundAmount: 100000, netPaidAmount: 950000, balanceAmount: 0,
+  });
+  await close(950000);
+});
