@@ -52,7 +52,7 @@ public class PaymentBalanceCalculator {
         if (payment.getCollectionIntent() != null) {
             return java.util.Objects.equals(payment.getConfirmedBalance(), balance.signedBalance())
                     && java.util.Objects.equals(payment.getConfirmedVersion(), reservation.getVersion())
-                    && java.util.Objects.equals(payment.getConfirmedRevision(), paymentRefundService.revisionBeforeQr(payment));
+                    && paymentRefundService.hasCurrentQrRevision(payment);
         }
         // Legacy checkout codes cover the entire balance. Walk-ins may pay part on arrival.
         return payment.getPurpose() == PaymentPurpose.WALK_IN

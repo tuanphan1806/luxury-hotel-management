@@ -59,6 +59,25 @@ class PaymentRefundServiceTest {
     @Spy RefundLedgerCalculator ledgerCalculator = new RefundLedgerCalculator();
     @InjectMocks PaymentRefundService refundService;
 
+    @Test
+    void checkoutRevisionDistinguishesTwoUnpaidStaysAndPreservesIssuedQr() {
+        var first = refundService.checkoutFunds(31L).revision();
+        var second = refundService.checkoutFunds(32L).revision();
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, second);
+        assertEquals(first, refundService.checkoutFunds(31L).revision());
+
+        Reservation stay = new Reservation();
+        stay.setId(31L);
+        var intent = PaymentTransaction.builder().id("issued").reservation(stay)
+                .confirmedRevision(PaymentRefundService.paymentRevision(List.of(), List.of())).build();
+        assertEquals(first, refundService.revisionBeforeQr(intent));
+        org.junit.jupiter.api.Assertions.assertTrue(refundService.hasCurrentQrRevision(intent));
+        intent.setConfirmedRevision(second);
+        org.junit.jupiter.api.Assertions.assertFalse(refundService.hasCurrentQrRevision(intent));
+        intent.setConfirmedRevision(first);
+        org.junit.jupiter.api.Assertions.assertTrue(refundService.hasCurrentQrRevision(intent));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void originalMemoArrivingBetweenQueriesCannotReopenAPayout(boolean details) {

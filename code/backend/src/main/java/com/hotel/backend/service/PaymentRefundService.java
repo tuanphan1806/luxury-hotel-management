@@ -1598,7 +1598,26 @@ public class PaymentRefundService {
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     }
 
+    // Room folios keep their original ledger fingerprint. A checkout quote also
+    // identifies its stay, including when there are no payment rows yet.
+    private static String checkoutRevision(Long id, String ledger) {
+        return java.util.UUID.nameUUIDFromBytes(("checkout:" + id + ":" + ledger)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
     String revisionBeforeQr(PaymentTransaction intent) {
+        return checkoutRevision(intent.getReservation().getId(), ledgerBeforeQr(intent));
+    }
+
+    boolean hasCurrentQrRevision(PaymentTransaction intent) {
+        String before = ledgerBeforeQr(intent);
+        // Only an already persisted QR can carry the pre-upgrade fingerprint.
+        // A new confirmation must always present a reservation-bound quote.
+        return before.equals(intent.getConfirmedRevision())
+                || checkoutRevision(intent.getReservation().getId(), before).equals(intent.getConfirmedRevision());
+    }
+
+    private String ledgerBeforeQr(PaymentTransaction intent) {
         Long id = intent.getReservation().getId();
         var previous = transactionRepository.findByReservationId(id).stream()
                 .filter(row -> !intent.getId().equals(row.getId())).toList();
@@ -1631,7 +1650,8 @@ public class PaymentRefundService {
                         .mapToLong(r -> value(r.getAmount())).sum());
         return new CheckoutFunds(getNetPaidAmount(payments, refunds),
                 ledgerCalculator.getOutstandingReservedRefundAmount(refunds, RESERVED_STATUSES),
-                uncovered(payments, refunds), paymentRevision(payments, refunds), pending, mismatch);
+                uncovered(payments, refunds), checkoutRevision(reservationId, paymentRevision(payments, refunds)),
+                pending, mismatch);
     }
 
     public long getNetPaidAmount(

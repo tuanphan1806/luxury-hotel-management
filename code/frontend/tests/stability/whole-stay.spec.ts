@@ -72,6 +72,37 @@ for (const method of [cash, qr]) {
   });
 }
 
+test('whole-stay confirmation belongs to one stay and survives a lost response', async ({ request }) => {
+  const first = await checkIn(request);
+  const other = await checkIn(request);
+  const quote = await first.balance();
+  const otherQuote = await other.balance();
+  expect(otherQuote.reservationVersion).toBe(quote.reservationVersion);
+  expect(otherQuote.requiredAmount).toBe(quote.requiredAmount);
+  for (const method of [cash, qr]) {
+    const stale = { ...first.command(quote, 450000, method), bookingId: other.reservation.id };
+    expect((await other.post(method, stale)).status()).toBe(400);
+    await activeStay(other, 0, 900000);
+    expect(await other.balance()).toMatchObject({ paymentPending: false, status: 'MISMATCH' });
+  }
+  expect(otherQuote.paymentRevision).not.toBe(quote.paymentRevision);
+  const data = first.command(quote, 450000);
+  const key = randomUUID();
+  await first.post(cash, data, key); // Caller loses the response after commit.
+  await activeStay(first, 450000, 450000);
+  expect((await first.balance()).paymentRevision).not.toBe(quote.paymentRevision);
+  const original = await qaData<Payment>(await first.post(cash, data, key));
+  expect(original.acceptedAmount).toBe(450000);
+  await first.fee(50000);
+  expect(await qaData(await first.post(cash, data, key))).toMatchObject({
+    transactionId: original.transactionId, acceptedAmount: 450000,
+  });
+  expect((await first.post(cash, { ...data, expectedAmount: 1 }, key)).status()).toBe(409);
+  expect((await first.post(cash, data)).status()).toBe(400);
+  await activeStay(first, 450000, 500000);
+  await activeStay(other, 0, 900000);
+});
+
 test('only an exact, timely receipt matches a whole-stay QR, even at one dong variance', async ({ request }) => {
   for (const [index, received] of [900000, 999999, 1000000, 1000001].entries()) {
     const s = await checkIn(request);
