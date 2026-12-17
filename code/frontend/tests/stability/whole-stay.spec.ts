@@ -926,3 +926,43 @@ for (const [mode, width] of [['split', 1440], ['single', 390], ['not-sent', 768]
     });
   });
 }
+
+for (const interrupted of [false, true]) {
+  test('R09 keep the list and payment filters in sync after cash, interrupted=' + interrupted, async ({ page, request }, info) => {
+    const s = await checkIn(request);
+    const close = await openCounter(page, request, s);
+    const amount = 427531;
+    const modal = page.getByTestId('checkout-modal');
+    const row = page.locator('tr:visible').filter({ hasText: s.reservation.reservationCode });
+    const filter = page.locator('#reservation-payment');
+    await deskButton(page, cashName).click();
+    await deskButton(page, '50%').click();
+    await page.getByLabel('Số tiền muốn thu').fill(String(amount));
+    if (interrupted) {
+      await page.route('**/api/payments/cash', async route => {
+        const posted = await qaData<Payment>(await route.fetch());
+        expect(posted).toMatchObject({ status: 'SUCCESS', acceptedAmount: amount });
+        await route.abort('connectionreset');
+      }, { times: 1 });
+      await deskButton(page, 'Xác nhận đã thu ' + vnd(amount)).click();
+      await expect(modal).toContainText('Hãy đối chiếu trước khi thu tiếp.');
+    } else {
+      await confirm(page, cash, amount);
+    }
+    await expect(modal).toContainText(vnd(amount));
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath('cash-list.png') });
+    await expect.soft(row.locator('p').filter({ hasText: 'Đã trả:' })).toContainText(vnd(amount));
+    await filter.selectOption('PARTIAL');
+    await expect.soft(row).toHaveCount(1);
+    await filter.selectOption('UNPAID');
+    await expect.soft(row).toHaveCount(0);
+    await filter.selectOption('ALL');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(row).toBeVisible();
+    await expect.soft(row).toContainText(vnd(amount));
+    await activeStay(s, amount, 900000 - amount);
+    await close(amount);
+  });
+}

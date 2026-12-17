@@ -869,6 +869,7 @@ export default function ReservationsManagement() {
   const [checkoutEscalationError, setCheckoutEscalationError] = useState("");
   const [pendingRefunds, setPendingRefunds] = useState<PendingRefund[]>([]);
   const [refundQueueLoadFailed, setRefundQueueLoadFailed] = useState(false);
+  const reservationsRequest = useRef(0);
   const refundQueueRequest = useRef(0);
   const [expandedRefundId, setExpandedRefundId] = useState<string | null>(null);
   const [refundReservationTarget, setRefundReservationTarget] = useState<ReservationItem | null>(null);
@@ -1189,14 +1190,17 @@ export default function ReservationsManagement() {
   };
 
   const loadReservations = useCallback(async (showLoading = false) => {
+    const request = ++reservationsRequest.current;
     if (showLoading) setIsLoading(true);
     try {
       const res = await cachedGet("/api/reservations");
+      if (request !== reservationsRequest.current) return;
       const data = toData<ReservationItem[]>(res);
       setReservations(Array.isArray(data) ? data : []);
       void apiClient.get("/api/reservation-operations/index").then(index => setOperations(index.data))
         .catch(() => showToast("Không tải được danh sách theo dõi hủy và khôi phục.", "error"));
     } catch (error: unknown) {
+      if (request !== reservationsRequest.current) return;
       showToast(getApiErrorMessage(error, "Không thể tải danh sách reservation"), "error");
       setReservations([]);
     } finally {
@@ -1873,7 +1877,7 @@ export default function ReservationsManagement() {
     }
   };
 
-  const openFinalPayment = useCallback(async (reservation: ReservationItem, editFee = false) => {
+  const openFinalPayment = useCallback(async (reservation: ReservationItem, editFee = false, afterTender = false) => {
     setSelectedReservation(reservation);
     setCashNotice(null);
     setCashierShiftRequired(false);
@@ -1895,7 +1899,16 @@ export default function ReservationsManagement() {
         reconciliation.requiredAmount - lateFee - additionalFee - addOnServiceAmount,
       );
       const roomCharge = reconciliation.actualRoomCharge ?? fallbackRoomCharge;
-      setSelectedReservation(toData<ReservationItem>(detailRes));
+      const detail = toData<ReservationItem>(detailRes);
+      setSelectedReservation(detail);
+      if (afterTender && detail.id === reservation.id && detail.paidAmount != null) {
+        // A lost cash response can leave both the cached list and a focus read stale.
+        invalidateGetCache("/api/reservations?");
+        reservationsRequest.current++;
+        setReservations(rows => rows.map(row => row.id === detail.id
+          ? { ...row, paidAmount: detail.paidAmount }
+          : row));
+      }
       setFinalPayment({
         reservationId: reconciliation.reservationId,
         calculatedAt: reconciliation.calculatedAt,
@@ -2046,7 +2059,7 @@ export default function ReservationsManagement() {
       }
       if (payment.status !== "SUCCESS") throw new Error("Unverified payment status");
       clearIdempotencyKey(operationScope);
-      const latest = await openFinalPayment(selectedReservation);
+      const latest = await openFinalPayment(selectedReservation, false, true);
       if (cash && !payment.replayed && payment.acceptedAmount === amount
         && latest?.acceptedAmount === finalPayment.paidAmount + amount) {
         setCashNotice({ success: true, message: "Đã ghi nhận thanh toán tiền mặt" });
@@ -2057,7 +2070,7 @@ export default function ReservationsManagement() {
       }
     } catch (error: unknown) {
       const message = getApiErrorMessage(error, "Chưa rõ kết quả. Hãy đối chiếu trước khi thu tiếp.");
-      const latest = await openFinalPayment(selectedReservation);
+      const latest = await openFinalPayment(selectedReservation, false, true);
       if (!latest) showToast(message, "error");
       else {
         if (getApiErrorCode(error) === 5090) setCashierShiftRequired(true);
