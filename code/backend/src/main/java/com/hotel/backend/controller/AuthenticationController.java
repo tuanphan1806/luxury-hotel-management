@@ -12,6 +12,7 @@ import com.hotel.backend.dto.request.UserCreationRequest;
 import com.hotel.backend.dto.request.VerifyEmailRequest;
 import com.hotel.backend.dto.response.TokenResponse;
 import com.hotel.backend.dto.response.ApiResponse;
+import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.service.AuthenticationService;
 import com.hotel.backend.service.AuthenticationUserUseCases;
 import com.hotel.backend.service.PasswordResetService;
@@ -22,6 +23,7 @@ import com.hotel.backend.config.OAuthProperties;
 import com.hotel.backend.security.ClientIpResolver;
 import static com.hotel.backend.util.SecurityTokenHasher.sha256;
 
+import io.jsonwebtoken.ExpiredJwtException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletResponse;
@@ -94,6 +96,9 @@ public class AuthenticationController {
             return ResponseEntity.ok(TokenResponse.builder().accessToken(tokens.getAccessToken()).build());
         } catch (RuntimeException exception) {
             authCookieService.clearRefreshToken(response);
+            if (exception instanceof ExpiredJwtException) {
+                throw new InvalidDataException("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại");
+            }
             throw exception;
         }
     }

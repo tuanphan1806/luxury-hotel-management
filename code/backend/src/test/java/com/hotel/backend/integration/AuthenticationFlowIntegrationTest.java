@@ -2,9 +2,12 @@ package com.hotel.backend.integration;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hotel.backend.constant.TokenType;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.service.EmailService;
+import com.hotel.backend.service.JwtService;
+import io.jsonwebtoken.Jwts;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,9 +18,12 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.Date;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -31,6 +37,7 @@ class AuthenticationFlowIntegrationTest {
     @Autowired MockMvc mockMvc;
     @Autowired ObjectMapper objectMapper;
     @Autowired UserRepository userRepository;
+    @Autowired JwtService jwtService;
 
     @MockitoBean
     EmailService emailService;
@@ -160,6 +167,35 @@ class AuthenticationFlowIntegrationTest {
         mockMvc.perform(post("/auth/refresh-token").cookie(rotatedRefreshCookie))
                 .andExpect(status().isUnauthorized())
                 .andExpect(cookie().maxAge("refreshToken", 0));
+    }
+
+    @Test
+    void expiredRefreshCookieRequiresANewLoginAndClearsTheCookie() throws Exception {
+        RegisteredAccount account = registerPendingAccount();
+        var user = userRepository.findByUsernameIgnoreCase(account.username()).orElseThrow();
+        user.setStatus(UserStatus.ACTIVE);
+        user.setEmailVerified(true);
+        userRepository.saveAndFlush(user);
+
+        var login = mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loginBody(account.email(), account.password())))
+                .andExpect(status().isOk())
+                .andReturn();
+        Cookie refresh = login.getResponse().getCookie("refreshToken");
+        assertThat(refresh).isNotNull();
+        var expires = jwtService.extractExpiration(refresh.getValue(), TokenType.REFRESH_TOKEN);
+
+        // The browser sent the cookie just before expiration. Only advance the parser clock.
+        var parser = Jwts.parser().clock(() -> new Date(expires.getTime() + 1));
+        try (var jwt = mockStatic(Jwts.class, CALLS_REAL_METHODS)) {
+            jwt.when(Jwts::parser).thenReturn(parser);
+            mockMvc.perform(post("/auth/refresh-token").cookie(refresh))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(cookie().maxAge("refreshToken", 0))
+                    .andExpect(jsonPath("$.accessToken").doesNotExist())
+                    .andExpect(jsonPath("$.refreshToken").doesNotExist());
+        }
     }
 
     @Test
