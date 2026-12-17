@@ -42,6 +42,8 @@ public class CheckoutReconciliationResponse {
     private boolean qrMismatch;
     private boolean roomFolioInProgress;
     private boolean refundPending;
+    private String outdatedCheckoutRefundId;
+    private boolean checkoutPayoutNeedsReview;
     private CheckoutReconciliationStatus status;
     private List<String> blockingReasons;
 }

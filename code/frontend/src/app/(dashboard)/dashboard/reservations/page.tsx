@@ -183,6 +183,8 @@ interface FinalPayment {
   reservationVersion?: number;
   pendingWholeStayAmount?: number;
   qrMismatch?: boolean;
+  outdatedCheckoutRefundId?: string;
+  checkoutPayoutNeedsReview?: boolean;
   calculatedAt?: string;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
   totalAmount: number;
@@ -268,6 +270,8 @@ interface CheckoutReconciliationApi {
   reservationVersion?: number;
   pendingWholeStayAmount?: number;
   qrMismatch?: boolean;
+  outdatedCheckoutRefundId?: string;
+  checkoutPayoutNeedsReview?: boolean;
   calculatedAt?: string;
   requiredAmount: number;
   acceptedAmount: number;
@@ -1899,6 +1903,8 @@ export default function ReservationsManagement() {
         reservationVersion: reconciliation.reservationVersion,
         pendingWholeStayAmount: reconciliation.pendingWholeStayAmount,
         qrMismatch: reconciliation.qrMismatch,
+        outdatedCheckoutRefundId: reconciliation.outdatedCheckoutRefundId,
+        checkoutPayoutNeedsReview: reconciliation.checkoutPayoutNeedsReview,
         pricingVersion: reconciliation.pricingVersion,
         totalAmount: reconciliation.requiredAmount,
         roomCharge,
@@ -2169,6 +2175,25 @@ export default function ReservationsManagement() {
     } catch (error: unknown) {
       setCheckoutEscalationError(getApiErrorMessage(error, "Không thể gửi yêu cầu ADMIN đối soát"));
     } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const withdrawOutdatedProposal = async () => {
+    const id = finalPayment?.outdatedCheckoutRefundId;
+    if (!id || !selectedReservation || selectedReservation.id !== finalPayment?.reservationId || isActionLoading) return;
+    const scope = "checkout-review:" + id;
+    setIsActionLoading(true);
+    try {
+      await apiClient.patch("/api/payments/refunds/" + id + "/cancel", {
+        reason: "Tính lại khoản chưa chi do chi phí lưu trú đã thay đổi", recheckCheckout: true,
+      }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
+      clearIdempotencyKey(scope);
+      await loadReservations();
+    } catch (error: unknown) {
+      showToast(getApiErrorMessage(error, "Hãy kiểm tra lại khoản hoàn trước khi tiếp tục."), "error");
+    } finally {
+      await openFinalPayment(selectedReservation);
       setIsActionLoading(false);
     }
   };
@@ -3966,6 +3991,21 @@ export default function ReservationsManagement() {
               <div className="space-y-4">
                 {finalPayment.refundPending ? (
                   <div className="rounded-xl border border-amber-300 bg-amber-50 p-5 text-amber-950">
+                    {finalPayment.checkoutPayoutNeedsReview && (
+                      <p className="mb-3 font-bold">{localize(
+                        "Chi phí đã thay đổi khi đang hoàn tiền. Không chi thêm. Hãy xác minh kết quả khoản đang xử lý.",
+                        "Charges changed during the payout. Check its outcome before paying again.")}</p>
+                    )}
+                    {finalPayment.outdatedCheckoutRefundId && (
+                      <div className="mb-3">
+                        <p className="font-bold">{localize("Chi phí đã thay đổi. Không chi theo đề nghị cũ.",
+                          "Charges changed. Do not pay the previous amount.")}</p>
+                        <button type="button" disabled={isActionLoading} onClick={withdrawOutdatedProposal}
+                          className="mt-2 min-h-11 rounded-lg border border-amber-700 bg-white px-3 text-sm font-bold">
+                          {localize("Hủy đề nghị chưa chi và tính lại", "Withdraw unpaid request and recalculate")}
+                        </button>
+                      </div>
+                    )}
                     {finalPayment.qrMismatch && <p className="mb-2 text-sm font-bold">{localize(
                       "Chờ đối soát · Tiền đã nhận chưa khớp lệnh QR.", "Reconciliation pending · The receipt does not match the QR order.")}</p>}
                     {finalPayment.reservedRefundAmount > 0 && <p className="font-bold">{localize("Đang chờ hoàn tiền", "Refund pending")} · {formatVND(finalPayment.reservedRefundAmount)}</p>}

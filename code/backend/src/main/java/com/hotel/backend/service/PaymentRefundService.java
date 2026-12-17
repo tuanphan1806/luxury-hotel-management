@@ -137,6 +137,7 @@ public class PaymentRefundService {
     private final RefundLedgerCalculator ledgerCalculator;
     private final CashierShiftService cashierShiftService;
     private final FinancialJournalService financialJournalService;
+    private final org.springframework.beans.factory.ObjectProvider<CheckoutProjectionPort> checkoutProjection;
 
     @Value("${app.refund.cancellation-policy-code:CURRENT_CANCELLATION_POLICY}")
     private String cancellationPolicyCode;
@@ -673,6 +674,11 @@ public class PaymentRefundService {
         }
         if (refund.isRecipientContactPaused()) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Khoản còn phải hoàn đang tạm đóng. Hãy mở Hồ sơ hủy để tiếp tục xử lý.");
+        boolean recheck = Boolean.TRUE.equals(request.getRecheckCheckout());
+        if (recheck && (!checkoutAmountChanged(refund) || !canWithdrawProposal(refund))) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Khoản hoàn đã thay đổi. Hãy đối soát lại trước khi tiếp tục.");
+        }
         if (refund.getPayoutStartedAt() != null || requiresBankReconciliation(refund)
                 || ((refund.getStatus() == RefundStatus.MANUAL_REVIEW || refund.getStatus() == RefundStatus.FAILED)
                     && refund.getNoPayoutVerifiedAt() == null)
@@ -680,7 +686,7 @@ public class PaymentRefundService {
                 || refund.getStatus() == RefundStatus.SUCCEEDED
                 || refund.getStatus() == RefundStatus.PROCESSING
                 || (refund.getStatus() == RefundStatus.REQUESTED
-                && refund.getChannel() != RefundChannel.CASH_AT_COUNTER)) {
+                && refund.getChannel() != RefundChannel.CASH_AT_COUNTER && !recheck)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Refund đã gửi hoặc đang xử lý; cần đối soát thay vì hủy cục bộ");
         }
@@ -829,6 +835,55 @@ public class PaymentRefundService {
         return result;
     }
 
+    // The ledger already deducts outstanding proposals. If it no longer covers
+    // the current stay, the proposal cannot authorize another handover.
+    private boolean checkoutProposal(PaymentRefund refund) {
+        return refund.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION
+                && refund.getReservation() != null
+                && refund.getReservation().getStatus() == ReservationStatus.CHECKED_IN
+                && RESERVED_STATUSES.contains(refund.getStatus()) && refund.getStatus() != RefundStatus.SUCCEEDED
+                && !refund.isVoidedByRestoration();
+    }
+
+    private boolean checkoutAmountChanged(PaymentRefund refund) {
+        if (!checkoutProposal(refund)) return false;
+        Long id = refund.getReservation().getId();
+        return getNetPaidAmount(id) < checkoutProjection.getObject().getProjectedCheckoutTotal(id);
+    }
+
+    private boolean canWithdrawProposal(PaymentRefund refund) {
+        return checkoutProposal(refund)
+                && (refund.getStatus() == RefundStatus.REQUESTED || refund.getStatus() == RefundStatus.READY_FOR_MANUAL_TRANSFER
+                    || refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
+                    || refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
+                && refund.getPayoutStartedAt() == null && !refund.isPayoutReconciliationRequired()
+                && refund.getCashClaimUserId() == null && refund.getBankPayoutUserId() == null
+                && !refund.isManualFallbackOpen() && !refund.isRecipientContactPaused()
+                && refund.getCompletionProviderEvent() == null && refund.getProviderRefundTxnId() == null
+                && refund.getManualTransferredAt() == null && refund.getManualTransferredAtUtc() == null
+                && refund.getActualRefundAmount() == null && refund.getProofAsset() == null
+                && !hasOutgoingEvidence(refund);
+    }
+
+    public record CheckoutReview(String proposalId, boolean inProgress) {}
+
+    public CheckoutReview checkoutReview(Long reservationId) {
+        var active = refundRepository.findByReservationId(reservationId).stream()
+                .filter(this::checkoutProposal).toList();
+        if (active.isEmpty()) return new CheckoutReview(null, false);
+        // Leave the entire batch in place until any started payout has been reconciled.
+        if (active.stream().anyMatch(row -> !canWithdrawProposal(row))) return new CheckoutReview(null, true);
+        return new CheckoutReview(active.get(0).getId(), false);
+    }
+
+    private void requireCurrentCheckoutAmount(PaymentRefund refund) {
+        if (checkoutAmountChanged(refund)) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, refund.getPayoutStartedAt() == null
+                    ? "Chi phí đã thay đổi. Hãy mở Đối soát và trả phòng để tính lại khoản hoàn trước khi chi."
+                    : "Chi phí đã thay đổi. Không chi thêm. Hãy đối chiếu kết quả giao tiền trước khi tiếp tục.");
+        }
+    }
+
     @Transactional
     public ManualRefundDetailsResponse beginBankPayout(String refundId, Long version, User requestedBy) {
         lockRefundAggregate(refundId);
@@ -840,6 +895,7 @@ public class PaymentRefundService {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không còn sẵn sàng để mở QR chuyển khoản");
         }
         User actor = cashierShiftService.lockCashOperator(requestedBy);
+        requireCurrentCheckoutAmount(refund);
         if (refund.getPayoutStartedAt() == null) {
             if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Tài khoản hoặc khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
@@ -880,6 +936,7 @@ public class PaymentRefundService {
                 || refund.getActualRefundAmount() != null || refund.getManualTransferredAtUtc() != null)
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không sẵn sàng giao tiền mặt");
         user = cashierShiftService.lockCashOperator(user);
+        requireCurrentCheckoutAmount(refund);
         checkRefundCapacity(refund);
         if (refund.getPayoutStartedAt() != null) {
             if (!user.getId().equals(refund.getCashClaimUserId()))
@@ -977,7 +1034,8 @@ public class PaymentRefundService {
         boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
                 && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
-        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold;
+        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold
+                || checkoutAmountChanged(refund);
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
                 .refundId(refund.getId())

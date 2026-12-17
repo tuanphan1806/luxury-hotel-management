@@ -117,6 +117,34 @@ test('whole-stay confirmation rechecks the proposed refund after a fee change', 
   expect(await s.balance()).toMatchObject({ refundPending: true, reservedRefundAmount: 50000 });
 });
 
+test('whole-stay confirmation rechecks a cash handover when charges change', async ({ request, page }) => {
+  const s = await checkIn(request);
+  await qaData(await s.post(cash, s.command(await s.balance(), 1000000)));
+  await qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
+  const pending = (await s.read<Refund[]>('/api/payments/refunds/pending'))
+    .filter(row => row.bookingId === s.reservation.id);
+  expect(pending).toHaveLength(1);
+  const refund = pending[0];
+  await s.fee(50000);
+  const begin = '/api/reservation-operations/refunds/' + refund.refundId + '/begin-cash';
+  expect((await s.post(begin, { version: refund.refundVersion })).status()).toBe(409);
+  await openDesk(page, s.url);
+  await deskButton(page, 'Đối soát & trả phòng').click();
+  await deskButton(page, 'Hủy đề nghị chưa chi và tính lại').click();
+  await expect(page.getByTestId('checkout-modal')).toContainText('50.000 ₫');
+  await activeStay(s, 1000000, -50000);
+  await qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
+  const [next] = (await s.read<Refund[]>('/api/payments/refunds/pending'))
+    .filter(row => row.bookingId === s.reservation.id);
+  expect(next.refundId).not.toBe(refund.refundId);
+  expect(next.amount).toBe(50000);
+  const claimed = await s.begin(next);
+  await s.fee(100000);
+  expect((await s.post('/api/reservation-operations/refunds/' + next.refundId + '/begin-cash',
+    { version: claimed.refundVersion })).status()).toBe(409);
+  expect(await s.balance()).toMatchObject({ reservedRefundAmount: 50000, checkoutPayoutNeedsReview: true });
+});
+
 test('only an exact, timely receipt matches a whole-stay QR, even at one dong variance', async ({ request }) => {
   for (const [index, received] of [900000, 999999, 1000000, 1000001].entries()) {
     const s = await checkIn(request);
