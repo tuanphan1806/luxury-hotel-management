@@ -5,7 +5,8 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { apiClient, authSession } from "@/lib/api";
+import { apiClient, getApiErrorStatus, verifyProfile } from "@/lib/api";
+import SessionCheckError from "@/components/auth/SessionCheckError";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import RefundRecipientForm, {
@@ -158,6 +159,7 @@ const getApiErrorMessage = (error: unknown, fallback: string) =>
 export default function MyBookingsPage() {
   const { locale, localeTag, localize } = useLanguage();
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [profileUnavailable, setProfileUnavailable] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [myReviews, setMyReviews] = useState<MyReview[]>([]);
@@ -206,8 +208,11 @@ export default function MyBookingsPage() {
     try {
       // Access token nằm trong memory và refresh token là cookie HttpOnly,
       // do đó phải khôi phục phiên qua backend thay vì đọc cookie cũ.
-      const currentUser = await authSession.getCurrentUser(false);
-      if (!currentUser) {
+      try {
+        await verifyProfile();
+        setProfileUnavailable(false);
+      } catch (error) {
+        setProfileUnavailable(getApiErrorStatus(error) !== 401);
         setIsAuthenticated(false);
         setBookings([]);
         return;
@@ -615,6 +620,10 @@ export default function MyBookingsPage() {
         {isLoading ? (
           <div className="flex justify-center items-center py-20">
             <div className="w-10 h-10 border-4 border-primary-navy border-t-accent-gold rounded-full animate-spin"></div>
+          </div>
+        ) : profileUnavailable ? (
+          <div className="flex justify-center p-6">
+            <SessionCheckError retry={() => window.location.reload()} />
           </div>
         ) : !isAuthenticated ? (
           <div className="bg-white border border-[#0F2A43]/10 rounded-[2rem] p-12 text-center space-y-5 shadow-sm">
