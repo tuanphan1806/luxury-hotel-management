@@ -264,7 +264,7 @@ async function openCounter(page: Page, request: APIRequestContext, s: Stay) {
   };
 }
 
-async function reopen(page: Page, s: Stay) {
+async function reopen(page: Page, s: Pick<Stay, 'url'>) {
   // Reload a settled document. Navigating twice while a refresh token is rotating
   // aborts the first response and tests session interruption instead of persistence.
   if (!page.url().endsWith(s.url)) {
@@ -276,7 +276,7 @@ async function reopen(page: Page, s: Stay) {
   await expect(page.getByTestId('checkout-modal')).toBeVisible();
 }
 
-async function activeStay(s: Stay, paid: number, due: number) {
+async function activeStay(s: Pick<Stay, 'read' | 'path' | 'balance'>, paid: number, due: number) {
   expect(await s.read(s.path)).toMatchObject({ status: 'CHECKED_IN' });
   expect(await s.balance()).toMatchObject({ acceptedAmount: paid, outstandingAmount: Math.max(0, due),
     deltaAmount: -due || 0, refundPending: false, reservedRefundAmount: 0 });
@@ -463,6 +463,8 @@ for (const method of [cash, qr]) {
       if (method === qr) await settleThroughSignedWebhook(request, payment, 5100 + index);
       await activeStay(s, 1000000, -100000);
       await openDesk(page, s.url);
+      // Finish the first authenticated dashboard load before exercising reload.
+      await expect(deskButton(page, 'Đối soát & trả phòng')).toBeVisible();
       await reopen(page, s);
       const modal = page.getByTestId('checkout-modal');
       await expect(modal).toContainText('Khách đã trả trước dư');
@@ -562,5 +564,110 @@ for (const received of [999999, 1000001]) {
     await expect(page.getByText(received < 1000000 ? 'Chuyển thiếu 1 ₫' : 'Chuyển dư 1 ₫')).toBeVisible();
     await expect(page.getByText(vnd(received), { exact: true }).first()).toBeVisible();
     await expect(page.getByText('Thanh toán thành công', { exact: true })).toHaveCount(0);
+  });
+}
+
+test('D01 mixed tenders after deposit include breakfast once and only close on request', async ({ request, page }, info) => {
+  test.setTimeout(155000);
+  const admin = await desk(request);
+  const guest = await desk(request, 'customer1');
+  const [room] = await admin.rooms();
+  const localTime = (minutes: number) => new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).format(Date.now() + minutes * 60000).replace(' ', 'T');
+  const dates = { checkIn: localTime(25), checkOut: localTime(145), guestCount: 1 };
+  const rooms = [{ roomTypeId: room.roomTypeId, quantity: 1, lineGuestCount: 1 }];
+  const quote = await qaData<{ quoteId: string; quoteHash: string }>(
+    await guest.post('/api/pricing/quote', { ...dates, rooms }));
+  const stay = await qaData<QaStay & { requiredInitialPayment: number; totalAmount: number }>(
+    await guest.post('/api/reservations', { ...dates, roomTypes: rooms, paymentPlan: 'DEPOSIT_50',
+      quoteId: quote.quoteId, quoteHash: quote.quoteHash }));
+  const path = '/api/reservations/' + stay.id;
+  const checkout = '/api/reservations/check-out/' + stay.id;
+  const deposit = await qaData<Qr>(await guest.post(qr, { bookingId: stay.id, provider: 'SEPAY', purpose: 'DEPOSIT' }));
+  const paid = deposit.expectedAmount;
+  expect(paid).toBe(stay.requiredInitialPayment);
+  expect(paid * 2).toBe(stay.totalAmount);
+  await settleThroughSignedWebhook(request, deposit, 6420);
+  await qaData(await admin.patch('/api/reservations/confirm/' + stay.id, {}));
+  const confirmed = await admin.read<{ rooms: { id: number }[] }>(path);
+  expect(confirmed.rooms).toHaveLength(1);
+  await qaData(await admin.patch('/api/reservations/check-in/' + stay.id, [{
+    reservationRoomId: confirmed.rooms[0].id, roomId: room.id, guests: [walkInBody([room], 'QA Deposit').customer],
+  }]));
+  const balance = () => admin.read<Quote>(path + '/checkout-reconciliation');
+  const fee = 800000 + paid - (await balance()).requiredAmount;
+  expect(fee).toBeGreaterThan(0);
+  await qaData(await admin.patch(checkout + '/additional-fee', {
+    additionalFee: fee, reasonCode: 'QA_EXTRA_FEE', reason: 'Chi phí kiểm thử tiền cọc',
+  }));
+  const op = await cashier(request, admin);
+  const url = '/dashboard/reservations?reservationCode=' + stay.reservationCode;
+  const check = async (added: number, left: number) => {
+    await reopen(page, { url });
+    await activeStay({ read: admin.read, path, balance }, paid + added, left);
+    await expect(deskButton(page, 'Hoàn tất trả phòng')).toHaveCount(left === 0 ? 1 : 0);
+  };
+  await openDesk(page, url, op.user);
+  await expect(deskButton(page, 'Đối soát & trả phòng')).toBeVisible();
+  await check(0, 800000);
+  await deskButton(page, cashName).click();
+  await deskButton(page, '50%').click();
+  await confirm(page, cash, 400000);
+  await check(400000, 400000);
+  await deskButton(page, qrName).click();
+  await page.getByLabel('Số tiền muốn thu').fill('150000');
+  const order = await confirm(page, qr, 150000);
+  expect(await balance()).toMatchObject({ acceptedAmount: paid + 400000, outstandingAmount: 400000 });
+  await page.reload();
+  await expect(page.getByRole('img', { name: /Mã QR thanh toán/ })).toBeAttached();
+  await settleThroughSignedWebhook(request, order, 6421);
+  await page.waitForURL(/dashboard\/reservations/);
+  await check(550000, 250000);
+  await deskButton(page, cashName).click();
+  await deskButton(page, '100%').click();
+  await confirm(page, cash, 250000);
+  await check(800000, 0);
+  const services = await admin.read<{ id: number; code: string }[]>('/api/add-on-services?flow=IN_STAY');
+  const serviceId = services.find(item => item.code === 'IN_ROOM_BREAKFAST')!.id;
+  const row = await qaData<{ id: number }>(await admin.post(path + '/services', { serviceId, quantity: 1 }));
+  for (const status of ['CONFIRMED', 'FULFILLED']) {
+    await qaData(await admin.patch(path + '/services/' + row.id + '/status', { status }));
+  }
+  await check(800000, 50000);
+  await page.screenshot({ path: info.outputPath('breakfast.png') });
+  await deskButton(page, cashName).click();
+  await confirm(page, cash, 50000);
+  await check(850000, 0);
+  const result = page.waitForResponse(r => r.url().endsWith(checkout) && r.request().method() === 'PATCH');
+  await deskButton(page, 'Hoàn tất trả phòng').click();
+  expect((await result).status()).toBe(200);
+  const invoice = await admin.read<Invoice>(path + '/invoice');
+  expect(invoice).toMatchObject({ totalAmount: paid + 850000, grossPaidAmount: paid + 850000,
+    completedRefundAmount: 0, netPaidAmount: paid + 850000, balanceAmount: 0 });
+  expect(await admin.read(path + '/invoice')).toEqual(invoice);
+  const renewed = await desk(request, op.user.username, op.user.password);
+  await op.close(renewed.token);
+  expect(await admin.read('/api/accounting/cashier-shifts/' + op.close.shiftId)).toMatchObject({ expectedCashAmount: 700000 });
+});
+
+for (const method of [cash, qr]) {
+  test('X01 one dong on either side of credit and a fee reduction ' + method, async ({ request, page }) => {
+    const s = await checkIn(request);
+    const receipt = await qaData<Qr>(await s.post(method, s.command(await s.balance(), 1000000, method)));
+    if (method === qr) await settleThroughSignedWebhook(request, receipt, 6510);
+    await openDesk(page, s.url);
+    await expect(deskButton(page, 'Đối soát & trả phòng')).toBeVisible();
+    for (const amount of [99999, 100000, 100001, 99999, 100000]) {
+      await s.fee(amount);
+      await reopen(page, s);
+      await activeStay(s, 1000000, amount - 100000);
+      await expect(deskButton(page, 'Hoàn tất trả phòng')).toHaveCount(amount === 100000 ? 1 : 0);
+    }
+    await qaData(await s.patch(s.checkout, {}));
+    expect(await s.read(s.path + '/invoice')).toMatchObject({
+      grossPaidAmount: 1000000, totalAmount: 1000000, completedRefundAmount: 0, balanceAmount: 0,
+    });
   });
 }
