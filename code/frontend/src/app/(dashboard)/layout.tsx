@@ -128,8 +128,11 @@ export default function DashboardLayout({
         if (active) setAccessChecked(true);
       } catch (error) {
         if (!active) return;
-        if (error instanceof OperatorChangedError || getApiErrorStatus(error) === 401) {
+        if (error instanceof OperatorChangedError) {
           router.replace("/login");
+        } else if (getApiErrorStatus(error) === 401) {
+          const path = window.location.pathname;
+          router.replace(path === "/dashboard" ? "/login" : "/login?returnTo=" + encodeURIComponent(path));
         } else {
           setCheckFailed(true);
         }
