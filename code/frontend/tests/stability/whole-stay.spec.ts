@@ -175,6 +175,22 @@ test('only an exact, timely receipt matches a whole-stay QR, even at one dong va
   }
 });
 
+test('only an exact receipt clears the QR notice, separate from in-stay credit', async ({ request, page }) => {
+  const s = await checkIn(request);
+  const order = await qaData<Qr>(await s.post(qr, s.command(await s.balance(), 1000000, qr)));
+  await settleThroughSignedWebhook(request, order, 4951, 1000001);
+  await openDesk(page, s.url);
+  await deskButton(page, 'Đối soát & trả phòng').click();
+  const modal = page.getByTestId('checkout-modal');
+  await expect(modal).toContainText('Chờ đối soát');
+  await expect(modal.locator('dl').filter({ hasText: 'Khách đã trả trước dư' })).toContainText('100.000 ₫');
+  await expect(modal.getByText(/Đang chờ hoàn tiền ·/)).toContainText('1 ₫');
+  await expect(modal).not.toContainText('Cần hoàn lại 100.000');
+  await expect(deskButton(page, 'Xử lý hoàn tiền')).toHaveCount(0);
+  await expect(deskButton(page, 'Hoàn tất trả phòng')).toHaveCount(0);
+  expect(await s.balance()).toMatchObject({ acceptedAmount: 1000000, reservedRefundAmount: 1, deltaAmount: 100000 });
+});
+
 test('late credit after cancelling a custom QR cannot settle a new cash order', async ({ request }) => {
   const s = await checkIn(request);
   const b = await s.balance();

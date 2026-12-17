@@ -1925,7 +1925,7 @@ export default function ReservationsManagement() {
         fullyPaid: reconciliation.status === "MATCHED",
         reconciliationStatus: reconciliation.status,
         blockingReasons: (reconciliation.blockingReasons || []).filter(reason =>
-          !/^Còn thừa \d+ VND cần hoàn$/.test(reason) || reconciliation.refundPending),
+          !/^Còn thừa \d+ VND cần hoàn$/.test(reason) || (reconciliation.refundPending && !reconciliation.qrMismatch)),
         reservedRefundAmount: reconciliation.reservedRefundAmount || 0,
         uncoveredRefundAmount: reconciliation.uncoveredRefundAmount || 0,
         paymentPending: reconciliation.paymentPending,
@@ -4008,6 +4008,22 @@ export default function ReservationsManagement() {
                     )}
                     {finalPayment.qrMismatch && <p className="mb-2 text-sm font-bold">{localize(
                       "Chờ đối soát · Tiền đã nhận chưa khớp lệnh QR.", "Reconciliation pending · The receipt does not match the QR order.")}</p>}
+                    {finalPayment.qrMismatch && finalPayment.paidAmount > finalPayment.totalAmount && (
+                      <dl className="mb-3 space-y-1 text-sm tabular-nums">
+                        <div className="flex flex-wrap justify-between gap-x-2">
+                          <dt>{localize("Đã cấn vào chi phí", "Applied to charges")}</dt>
+                          <dd className="font-bold">{formatVND(finalPayment.totalAmount)}</dd>
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-x-2">
+                          <dt>{localize("Khách đã trả trước dư", "Guest credit")}</dt>
+                          <dd className="font-bold">{formatVND(finalPayment.paidAmount - finalPayment.totalAmount)}</dd>
+                        </div>
+                        <div className="pt-1"><dt className="sr-only">{localize("Lưu ý", "Note")}</dt>
+                          <dd>{localize("Khoản trả trước vẫn nằm trên đơn và được trừ vào chi phí phát sinh.",
+                            "The credit remains on this stay for additional charges.")}</dd>
+                        </div>
+                      </dl>
+                    )}
                     {finalPayment.reservedRefundAmount > 0 && <p className="font-bold">{localize("Đang chờ hoàn tiền", "Refund pending")} · {formatVND(finalPayment.reservedRefundAmount)}</p>}
                     {finalPayment.uncoveredRefundAmount > 0 && <p className="font-bold">{localize("Cần lập lại khoản hoàn", "Refund needs reissuing")} · {formatVND(finalPayment.uncoveredRefundAmount)}</p>}
                     <p className="mt-2 text-sm">{localize("Tạm dừng thu thêm. Hãy xử lý khoản hoàn và kiểm tra lại số dư trước khi trả phòng.", "Collection is paused. Resolve the refund and recheck the balance before checkout.")}</p>
@@ -4063,7 +4079,7 @@ export default function ReservationsManagement() {
                       {localize("Mở phiếu đang xử lý", "Open active room folio")}
                     </button>
                   </div>}
-                  {(finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Khi trả phòng · Cần hoàn lại", "Refund at checkout")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Chỉ xử lý khoản dư khi khách thực sự trả phòng.", "Settle the remaining credit when the guest checks out.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
+                  {!(finalPayment.qrMismatch && finalPayment.reservedRefundAmount > 0) && (finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Khi trả phòng · Cần hoàn lại", "Refund at checkout")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Chỉ xử lý khoản dư khi khách thực sự trả phòng.", "Settle the remaining credit when the guest checks out.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
                   {finalPayment.paymentPending && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm font-bold text-sky-900">{localize("Giao dịch đang chờ xác nhận", "Payment is pending")}</p><p className="mt-1 text-xs leading-5 text-sky-800">{localize("Hãy chờ hệ thống xác nhận hoặc kiểm tra giao dịch SePay trước khi thu tiếp.", "Wait for confirmation or check the pending SePay transaction before collecting again.")}</p></div>}
                   <div className="rounded-xl border border-orange-200 bg-orange-50/60 p-4">
                     <p className="text-sm font-bold text-orange-900">
