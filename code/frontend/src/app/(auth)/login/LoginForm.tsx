@@ -4,7 +4,7 @@ import { browserLocal } from '@/lib/browser-storage';
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { apiClient, authSession, withSessionLock, verifyProfile, OperatorChangedError, getApiErrorMessage, getApiErrorStatus } from '@/lib/api';
+import { apiClient, authSession, withSessionLock, verifyProfile, OperatorChangedError, watchAccountChange, getApiErrorMessage, getApiErrorStatus } from '@/lib/api';
 import {
   PLACEHOLDER_EMAIL,
   LABEL_PASSWORD,
@@ -48,6 +48,16 @@ export default function LoginForm() {
       setVerificationResult(result);
     }
   }, []);
+
+  useEffect(() => {
+    if (!isLoading && !verificationFailed) return;
+    return watchAccountChange(() => {
+      setVerificationFailed(false);
+      setEmail('');
+      setPassword('');
+      setError(localize("Phiên đã thay đổi. Vui lòng đăng nhập lại.", "Session changed. Please sign in again."));
+    });
+  }, [isLoading, verificationFailed, localize]);
 
   const completeSignIn = async () => {
     try {
