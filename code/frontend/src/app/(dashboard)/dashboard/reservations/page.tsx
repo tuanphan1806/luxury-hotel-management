@@ -2183,6 +2183,7 @@ export default function ReservationsManagement() {
     const id = finalPayment?.outdatedCheckoutRefundId;
     if (!id || !selectedReservation || selectedReservation.id !== finalPayment?.reservationId || isActionLoading) return;
     const scope = "checkout-review:" + id;
+    let warning: string | undefined;
     setIsActionLoading(true);
     try {
       await apiClient.patch("/api/payments/refunds/" + id + "/cancel", {
@@ -2191,9 +2192,10 @@ export default function ReservationsManagement() {
       clearIdempotencyKey(scope);
       await loadReservations();
     } catch (error: unknown) {
-      showToast(getApiErrorMessage(error, "Hãy kiểm tra lại khoản hoàn trước khi tiếp tục."), "error");
+      warning = getApiErrorMessage(error, "Hãy kiểm tra lại khoản hoàn trước khi tiếp tục.");
     } finally {
-      await openFinalPayment(selectedReservation);
+      const updated = await openFinalPayment(selectedReservation);
+      if (updated && warning) setCashNotice({ message: warning });
       setIsActionLoading(false);
     }
   };
@@ -2243,7 +2245,10 @@ export default function ReservationsManagement() {
       if (isRecord(error) && isRecord(error.response) && error.response.status === 409) {
         clearIdempotencyKey(operationScope);
         setRefundMethodTarget(null);
-        await openFinalPayment(selectedReservation);
+        if (await openFinalPayment(selectedReservation)) {
+          setCashNotice({ message: getApiErrorMessage(error, "Hãy xem lại đối soát trước khi yêu cầu hoàn tiền.") });
+        }
+        return;
       }
       showToast(getApiErrorMessage(error, "Không thể tạo yêu cầu hoàn tiền"), "error");
     } finally {

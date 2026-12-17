@@ -722,3 +722,67 @@ test('R05 record a prior cash handover after a fee change and reload without pay
   });
   await close(950000);
 });
+
+for (const width of [1440, 768, 390]) {
+  test('R06 display the changed refund inside reconciliation at ' + width, async ({ request, page }, info) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const s = await checkIn(request);
+    const close = await openCounter(page, request, s);
+    const button = (name: string) => deskButton(page, name);
+    await button(cashName).click();
+    await page.getByLabel('Số tiền muốn thu').fill('1000000');
+    await confirm(page, cash, 1000000);
+    const modal = page.getByTestId('checkout-modal');
+    await button('Xử lý hoàn tiền').click();
+    await expect(page.getByTestId('refund-method-modal')).toContainText('100.000 ₫');
+    await s.fee(50000);
+    const response = page.waitForResponse(r => r.url().endsWith(s.checkout + '/refund') && r.request().method() === 'PATCH');
+    await button('Xác nhận tạo hoàn tiền').click();
+    const rejected = await response;
+    expect(rejected.request().postDataJSON().expectedRefundAmount).toBe(100000);
+    expect(rejected.status()).toBe(409);
+    await expect(page.getByTestId('refund-method-modal')).toHaveCount(0);
+    await expect(modal.getByText('Khi trả phòng · Cần hoàn lại: 50.000 ₫', { exact: true })).toBeVisible();
+    await activeStay(s, 1000000, -50000);
+    await page.screenshot({ path: info.outputPath('review-refund-' + width + '.png') });
+    const alert = modal.getByRole('alert').filter({ hasText: 'Số tiền hoàn đã thay đổi' });
+    await expect(alert).toContainText('xác nhận số tiền mới');
+    await expect(alert).toBeInViewport({ ratio: 1 });
+    expect(await alert.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.scrollWidth <= el.clientWidth && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    })).toBe(true);
+    await button('Xử lý hoàn tiền').click();
+    await expect(page.getByTestId('refund-method-modal')).toContainText('50.000 ₫');
+    await close(1000000);
+  });
+}
+
+test('R06 show a withdrawal conflict without cancelling a valid refund', async ({ request, page }, info) => {
+  const s = await checkIn(request);
+  await qaData(await s.post(cash, s.command(await s.balance(), 1000000)));
+  await qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
+  const pending = async () => (await s.read<Refund[]>('/api/payments/refunds/pending'))
+    .filter(row => row.bookingId === s.reservation.id);
+  const [proposal] = await pending();
+  await s.fee(50000);
+  await openDesk(page, s.url);
+  await deskButton(page, 'Đối soát & trả phòng').click();
+  const withdraw = deskButton(page, 'Hủy đề nghị chưa chi và tính lại');
+  await expect(withdraw).toBeVisible();
+  // Another desk removes the surcharge before this cashier attempts to withdraw the proposal.
+  await s.fee(0);
+  const rejected = page.waitForResponse(r => r.url().endsWith('/refunds/' + proposal.refundId + '/cancel'));
+  await withdraw.click();
+  expect((await rejected).status()).toBe(409);
+  await expect(withdraw).toHaveCount(0);
+  expect((await pending()).map(row => row.refundId)).toEqual([proposal.refundId]);
+  expect(await s.balance()).toMatchObject({ refundPending: true, reservedRefundAmount: 100000 });
+  await page.screenshot({ path: info.outputPath('withdraw-conflict.png') });
+  const alert = page.getByTestId('checkout-modal').getByRole('alert');
+  await expect(alert).toContainText('Khoản hoàn đã thay đổi');
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  const payout = await s.begin((await pending())[0]);
+  expect(await qaData(await s.complete(payout))).toMatchObject({ status: 'SUCCEEDED' });
+  await activeStay(s, 900000, 0);
+});
