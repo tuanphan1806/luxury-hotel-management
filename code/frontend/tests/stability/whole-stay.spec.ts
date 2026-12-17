@@ -132,7 +132,9 @@ test('whole-stay confirmation rechecks a cash handover when charges change', asy
   await openDesk(page, s.url);
   await deskButton(page, 'Đối soát & trả phòng').click();
   await deskButton(page, 'Hủy đề nghị chưa chi và tính lại').click();
-  await expect(page.getByTestId('checkout-modal')).toContainText('50.000 ₫');
+  const modal = page.getByTestId('checkout-modal');
+  await expect(modal.getByText('Khi trả phòng · Cần hoàn lại: 50.000 ₫', { exact: true })).toBeVisible();
+  await expect(deskButton(page, 'Hủy đề nghị chưa chi và tính lại')).toHaveCount(0);
   await activeStay(s, 1000000, -50000);
   await qaData(await s.patch(s.checkout + '/refund', { refundChannel: 'CASH_AT_COUNTER' }));
   const [next] = (await s.read<Refund[]>('/api/payments/refunds/pending'))
