@@ -1459,7 +1459,8 @@ public class PaymentRefundService {
         refund.setManualFallbackOpenedBy(hasText(operator) ? operator : "admin");
         refund.setManualFallbackReason(request.getReason().trim());
         refund.setMessage("Admin đã mở xác nhận thủ công; refund vẫn chờ hoàn tất");
-        refund = refundRepository.save(refund);
+        // The return-to-QR command checks the version in this response.
+        refund = refundRepository.saveAndFlush(refund);
         auditRefund(refund, ReservationAuditAction.REFUND,
                 "Mở fallback xác nhận thủ công: " + request.getReason().trim());
         return PaymentRefundResponse.from(refund);

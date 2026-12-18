@@ -503,8 +503,12 @@ class ReservationScenarioIntegrationTest {
         var fallback = new ManualRefundFallbackOpenRequest();
         fallback.setReason("Quản trị viên đã kiểm tra giao dịch nhưng khách sạn chưa nhận được sự kiện ngân hàng");
         String refundId = refund.getId();
-        paymentRefundService.openManualFallback(refundId, fallback, admin);
+        var opened = paymentRefundService.openManualFallback(refundId, fallback, admin);
+        entityManager.flush();
         var details = paymentRefundService.getManualDetails(refundId);
+        assertEquals(details.getRefundVersion(), opened.getRefundVersion());
+        assertEquals(opened.getRefundVersion(),
+                paymentRefundService.openManualFallback(refundId, fallback, admin).getRefundVersion());
         MediaAsset proof = refundReceipt(admin);
         paymentRefundService.attachManualTransferProof(refundId, proof.getId(), admin);
         reloadPersistenceContext();
