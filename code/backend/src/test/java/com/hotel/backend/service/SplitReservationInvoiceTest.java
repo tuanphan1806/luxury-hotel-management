@@ -21,6 +21,24 @@ import static org.mockito.Mockito.*;
 
 class SplitReservationInvoiceTest {
     @Test
+    void waitingAcrossNoonRepricesOnlyTheRoomsStillOccupied() {
+        var noon = LocalDateTime.of(2026, 12, 19, 12, 0);
+        var line = ReservationRoomType.builder().roomPrice(amount(1000000)).quantity(3).build();
+        line.getRooms().add(ReservationRoom.builder().departure(RoomDeparture.builder()
+                .departedAt(noon.minusMinutes(10)).roomCharge(amount(1000000)).includedLateFee(amount(0)).build()).build());
+        var stay = Reservation.builder().checkIn(noon.minusHours(1)).actualCheckIn(noon.minusHours(1))
+                .checkOut(noon).roomTypes(Set.of(line)).totalAmount(amount(3000000)).build();
+        var prices = new LegacyRoomDeparturePricing(new PricingService(amount(10000), amount(10000)));
+        for (var at : List.of(noon.minusMinutes(5), noon)) {
+            assertEquals(amount(3000000), prices.project(stay, at).total());
+        }
+        var after = prices.project(stay, noon.plusMinutes(10));
+        assertEquals(amount(20000), after.late());
+        assertEquals(amount(3020000), after.total());
+        assertEquals(amount(10000), prices.active(stay, line, noon.plusMinutes(10)).late());
+    }
+
+    @Test
     void legacyEarlyDepartureCannotTurnADiscountIntoAnUnfundedRefund() {
         var start = LocalDateTime.of(2026, 11, 1, 9, 0);
         var line = ReservationRoomType.builder().roomPrice(amount(330000)).quantity(2).build();
