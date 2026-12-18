@@ -5,6 +5,7 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation, verifiedQaPostgres } from "../qa/require-isolation";
 import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData, type QaRoom } from "../qa/room-folio-stay";
 import { orderedQaRooms } from "../qa/fixture-rooms";
+import { openDesk } from "../stability/settlement";
 import { settleThroughSignedWebhook, deliverSignedWebhook, sePayTransactionDate } from "../qa/sepay-fixture";
 
 type Quote = {paymentRevision: string; total: number; cashDue: number};
@@ -31,12 +32,12 @@ async function desk(request: APIRequestContext, username = "admin", password = "
   };
 }
 
-async function folioStay(request: APIRequestContext, name: string, hours = 1, count = 2, paid = 0) {
+async function folioStay(request: APIRequestContext, name: string, hours = 1, count = 2, paid = 0, rate?: number) {
   const api = await desk(request);
   const available = await api.read<QaRoom[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN");
   const rooms = orderedQaRooms(available).slice(0, count);
   expect(rooms).toHaveLength(count);
-  const stay = await createFolioStay(api.post, rooms, name, paid, false, hours);
+  const stay = await createFolioStay(api.post, rooms, name, paid, rate ?? false, hours);
   const path = "/api/reservations/" + stay.id;
   const folios = path + "/room-departures";
   const options = () => api.read<Options>(folios);
@@ -160,6 +161,85 @@ for (const separate of [false, true]) test("refunded folio keeps its net allocat
   expect(bill.completedRefundAmount).toBe(50000);
   expect(bill.separatelySettledAmount).toBe(separate ? 200000 : 100000);
   expect(bill.netSeparatelySettledAmount).toBe(separate ? 150000 : 50000);
+});
+
+test("the last-room preview separates folio payment from group debt at all desk widths", async ({request, page}, info) => {
+  const d = await folioStay(request, "QA hiển thị nợ đoàn", 1, 3, 2500000, 1000000);
+  const first = [d.ids[0]];
+  await qaData(await d.api.post(d.folios, {slotIds: first, command: {...d.command(await d.quote(first)), billingMode: "GROUP"}}));
+  const remaining = (await d.options()).occupied;
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+  await page.getByRole("button", {name: "Trả từng căn", exact: true}).click();
+  const dialog = page.getByRole("dialog", {name: "Trả từng căn"});
+  for (const room of remaining) await dialog.getByRole("checkbox", {name: room.name, exact: true}).check();
+  const warning = dialog.getByRole("status").filter({hasText: "Đoàn còn thiếu"});
+  await expect(warning).toContainText("500.000");
+  await expect(dialog.getByText("Phiếu này đã đủ tiền")).toBeVisible();
+  for (const width of [1440, 768, 390]) {
+    await page.setViewportSize({width, height: width === 390 ? 844 : 960});
+    await warning.scrollIntoViewIfNeeded();
+    await expect(warning).toBeInViewport();
+    expect(await warning.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await info.attach("group-balance-" + width, {body: await page.screenshot(), contentType: "image/png"});
+  }
+  await dialog.getByRole("button", {name: "Đóng", exact: true}).click();
+  expect((await d.options()).occupied).toHaveLength(2);
+  const invoice = await d.closeAndClean();
+  expect(invoice.netPaidAmount).toBe(3000000);
+});
+
+test("a new shared fee invalidates a last-room quote without assigning the note to a room", async ({request}) => {
+  const d = await folioStay(request, "QA thay đổi phụ phí", 1, 2, 2000000, 1000000);
+  const paid = await d.quote(d.ids);
+  expect(paid.cashDue).toBe(0);
+  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
+    {additionalFee: 100000, reasonCode: "CLEANING", reason: "Phụ phí ghi chú phòng 101"}));
+  expect((await d.api.post(d.folios, {slotIds: d.ids, command: d.command(paid)})).status()).toBe(409);
+  expect((await d.options()).occupied).toHaveLength(2);
+  expect((await d.options()).collection).toBeNull();
+  const fresh = await d.quote(d.ids);
+  expect(fresh).toMatchObject({total: 2000000, cashDue: 0, remainingGroupDue: 100000});
+  const invoice = await d.closeAndClean();
+  expect(invoice.totalAmount).toBe(2100000);
+});
+
+for (const payFirst of [false, true]) test("last folio shows the remaining group debt, top up first=" + payFirst, async ({request}) => {
+  const d = await folioStay(request, "QA nợ sau trả gộp", 1, 3, 2500000, 1000000);
+  const first = [d.ids[0]];
+  const q = await d.quote(first);
+  expect(q.total).toBe(1000000);
+  await qaData(await d.api.post(d.folios, {slotIds: first, command: {...d.command(q), billingMode: "GROUP"}}));
+  const slots = d.ids.slice(1);
+  const balance = () => d.api.read<{outstandingAmount: number; paymentRevision: string}>(d.path + "/checkout-reconciliation");
+  const due = await balance();
+  expect(due.outstandingAmount).toBe(500000);
+  const open = await d.quote(slots);
+  expect(open).toMatchObject({total: 2000000, cashDue: 0, remainingGroupDue: 500000});
+  const collect = () => d.api.post("/api/payments/cash", {bookingId: d.stay.id, purpose: "FINAL_PAYMENT",
+    expectedAmount: due.outstandingAmount, paymentRevision: due.paymentRevision});
+  if (payFirst) {
+    await qaData(await collect());
+    expect((await d.options()).occupied).toHaveLength(2);
+    expect((await d.api.post(d.folios, {slotIds: slots, command: d.command(open)})).status()).toBe(409);
+  }
+  const current = await d.quote(slots);
+  expect(current).toMatchObject({cashDue: 0, remainingGroupDue: payFirst ? 0 : 500000});
+  await qaData(await d.api.post(d.folios, {slotIds: slots, command: d.command(current)}));
+  expect((await d.options()).occupied).toHaveLength(0);
+  const checkout = "/api/reservations/check-out/" + d.stay.id;
+  if (!payFirst) {
+    expect((await balance()).outstandingAmount).toBe(500000);
+    expect((await d.api.patch(checkout, {})).status()).toBe(402);
+    const after = await balance();
+    await qaData(await d.api.post("/api/payments/cash", {bookingId: d.stay.id, purpose: "FINAL_PAYMENT",
+      expectedAmount: after.outstandingAmount, paymentRevision: after.paymentRevision}));
+    await qaData(await d.api.patch(checkout, {}));
+  }
+  expect((await d.api.patch(checkout, {})).status()).toBe(400);
+  const invoice = await d.api.read<Invoice>(d.path + "/invoice");
+  expect(invoice).toMatchObject({totalAmount: 3000000, netPaidAmount: 3000000, balanceAmount: 0, separatelySettledAmount: 2000000});
+  expect(invoice.payments).toHaveLength(2);
+  await d.cleanRooms();
 });
 
 test("concurrent cash requests post once; closing a paid draft transfers its exact credit to the shared bill", async ({request}) => {

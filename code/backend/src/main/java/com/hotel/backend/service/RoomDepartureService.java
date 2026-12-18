@@ -47,7 +47,7 @@ public class RoomDepartureService {
                           String paymentRevision) {}
     public record Quote(BigDecimal roomCharge, BigDecimal extraCharge, BigDecimal serviceCharge,
                         long additionalFee, long total, long availableCredit, long minimumCredit, long maximumCredit, long cashDue,
-                        long cashCollected, long qrCollected, String paymentRevision) {}
+                        long cashCollected, long qrCollected, String paymentRevision, long remainingGroupDue) {}
 
     @Transactional(readOnly = true)
     public Options options(Long id) {
@@ -206,16 +206,21 @@ public class RoomDepartureService {
             throw invalid("Số tiền cấn trừ vượt phần khả dụng hoặc sẽ thu thừa tiền của đoàn.");
         }
         boolean last = all.stream().filter(s -> s.getStatus() == AssignStatus.CHECKED_IN).count() == selected.size();
+        long cashDue = total - credit - tendered;
+        // Grouped departures still belong to the shared bill. Only new money
+        // due on this folio can reduce the reservation's projected debt.
+        long remainingGroupDue = last ? Math.max(0, projected.longValueExact() - netPaid - cashDue) : 0;
+        String revision = funding.revision() + (tendered > 0 ? ":" + collection.id() : "");
+        if (remainingGroupDue > 0) revision += ":due:" + remainingGroupDue;
         var quote = new Quote(room, extra, service, selection.additionalFee(), total, credit, minimumCredit, maximumCredit,
-                total - credit - tendered, cashTender, qrTender,
-                funding.revision() + (tendered > 0 ? ":" + collection.id() : ""));
+                cashDue, cashTender, qrTender, revision, remainingGroupDue);
         return new Calculation(charges, services, leavingGuests, last, previouslyIssued, projected.longValueExact() - allocated, quote, collection);
     }
 
     private void checkFunding(Quote quote, String paymentRevision) {
         if (!quote.paymentRevision().equals(paymentRevision)) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
-                    "Nguồn tiền trên phiếu đã thay đổi. Hãy mở lại phiếu và kiểm tra khoản cấn trừ.");
+                    "Nguồn tiền hoặc số còn thiếu đã thay đổi. Hãy tải lại phiếu để kiểm tra.");
         }
     }
 

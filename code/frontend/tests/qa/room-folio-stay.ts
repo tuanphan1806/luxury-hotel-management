@@ -18,7 +18,7 @@ function guest(fullName: string) {
 }
 
 export async function createFolioStay(
-  post: (path: string, data: unknown) => Promise<APIResponse>, chosen: QaRoom[], name: string, paid = 0, manual = false, hours = 1,
+  post: (path: string, data: unknown) => Promise<APIResponse>, chosen: QaRoom[], name: string, paid = 0, manual: boolean | number = false, hours = 1,
 ): Promise<QaStay> {
   const path = "/api/reservations/walk-in/v2";
   const body = walkInBody(chosen, name, paid, manual, hours);
@@ -29,7 +29,7 @@ export async function createFolioStay(
   return (await qaData<{ reservation: QaStay }>(response)).reservation;
 }
 
-export function walkInBody(chosen: QaRoom[], name: string, paid = 0, manual = false, hours = 1) {
+export function walkInBody(chosen: QaRoom[], name: string, paid = 0, manual: boolean | number = false, hours = 1) {
   requireIsolation();
   const customer = guest(name);
   const checkOut = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit",
@@ -39,7 +39,9 @@ export function walkInBody(chosen: QaRoom[], name: string, paid = 0, manual = fa
     customer, checkOut, guestCount: chosen.length,
     rooms: chosen.map((room, i) => ({ roomId: room.id, guests: [i === 0 ? customer : guest("Khách QA " + (i + 1))] })),
     paymentOption: paid ? "CASH" : "UNPAID", ...(paid ? { paymentAmount: paid } : {}),
-    ...(manual ? { priceOverrides: [{ roomTypeId: chosen[0].roomTypeId, newUnitPrice: 140000, reasonCode: "QA_RATE", note: "Giá đoàn QA" }] } : {}),
+    ...(manual ? { priceOverrides: [...new Set((manual === true ? chosen.slice(0, 1) : chosen).map(room => room.roomTypeId))].map(roomTypeId => ({
+      roomTypeId, newUnitPrice: typeof manual === "number" ? manual : 140000, reasonCode: "QA_RATE", note: "Giá đoàn QA",
+    })) } : {}),
   };
 }
 

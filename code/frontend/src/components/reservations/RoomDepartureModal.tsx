@@ -16,7 +16,7 @@ type Mode = "GROUP" | "SEPARATE";
 type Selection = { services: Units[]; additionalFee: number; useCredit: number | null };
 type Collection = { id: number; pick: {slotIds: number[]; selection: Selection}; pendingTransactionId: string | null; pendingAmount?: number | null; cash: number; qr: number };
 type Options = { occupied: { id: number; name: string; roomId: number; roomVersion: number }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
-type Quote = { paymentRevision: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number };
+type Quote = { paymentRevision: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number; remainingGroupDue: number };
 type Props = { id: number; code: string; onClose: () => void; onSaved: () => void; onEditFee: () => void; feeEditorOpen: boolean };
 
 const button = "min-h-10 rounded-lg border border-[#0f2a43]/20 px-4 py-2 text-sm font-bold hover:border-[#B8944F] focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50";
@@ -218,13 +218,20 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
               {!collection && quote.maximumCredit > quote.minimumCredit && <label className="mb-2 flex min-h-8 items-center gap-2 text-xs"><input type="checkbox" checked={useCredit !== null}
                 onChange={e => { resetQuote(); setUseCredit(e.target.checked ? quote.minimumCredit : null); }}/>
                 {t("Giữ lại tối đa tiền đã thu cho phần chung", "Reserve available credit for the shared bill")}</label>}
-              <p className="flex justify-between gap-3 font-bold"><span>{pendingQr ? t("Chờ xác nhận QR", "Awaiting QR confirmation") : quote.cashDue > 0 ? t("Khách cần thanh toán thêm", "Amount to collect") : t("Đã thanh toán đủ", "Paid in full")}</span><span>{pendingQr ? (collection?.pendingAmount != null ? vnd(collection.pendingAmount) : t("Xem trên mã QR", "See QR amount")) : vnd(quote.cashDue)}</span></p>
+              <p className="flex justify-between gap-3 font-bold"><span>{pendingQr ? t("Chờ xác nhận QR", "Awaiting QR confirmation") : quote.cashDue > 0 ? t("Khách cần thanh toán thêm", "Amount to collect") : quote.remainingGroupDue > 0 ? t("Phiếu này đã đủ tiền", "This folio is paid") : t("Đã thanh toán đủ", "Paid in full")}</span><span>{pendingQr ? (collection?.pendingAmount != null ? vnd(collection.pendingAmount) : t("Xem trên mã QR", "See QR amount")) : vnd(quote.cashDue)}</span></p>
               {pendingQr && collection?.pendingAmount != null && collection.pendingAmount !== quote.cashDue && <p role="status" className="mt-2">{t("Số tiền còn phải thu theo báo giá hiện tại", "Current amount due")} · <b>{vnd(quote.cashDue)}</b>. {t("Nếu khách đã chuyển, kiểm tra giao dịch trước khi thu phần chênh lệch.", "If the guest has paid, check that transfer before collecting any difference.")}</p>}
               {pendingQr ? <div className="mt-3 flex flex-wrap gap-2">
                 <button type="button" className={button + " bg-white"} onClick={() => openQr(pendingQr)}>{t("Mở lại QR", "Reopen QR")}</button>
                 <button type="button" className={button} onClick={reload}>{t("Kiểm tra trạng thái", "Check status")}</button>
               </div> : quote.cashDue > 0 && <CheckoutTenderActions disabled={busy} onCash={() => void collect("CASH")} onQr={() => void collect("SEPAY")}/>}
             </section>}
+            {quote.remainingGroupDue > 0 && <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+              <p className="flex flex-wrap justify-between gap-2 font-bold">
+                <span>{t("Đoàn còn thiếu sau khi thanh toán phiếu", "Group balance after paying this folio")}</span>
+                <span className="tabular-nums">{vnd(quote.remainingGroupDue)}</span>
+              </p>
+              <p className="mt-1">{t("Trả hết căn vẫn giữ đơn mở. Thu phần còn thiếu tại Đối soát & trả phòng để chốt đơn.", "The booking stays open after all rooms depart. Collect the balance at group checkout to close it.")}</p>
+            </div>}
           </> : !error && <p role="status">{slotIds.length ? t("Đang tính chi phí…", "Calculating charges…") : t("Chọn ít nhất một căn để xem chi phí.", "Select a room to see its charges.")}</p>}
           {collection && <div className="text-xs">
             {confirmRelease ? <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
