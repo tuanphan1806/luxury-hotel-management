@@ -420,7 +420,9 @@ public class PaymentRefundService {
         long remaining = amount;
         List<PaymentRefund> created = new ArrayList<>();
 
-        RefundRecipient currentRecipient = payments.stream()
+        // Only an unused, pre-submitted account can cover the booking's own
+        // allocation. An excess/late transfer must supply its own recipient.
+        RefundRecipient bookingRecipient = payments.stream()
                 .map(PaymentTransaction::getReservation)
                 .filter(java.util.Objects::nonNull)
                 .map(reservation -> recipientRepository
@@ -430,6 +432,8 @@ public class PaymentRefundService {
                                         RefundRecipientStatus.VERIFIED))
                         .orElse(null))
                 .filter(java.util.Objects::nonNull)
+                .filter(account -> account.getPaymentRefund() == null
+                        && !refundRepository.existsByRecipientId(account.getId()))
                 .findFirst()
                 .orElse(null);
 
@@ -458,6 +462,8 @@ public class PaymentRefundService {
             if (refundAmount <= 0L) continue;
 
             RefundChannel channel = selectedChannel;
+            RefundRecipient currentRecipient = effectiveSourceType == RefundSourceType.ACCEPTED_ALLOCATION
+                    && payment.getRoomFolioCollectionId() == null ? bookingRecipient : null;
             RefundStatus initialStatus = channel == RefundChannel.CASH_AT_COUNTER
                     ? RefundStatus.REQUESTED
                     : currentRecipient == null
@@ -890,6 +896,7 @@ public class PaymentRefundService {
         var refund = refundRepository.findByIdForUpdate(refundId).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
         if (refund.isWaitingForRecipientCorrection()) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Đang chờ khách sửa tài khoản. Chưa thể mở mã QR.");
+        checkRecipientBinding(refund);
         if (!refund.isAwaitingBankConfirmation() || refund.isManualFallbackOpen() || refund.isVoidedByRestoration()
                 || requiresBankReconciliation(refund)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn không còn sẵn sàng để mở QR chuyển khoản");
@@ -1034,7 +1041,7 @@ public class PaymentRefundService {
         boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
                 && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
-        boolean reconcile = refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold
+        boolean reconcile = refund.needsRecipientConfirmation() || refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold
                 || checkoutAmountChanged(refund);
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
         var details = ManualRefundDetailsResponse.builder()
@@ -1815,7 +1822,15 @@ public class PaymentRefundService {
         }
     }
 
+    private void checkRecipientBinding(PaymentRefund refund) {
+        if (refund.needsRecipientConfirmation()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Hãy xác nhận và lưu tài khoản nhận tiền cho đúng khoản hoàn này trước khi chi.");
+        }
+    }
+
     private RefundRecipient requireRecipient(PaymentRefund refund) {
+        if (!refund.isRecipientLocked()) checkRecipientBinding(refund);
         if (refund.getRecipient() == null) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Khách hàng chưa cung cấp thông tin ngân hàng nhận hoàn tiền");

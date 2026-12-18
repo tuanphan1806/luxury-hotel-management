@@ -161,11 +161,15 @@ public class RefundRecipientService {
                 throw new AppException(ErrorCode.INVALID_REQUEST,
                         "Thông tin vẫn giống tài khoản đã báo sai. Vui lòng kiểm tra và sửa lại.");
             }
-            if (current.getPaymentRefund() == null) {
-                current.setPaymentRefund(refund);
-                recipientRepository.save(current);
+            if (!refund.needsRecipientConfirmation()) {
+                if (current.getPaymentRefund() == null) {
+                    current.setPaymentRefund(refund);
+                    recipientRepository.save(current);
+                }
+                return masked(current, false);
             }
-            return masked(current, false);
+            // Explicitly saving the same destination for a different refund
+            // must create its own snapshot and advance the refund version.
         }
         if (current != null && current.getPaymentRefund() != null
                 && java.util.Objects.equals(current.getPaymentRefund().getId(), refund.getId())

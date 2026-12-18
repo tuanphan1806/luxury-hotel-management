@@ -59,6 +59,23 @@ class PaymentRefundServiceTest {
     @Spy RefundLedgerCalculator ledgerCalculator = new RefundLedgerCalculator();
     @InjectMocks PaymentRefundService refundService;
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacyExcessCannotUseAnUnboundOrAnotherRefundsAccount(boolean belongsToOther) {
+        var stay = new Reservation();
+        stay.setId(91L);
+        var previous = PaymentRefund.builder().id("A").reservation(stay).build();
+        var account = RefundRecipient.builder().id("acct").reservation(stay)
+                .paymentRefund(belongsToOther ? previous : null).bankCode("TPB").build();
+        var next = PaymentRefund.builder().id("B").reservation(stay).refundCode("RF0123456789ABCDEF")
+                .channel(RefundChannel.MANUAL_BANK_TRANSFER).sourceType(RefundSourceType.UNACCEPTED_PAYMENT)
+                .status(RefundStatus.REQUESTED).amount(100000L).recipient(account).build();
+        when(refundRepository.findById("B")).thenReturn(Optional.of(next));
+        assertThrows(AppException.class, () -> refundService.getManualDetails("B"));
+        assertNull(next.getPayoutStartedAt());
+        assertSame(account, next.getRecipient());
+    }
+
     @Test
     void checkoutRevisionDistinguishesTwoUnpaidStaysAndPreservesIssuedQr() {
         var first = refundService.checkoutFunds(31L).revision();

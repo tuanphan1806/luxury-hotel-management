@@ -201,6 +201,18 @@ public class PaymentRefund {
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
 
+    // Older refunds could inherit another guest's account from the same booking.
+    // A pre-submitted booking account cannot identify the sender of a separate transfer.
+    public boolean needsRecipientConfirmation() {
+        if (recipient == null) return false;
+        var owner = recipient.getPaymentRefund();
+        if (owner != null) return !java.util.Objects.equals(id, owner.getId());
+        return sourceType == RefundSourceType.UNACCEPTED_PAYMENT
+                || sourceType == RefundSourceType.ADDITIONAL_TRANSFER
+                || sourceType == RefundSourceType.CHECKOUT_OVERPAYMENT
+                || (paymentTransaction != null && paymentTransaction.getRoomFolioCollectionId() != null);
+    }
+
     public boolean isAwaitingBankConfirmation() {
         return channel == RefundChannel.MANUAL_BANK_TRANSFER && recipient != null
                 && completionProviderEvent == null

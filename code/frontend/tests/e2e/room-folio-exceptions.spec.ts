@@ -247,6 +247,56 @@ for (const scenario of ["underpaid", "overpaid", "cancelled QR paid later", "exp
   });
 }
 
+for (const sameAccount of [false, true]) test("refund recipient belongs to one folio even when the next guest uses the same bank, shared=" + sameAccount, async ({request}) => {
+  const d = await folioStay(request, "QA hai người nhận", 1, 3);
+  type Refund = {bookingId: number; refundId: string; refundCode: string; refundVersion: number;
+    amount: number; status: string; recipientRequired: boolean; recipientAccountMasked?: string};
+  const pending = async () => (await d.api.read<Refund[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
+  const issued: string[] = [];
+  for (const [index, id] of d.ids.slice(0, 2).entries()) {
+    const slots = [id];
+    const q = await d.quote(slots);
+    const qr = await qaData<BankPayment>(await d.api.post(d.folios + "/payments", d.tender(slots, q, "SEPAY")));
+    await settleThroughSignedWebhook(request, qr, 501 + index, q.cashDue + 100000);
+    const refunds = await pending();
+    expect(refunds).toHaveLength(1);
+    const refund = refunds[0];
+    expect(refund.amount).toBe(100000);
+    expect(refund.status).toBe("AWAITING_CUSTOMER_INFO");
+    expect(refund.recipientRequired).toBe(true);
+    expect(refund.recipientAccountMasked).toBeFalsy();
+    const begin = (version: number) => d.api.post("/api/reservation-operations/refunds/" + refund.refundId + "/begin", {version});
+    expect((await begin(refund.refundVersion)).status()).toBe(400);
+    const recipient = "/api/payments/refunds/" + refund.refundId + "/recipient";
+    const person = index === 0 || sameAccount ? {accountNumber: "0000000101", accountHolderName: "QA A"}
+      : {accountNumber: "0000000202", accountHolderName: "QA B"};
+    const bank = {bankCode: "TPB", bankName: "TPBank", ...person};
+    await qaData(await d.api.put(recipient, bank));
+    expect((await begin(refund.refundVersion)).status()).toBe(409);
+    const details = await qaData<{recipientId: string; refundQrCodeUrl: string}>(await begin((await pending())[0].refundVersion));
+    expect(details).toMatchObject(person);
+    expect(issued).not.toContain(details.recipientId);
+    issued.push(details.recipientId);
+    const params = new URL(details.refundQrCodeUrl).searchParams;
+    expect(params.get("acc")).toBe(person.accountNumber);
+    expect(params.get("amount")).toBe("100000");
+    expect(params.get("des")).toContain(refund.refundCode);
+    expect((await d.api.put(recipient, {...bank, accountNumber: "0000000303"})).status()).toBe(400);
+    const out = {id: Date.now() + 504, gateway: "TPBank", transactionDate: sePayTransactionDate(),
+      accountNumber: process.env.QA_MERCHANT_BANK_ACCOUNT, content: "HOAN " + refund.refundCode, transferType: "out",
+      transferAmount: refund.amount, accumulated: 0, referenceCode: "QA-FOLIO-OUT-" + randomUUID()};
+    await deliverSignedWebhook(request, out);
+    await deliverSignedWebhook(request, out);
+    expect(await pending()).toHaveLength(0);
+    const paid = await qaData<Folio>(await d.api.post(d.folios, {slotIds: slots, command: await d.reviewed(slots, q)}));
+    expect(paid.qrCollected).toBe(q.cashDue);
+  }
+  const invoice = await d.closeAndClean();
+  expect(invoice.completedRefundAmount).toBe(200000);
+  expect(invoice.roomFolios).toHaveLength(2);
+  expect(invoice.grossPaidAmount - invoice.completedRefundAmount).toBe(invoice.totalAmount);
+});
+
 test("on-time transfer delivered after expiry settles the open folio once at its displayed QR amount", async ({request}) => {
   test.setTimeout(140_000);
   const d = await folioStay(request, "QA thông báo chuyển khoản đến muộn");

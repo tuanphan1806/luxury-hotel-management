@@ -18,6 +18,7 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     Optional<PaymentRefund> findByProofAsset_Id(Long assetId);
 
 
+    boolean existsByRecipientId(String recipientId);
     boolean existsByRecipientIdAndIdNot(String recipientId, String refundId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
