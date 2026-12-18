@@ -119,14 +119,11 @@ public class RoomFolioPayments {
         var current = progress.pick();
         var previous = current.selection();
         var selected = pick.selection();
-        // Older open collections did not store a room snapshot. Require a fresh
-        // selection on the incoming request, preserving the original allocation.
+        // Money follows the stay slots across a transfer. RoomDepartureService
+        // checks the incoming snapshot against the live rooms and again under lock.
         if (!current.slotIds().equals(pick.slotIds()) || !previous.services().equals(selected.services())
                 || previous.additionalFee() != selected.additionalFee()
-                || !Objects.equals(previous.useCredit(), selected.useCredit())
-                || (previous.expectedRooms() != null && pick.slotIds().stream().anyMatch(id ->
-                        !Objects.equals(previous.expectedRooms().get(id),
-                                selected.expectedRooms() == null ? null : selected.expectedRooms().get(id))))) {
+                || !Objects.equals(previous.useCredit(), selected.useCredit())) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn đang có phiếu thu cho các căn khác hoặc phân bổ khác. Hãy mở lại phiếu đang xử lý.");
         }
     }

@@ -190,6 +190,58 @@ test("concurrent cash requests post once; closing a paid draft transfers its exa
   expect(invoice.payments).toHaveLength(2);
 });
 
+test("paid folio follows the stay after a transfer, never the new occupant of the old room", async ({request}) => {
+  const d = await folioStay(request, "QA đổi căn sau thu");
+  const slotIds = [d.ids[0]];
+  const before = await d.quote(slotIds);
+  await qaData(await d.api.post(d.folios + "/payments", d.tender(slotIds, before, "CASH")));
+  const paid = await d.quote(slotIds);
+  expect(paid.cashDue).toBe(0);
+  const original = (await d.options()).occupied[0];
+  const room = (id: number) => d.api.read<QaRoom & {version: number}>("/api/rooms/" + id);
+  const source = await room(original.roomId);
+  const target = orderedQaRooms(await d.api.read<QaRoom[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN"))
+    .find(r => r.roomTypeId === source.roomTypeId)!;
+  await qaData(await d.api.patch("/api/rooms/" + source.id + "/transfer?expectedVersion=" + source.version
+    + "&targetVersion=" + (await room(target.id)).version, {targetRoomId: target.id}));
+  const clean = async (id: number) => {
+    const current = await room(id);
+    expect(current).toMatchObject({status: "AVAILABLE", cleaningStatus: "DIRTY"});
+    await qaData(await d.api.patch("/api/rooms/" + id + "/cleaning-status?cleaningStatus=CLEAN&expectedVersion=" + current.version, null));
+  };
+  await clean(source.id);
+  const other = await createFolioStay(d.api.post, [source], "QA nhận lại phòng");
+  const otherBalance = () => d.api.read<{outstandingAmount: number; paymentRevision: string}>(
+    "/api/reservations/" + other.id + "/checkout-reconciliation");
+  const due = await otherBalance();
+  const reassigned = await room(source.id);
+  expect(reassigned.status).toBe("CHECKED_IN");
+  expect((await d.api.post(d.folios, {slotIds, command: d.command(paid)})).status()).toBe(409);
+  const moved = await d.options();
+  expect(moved.occupied[0]).toMatchObject({id: original.id, roomId: target.id});
+  expect(moved.collection?.cash).toBe(before.cashDue);
+  const selection = {...d.command(paid).selection, expectedRooms: roomSnapshots(moved.occupied)};
+  const input = {slotIds, billingMode: "SEPARATE", selection};
+  expect((await d.api.post(d.folios + "/quote", {...input, slotIds: [d.ids[1]]})).status()).toBe(400);
+  expect((await d.api.post(d.folios + "/quote", {...input, selection: {...selection, useCredit: 1}})).status()).toBe(400);
+  const fresh = await qaData<Quote>(await d.api.post(d.folios + "/quote", input));
+  expect(fresh.cashDue).toBe(0);
+  const command = {...d.command(fresh), selection};
+  const folio = await qaData<Folio>(await d.api.post(d.folios, {slotIds, command}));
+  expect(folio.cashCollected).toBe(before.cashDue);
+  expect((await d.api.post(d.folios, {slotIds, command})).status()).toBe(400);
+  expect((await d.options()).collection).toBeNull();
+  expect(await room(source.id)).toMatchObject({status: "CHECKED_IN", version: reassigned.version});
+  expect(await otherBalance()).toMatchObject({outstandingAmount: due.outstandingAmount, paymentRevision: due.paymentRevision});
+  await qaData(await d.api.post("/api/payments/cash", {bookingId: other.id, purpose: "FINAL_PAYMENT",
+    expectedAmount: due.outstandingAmount, paymentRevision: due.paymentRevision}));
+  await qaData(await d.api.patch("/api/reservations/check-out/" + other.id, {}));
+  await clean(target.id);
+  const invoice = await d.closeAndClean();
+  expect(invoice.payments).toHaveLength(2);
+  expect(invoice.separatelySettledAmount).toBe(before.cashDue);
+});
+
 for (const scenario of ["underpaid", "overpaid", "cancelled QR paid later", "expired QR paid later"] as const) {
   test("separate folio and invoice reconcile after bank transfer is " + scenario, async ({request}) => {
     test.setTimeout(150_000);
