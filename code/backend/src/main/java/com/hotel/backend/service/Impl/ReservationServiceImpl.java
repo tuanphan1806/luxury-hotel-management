@@ -2544,10 +2544,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 reservation, LocalDateTime.now(), false);
         long additionalFee = request.getAdditionalFee();
         long allocatedFee = reservationRoomRepository.findAllByReservationId(reservationId).stream()
-                .map(ReservationRoom::getDeparture).filter(Objects::nonNull).mapToLong(RoomDeparture::getAdditionalFee).sum();
+                .mapToLong(slot -> slot.getDeparture() != null
+                        ? slot.getDeparture().getAdditionalFee() : slot.terms().fee()).sum();
         if (additionalFee < allocatedFee) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Phụ phí của đơn phải đủ phần đã ghi trên các phiếu trả căn: " + allocatedFee + " VND");
+                    "Đã phân bổ " + allocatedFee + " VND cho các căn. Giảm phần phân bổ trên phiếu còn mở trước khi giảm tổng phụ phí.");
         }
         BigDecimal currentAdditionalFee = reservation.getCheckoutAdditionalFee() != null
                 ? reservation.getCheckoutAdditionalFee() : BigDecimal.ZERO;

@@ -785,3 +785,20 @@ test("BAA final revalidates all rooms, with explicit close and replay",async({re
   expect(await d.api.read<Invoice>(d.path+"/invoice")).toMatchObject({totalAmount:1800000,netPaidAmount:1800000});
   await d.cleanRooms();
 });
+
+test("BAA allocated fees cannot be removed from the shared bill while still assigned",async({request})=>{
+  const d=await folioStay(request,"QA BAA fee",1,2,0,900000);
+  const c=counter(d);
+  const fee=(additionalFee:number)=>d.api.patch("/api/reservations/check-out/"+d.stay.id+"/additional-fee",
+    {additionalFee,reasonCode:"QA_EXTRA_FEE",reason:"Phụ phí theo căn"});
+  await qaData(await fee(200000));
+  await c.send(await c.read(),0,"ALLOCATE",{services:[],fee:100000});
+  await qaData(await fee(100000));
+  const before=await c.read();
+  expect(before).toMatchObject({total:1900000,rooms:[{cost:1000000},{cost:900000}]});
+  expect((await fee(99999)).status()).toBe(400);
+  expect(await c.read()).toMatchObject({revision:before.revision,total:1900000});
+  await c.send(before,0,"ALLOCATE",{services:[],fee:0});
+  await qaData(await fee(0));
+  expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
+});
