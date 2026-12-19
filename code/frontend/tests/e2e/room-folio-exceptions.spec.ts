@@ -735,7 +735,7 @@ for(const index of [0,-1]){
     ["Q3",900000,1000000,900000,100000],["Q4",1000000,900000,0,900000],
     ["Q5",1000000,999999,0,999999],["Q6",1000000,1000001,1000000,1],["Q7",900000,900001,900000,1],
   ] as const){
-    test("BAA mismatch "+index+" "+code,async({request})=>{
+    test("BAA mismatch "+index+" "+code,async({request,page})=>{
       const d=await folioStay(request,"QA BAA "+code,1,2,0,index===0?900000:450000);
       const c=counter(d);
       const v=await c.read();
@@ -749,6 +749,29 @@ for(const index of [0,-1]){
       expect((await d.api.patch("/api/reservations/check-out/"+d.stay.id,{})).ok()).toBe(false);
       expect((await d.options()).occupied).toHaveLength(2);
       expect(pending.rooms[1].blocked).toBe(index<0);
+      if (code === "Q3" || code === "Q6") {
+        await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+        await page.getByRole("button", { name: "Đối soát & trả phòng", exact: true }).click();
+        const sheet = page.getByTestId("checkout-modal");
+        const panel = sheet.locator("b").filter({ hasText: "Đã nhận tiền · Chờ đối soát" }).locator("..");
+        const checkSplit = async () => {
+          await expect(panel).toBeVisible();
+          for (const [label, value] of [
+            ["Thực nhận", incoming], ["Đã áp dụng", accepted], ["Cấn chi phí", 900000],
+            ["Dư hợp lệ", code === "Q6" ? 100000 : 0], ["Ngoài lệnh", outside],
+          ] as const) {
+            const cell = panel.getByText(label, { exact: true }).locator("..").locator("strong");
+            await expect(cell).toBeVisible();
+            expect((await cell.innerText()).replace(/\D/g, "")).toBe(String(value));
+          }
+          await expect(sheet.getByRole("button", { name: "Hoàn tất trả phòng" })).toBeDisabled();
+        };
+        await checkSplit();
+        await sheet.getByRole("tab", { name: "Theo căn" }).click();
+        await sheet.getByRole("button", { name: "Trả hết", exact: true }).click();
+        await checkSplit();
+        expect((await c.read()).revision).toBe(pending.revision);
+      }
       await payClaim(request,d,outside);
       const reconciled=await c.read();
       expect(reconciled).toMatchObject({blocked:false,gross:incoming,net:accepted,

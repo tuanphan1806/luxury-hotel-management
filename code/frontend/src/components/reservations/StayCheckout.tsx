@@ -229,6 +229,17 @@ export default function StayCheckout(props: Props) {
   const open=active[0];
   const history=view.sources.filter(p=>whole || scope===-1 || p.slotId===scope);
   const pending=history.filter(p=>p.status==="PENDING" || p.unmatched>0);
+  const matchedAmounts = (source: Source) => {
+    // Use the server's allocation for this receipt. A different room's credit
+    // and the amount outside the order cannot pay for this stay.
+    const target = source.slotId == null ? view : view.rooms.find(r => r.slotId === source.slotId);
+    if (!target) return null;
+    const credit = target.refundable[source.paymentId] ?? 0;
+    return <>
+      {row(t("Cấn chi phí","Applied to charges"),source.accepted - credit)}
+      {row(t("Dư hợp lệ","Prepaid credit"),credit)}
+    </>;
+  };
   const allocation=current && <details className="mt-3">
     <summary className="min-h-10 cursor-pointer font-bold">{t("Dịch vụ và phụ phí của căn","Room services and fees")} · {money(current.fee+current.service)}</summary>
     <form key={current.revision} className="space-y-2" onSubmit={e=>{
@@ -277,6 +288,7 @@ export default function StayCheckout(props: Props) {
       {row(t("Lệnh QR","QR order"),p.expected)}
       {row(t("Thực nhận","Received"),p.received)}
       {row(t("Đã áp dụng","Accepted"),p.accepted)}
+      {!!p.unmatched && matchedAmounts(p)}
       {!!p.unmatched && row(t("Ngoài lệnh","Unmatched"),p.unmatched)}
       {p.status==="PENDING" && !view.legacy && <button type="button" disabled={busy} className={button} onClick={()=>openQr(p.paymentId)}>
         {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
