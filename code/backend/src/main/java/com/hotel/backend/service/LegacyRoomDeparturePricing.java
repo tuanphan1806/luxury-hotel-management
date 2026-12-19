@@ -48,13 +48,28 @@ public class LegacyRoomDeparturePricing {
         return new RoomAmount(base, late);
     }
 
+    public RoomAmount byStay(Reservation r, com.hotel.backend.entity.ReservationRoom slot, ReservationRoomType line, LocalDateTime at) {
+        var terms = slot.terms();
+        var price = terms.handoverPrice();
+        if (price != null) return new RoomAmount(BigDecimal.valueOf(price.room() - price.late()), BigDecimal.valueOf(price.late()));
+        return active(r, line, terms.handedOverAt() == null ? at : LocalDateTime.parse(terms.handedOverAt()));
+    }
+
     public RoomAmount lineTotal(Reservation r, ReservationRoomType line, LocalDateTime at) {
         var current = active(r, line, at);
         int remaining = line.getQuantity();
         BigDecimal base = BigDecimal.ZERO, late = BigDecimal.ZERO;
         for (var slot : line.getRooms()) {
             var left = slot.getDeparture();
-            if (left == null) continue;
+            if (left == null) {
+                if (slot.terms().handedOverAt() != null) {
+                    var fixed = byStay(r, slot, line, at);
+                    remaining--;
+                    base = base.add(fixed.base());
+                    late = late.add(fixed.late());
+                }
+                continue;
+            }
             remaining--;
             late = late.add(left.getIncludedLateFee());
             base = base.add(left.getRoomCharge().subtract(left.getIncludedLateFee()));

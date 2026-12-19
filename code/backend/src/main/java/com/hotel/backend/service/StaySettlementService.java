@@ -22,6 +22,7 @@ import java.util.*;
 @Service
 @RequiredArgsConstructor
 public class StaySettlementService {
+    private final ReservationService stays;
     private final ReservationRepository reservations;
     private final ReservationRoomRepository slots;
     private final RoomRepository rooms;
@@ -35,7 +36,7 @@ public class StaySettlementService {
     private final PaymentService payments;
     private final ReservationAuditService audit;
 
-    public enum Action { CASH, SEPAY, RESERVE, ALLOCATE, HANDOVER, TRANSFER, REFUND, GROUP, SEPARATE }
+    public enum Action { CASH, SEPAY, RESERVE, ALLOCATE, HANDOVER, TRANSFER, REFUND, GROUP, SEPARATE, CLOSE }
     public record Command(@NotNull Action action, @Positive Long slotId, @NotBlank String revision,
                           @NotBlank String operator, @NotNull @PositiveOrZero Long shiftId,
                           @Positive Long payerId, @Positive @Max(9999999999L) Long amount,
@@ -221,6 +222,10 @@ public class StaySettlementService {
         var before = line == null ? Map.<String,Long>of() : line.assigned();
         Result result = Result.done();
         switch (c.action()) {
+            case CLOSE -> {
+                if (key != null || view.due() != 0 || view.surplus() != 0 || c.amount() != null) throw stale();
+                stays.checkOut(id);
+            }
             case CASH, SEPAY -> {
                 if (c.amount() == null || c.payerId() == null || view.rooms().stream()
                         .flatMap(l -> l.guests().stream()).noneMatch(g -> g.id().equals(c.payerId()))) {
@@ -258,14 +263,17 @@ public class StaySettlementService {
                     case ALLOCATE -> {
                         if (c.services() == null || c.fee() == null) throw stale();
                         slot.setSettlementTerms(new StayTerms(before, List.copyOf(c.services()), c.fee(),
-                                previous.handedOverAt(), null, previous.transfers()));
+                                previous.handedOverAt(), null, previous.transfers(), previous.handoverPrice()));
                         var changed = state(r, operator).line(key);
                         slot.setSettlementTerms(slot.terms().withCredit(changed.assigned()));
                     }
                     case HANDOVER -> {
                         if (previous.handedOverAt() != null || !Boolean.TRUE.equals(c.confirmed())) throw stale();
+                        var price = state.charges().get(key);
+                        var fixed = new StayTerms.Price(price.room().longValueExact(), price.extra().longValueExact(),
+                                price.includedLate().longValueExact(), price.guests(), price.extras(), operator.getId());
                         slot.setSettlementTerms(new StayTerms(before, previous.services(), previous.fee(),
-                                LocalDateTime.now().toString(), null, previous.transfers()));
+                                LocalDateTime.now().toString(), null, previous.transfers(), fixed));
                     }
                     case TRANSFER -> {
                         if (!Boolean.TRUE.equals(c.confirmed()) || c.amount() == null || c.payerId() == null) {
@@ -282,7 +290,7 @@ public class StaySettlementService {
                         }
                         if (transferred != c.amount()) throw stale();
                         slot.setSettlementTerms(new StayTerms(Map.of(), previous.services(), previous.fee(),
-                                previous.handedOverAt(), null, List.copyOf(moves)));
+                                previous.handedOverAt(), null, List.copyOf(moves), previous.handoverPrice()));
                     }
                     case GROUP, SEPARATE -> {
                         if (line.surplus() != 0) throw invalid("Hãy hoàn hoặc xác nhận chuyển phần dư trước khi trả căn.");
@@ -350,7 +358,7 @@ public class StaySettlementService {
         }
         if (shortPayment) {
             slot.setSettlementTerms(new StayTerms(old.reserved(), old.services(), old.fee(), old.handedOverAt(),
-                    payment.getId(), old.transfers()));
+                    payment.getId(), old.transfers(), old.handoverPrice()));
         } else {
             var line = s.line(slot.getId());
             long cap = StayFunds.cap(line.cost(), line.paid() + payment.effectiveExpectedAmount(),

@@ -153,12 +153,15 @@ public class RoomDepartureService {
             Map<Long, LineBalance> perLine = new HashMap<>();
             projection.lines().forEach(l -> perLine.put(l.reservationLine().getId(), new LineBalance(l)));
             for (var slot : selected) {
-                charges.add(perLine.get(slot.getReservationRoomType().getId()).take(slot, counts.getOrDefault(slot.getId(), 0)));
+                var fixed = slot.terms().handoverPrice();
+                if (fixed != null) charges.add(new Charge(slot, fixed.guests(), fixed.extras(), BigDecimal.valueOf(fixed.room()),
+                        BigDecimal.valueOf(fixed.extra()), BigDecimal.valueOf(fixed.late())));
+                else charges.add(perLine.get(slot.getReservationRoomType().getId()).take(slot, counts.getOrDefault(slot.getId(), 0)));
             }
         } else {
             projected = legacy.project(r, at).total();
             for (var slot : selected) {
-                var amount = legacy.active(r, slot.getReservationRoomType(), at);
+                var amount = legacy.byStay(r, slot, slot.getReservationRoomType(), at);
                 charges.add(new Charge(slot, counts.getOrDefault(slot.getId(), 0), 0,
                         amount.base().add(amount.late()), BigDecimal.ZERO, amount.late()));
             }
@@ -329,7 +332,9 @@ public class RoomDepartureService {
             credit -= prepaid;
             long qr = Math.min(bank, assigned - prepaid);
             bank -= qr;
-            slot.setDeparture(RoomDeparture.builder().departedAt(now).roomName(slot.getRoom().getRoomName()).folioNumber(folioNumber)
+            var handover = slot.terms().handedOverAt();
+            slot.setDeparture(RoomDeparture.builder().departedAt(handover == null ? now : LocalDateTime.parse(handover))
+                    .roomName(slot.getRoom().getRoomName()).folioNumber(folioNumber)
                     .billingMode(command.billingMode()).guestCount(charge.guests()).billedExtraGuests(charge.extras())
                     .roomCharge(charge.room()).includedLateFee(charge.includedLate()).extraCharge(charge.extra())
                     .serviceCharge(services).additionalFee(fee).allocatedPayment(BigDecimal.valueOf(assigned)).cashCollected(assigned - prepaid - qr).qrCollected(qr).build());

@@ -660,3 +660,118 @@ test("BAA room counter keeps the stay open after partial cash and shows group de
   expect(invoice.separatelySettledAmount).toBe(0);
   expect(invoice.netPaidAmount).toBe(1800000);
 });
+
+type BankClaim = {bookingId:number;refundId:string;refundVersion:number;amount:number;refundCode:string;refundChannel:string};
+type FullView = StayView & {refundable:Record<string,number>;sources:{paymentId:string;payerId:number;slotId?:number;accepted:number;unmatched:number}[]};
+async function payClaim(request:APIRequestContext,d:Awaited<ReturnType<typeof folioStay>>,amount:number,claimId?:string){
+  const found=(await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r=>
+    r.bookingId===d.stay.id && (!claimId||r.refundId===claimId));
+  expect(found).toHaveLength(1);
+  const claim=found[0];
+  expect(claim.amount).toBe(amount);
+  if(claim.refundChannel==="CASH_AT_COUNTER"){
+    const started=await qaData<{refundVersion:number}>(await d.api.post(
+      "/api/reservation-operations/refunds/"+claim.refundId+"/begin-cash",{version:claim.refundVersion}));
+    await qaData(await d.api.patch("/api/payments/refund/"+claim.refundId+"/cash-complete",
+      {confirmed:true,version:started.refundVersion}));
+  } else {
+    expect(claim.refundChannel).toBe("MANUAL_BANK_TRANSFER");
+    await qaData(await d.api.put("/api/payments/refunds/"+claim.refundId+"/recipient",
+      {bankCode:"TPB",bankName:"TPBank",accountNumber:"0123456789",accountHolderName:"QA HOTEL"}));
+    await deliverSignedWebhook(request,{id:Date.now()+837,gateway:"TPBank",transactionDate:sePayTransactionDate(),
+      accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:"HOAN "+claim.refundCode,transferType:"out",
+      transferAmount:amount,accumulated:0,referenceCode:"QA-BAA-"+randomUUID()});
+  }
+}
+
+for (const index of [-1,0]) for (const method of ["CASH","SEPAY"] as const) {
+  for(const [amount,due,surplus] of [[450000,450000,0],[427531,472469,0],[900000,0,0],[1000000,0,100000]]){
+    test("BAA matrix "+index+" "+method+" "+amount,async({request})=>{
+      const d=await folioStay(request,"QA BAA amount",1,2,0,index===0?900000:450000);
+      const c=counter(d);
+      const v=await c.read();
+      expect(v.free).toBe(0);
+      expect(index===0?v.rooms[0].due:v.due).toBe(900000);
+      const receipt=await c.pay(v,index,method,amount);
+      if(method==="SEPAY"){
+        expect(await c.read()).toMatchObject({gross:0,blocked:true,waiting:amount});
+        const qr=await d.api.read<BankPayment>("/api/payments/"+receipt.transactionId);
+        expect(qr.expectedAmount).toBe(amount);
+        await settleThroughSignedWebhook(request,qr,241);
+      }
+      const paid=await c.read() as FullView;
+      expect(paid).toMatchObject({gross:amount,net:amount,blocked:false});
+      expect(index===0?paid.rooms[0]:paid).toMatchObject({due,surplus});
+      expect((await d.options()).occupied).toHaveLength(2);
+      expect(paid.sources).toHaveLength(1);
+      expect(paid.sources[0].slotId??null).toBe(index===0?v.rooms[0].slotId:null);
+      if(surplus){
+        const result=await c.send(paid,index,"REFUND",{paymentId:receipt.transactionId,payerId:v.rooms[0].guests[0].id,
+          amount:surplus,confirmed:true,channel:method==="CASH"?"CASH_AT_COUNTER":"MANUAL_BANK_TRANSFER"});
+        expect(result.refundIds).toHaveLength(1);
+        expect((await c.read()).blocked).toBeTruthy();
+        await payClaim(request,d,surplus,result.refundIds![0]);
+      }
+      const bill=await d.closeAndClean();
+      expect(bill.netPaidAmount).toBe(index===0?1800000:900000);
+      expect(bill.completedRefundAmount).toBe(surplus);
+      console.log("METRIC",JSON.stringify({id:d.stay.id,index,method,amount,due,surplus,net:bill.netPaidAmount}));
+    });
+  }
+}
+
+for(const index of [0,-1]){
+  for(const [code,expected,incoming,accepted,outside] of [
+    ["Q3",900000,1000000,900000,100000],["Q4",1000000,900000,0,900000],
+    ["Q5",1000000,999999,0,999999],["Q6",1000000,1000001,1000000,1],["Q7",900000,900001,900000,1],
+  ] as const){
+    test("BAA mismatch "+index+" "+code,async({request})=>{
+      const d=await folioStay(request,"QA BAA "+code,1,2,0,index===0?900000:450000);
+      const c=counter(d);
+      const v=await c.read();
+      const receipt=await c.pay(v,index,"SEPAY",expected);
+      const qr=await d.api.read<BankPayment>("/api/payments/"+receipt.transactionId);
+      expect(qr.expectedAmount).toBe(expected);
+      await settleThroughSignedWebhook(request,qr,1457,incoming);
+      const pending=await c.read() as FullView;
+      expect(pending).toMatchObject({blocked:true,gross:incoming,sources:[{accepted,unmatched:outside}]});
+      expect((await d.api.post(c.url,c.body(pending,0,"GROUP"))).ok()).toBe(false);
+      expect((await d.api.patch("/api/reservations/check-out/"+d.stay.id,{})).ok()).toBe(false);
+      expect((await d.options()).occupied).toHaveLength(2);
+      expect(pending.rooms[1].blocked).toBe(index<0);
+      await payClaim(request,d,outside);
+      const reconciled=await c.read();
+      expect(reconciled).toMatchObject({blocked:false,gross:incoming,net:accepted,
+        surplus:code==="Q6"?100000:0});
+      if(code==="Q6"){
+        const refund=await c.send(reconciled,index,"REFUND",{paymentId:receipt.transactionId,
+          payerId:v.rooms[0].guests[0].id,amount:100000,confirmed:true,channel:"CASH_AT_COUNTER"});
+        await payClaim(request,d,100000,refund.refundIds![0]);
+      }
+      await c.send(await c.read(),0,"GROUP");
+      const bill=await d.closeAndClean();
+      expect(bill.netPaidAmount).toBe(index===0?1800000:900000);
+      console.log("METRIC",JSON.stringify({id:d.stay.id,index,code,expected,incoming,accepted,outside,net:bill.netPaidAmount}));
+    });
+  }
+}
+
+test("BAA final revalidates all rooms, with explicit close and replay",async({request})=>{
+  const d=await folioStay(request,"QA BAA close",1,2,0,900000);
+  const c=counter(d);
+  const initial=await c.read();
+  await c.pay(initial,-1,"CASH",1800000);
+  const paid=await c.read();
+  expect(paid).toMatchObject({gross:1800000,due:0,surplus:0,blocked:false});
+  expect((await d.api.post(c.url,c.body(initial,-1,"CLOSE"))).ok()).toBe(false);
+  expect((await d.options()).occupied).toHaveLength(2);
+  const key=randomUUID();
+  const apply=(data:unknown)=>request.post(process.env.E2E_QA_API+c.url,{data,
+    headers:{Authorization:"Bearer "+d.api.token,"Idempotency-Key":key}});
+  const body=c.body(paid,-1,"CLOSE");
+  await qaData(await apply(body));
+  await qaData(await apply(body));
+  expect((await apply({...body,action:"CASH",amount:1})).ok()).toBe(false);
+  expect(await d.api.read<Invoice>(d.path+"/invoice")).toMatchObject({totalAmount:1800000,netPaidAmount:1800000});
+  await d.cleanRooms();
+});

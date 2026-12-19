@@ -19,6 +19,14 @@ record DepartedRoomCharges(int totalRooms, int released, int guests, int extraGu
         List<RoomDeparture> departures = new ArrayList<>();
         for (var slot : line.getRooms()) {
             RoomDeparture departure = slot.getDeparture();
+            // A confirmed handover freezes this room's usage. The pricing value is
+            // local only. Occupancy, guests and inventory remain unchanged.
+            var fixed = slot.terms().handoverPrice();
+            if (departure == null && fixed != null) {
+                departure = RoomDeparture.builder().departedAt(LocalDateTime.parse(slot.terms().handedOverAt()))
+                        .guestCount(fixed.guests()).billedExtraGuests(fixed.extras())
+                        .roomCharge(BigDecimal.valueOf(fixed.room())).extraCharge(BigDecimal.valueOf(fixed.extra())).build();
+            }
             if (departure == null) continue;
             departures.add(departure);
             released++;
