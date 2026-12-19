@@ -7,8 +7,9 @@ import { formatVND } from "@/lib/checkout-reconciliation";
 
 export type Tender = { method: "CASH" | "SEPAY"; operator: string; shiftId?: number };
 
-export default function CheckoutTenderDialog({ tender, due, paid, pending, busy, onCancel, onConfirm }: {
+export default function CheckoutTenderDialog({ tender, due, paid, pending, busy, context, preview, disableSubmit, onCancel, onConfirm }: {
   tender: Tender; due: number; paid: number; pending?: number; busy: boolean;
+  context?: React.ReactNode; preview?: (amount: number) => React.ReactNode; disableSubmit?: boolean;
   onCancel: () => void; onConfirm: (amount: number) => void;
 }) {
   const { localize } = useLanguage();
@@ -31,6 +32,7 @@ export default function CheckoutTenderDialog({ tender, due, paid, pending, busy,
           <button type="button" disabled={busy} onClick={onCancel} aria-label={localize("Đóng", "Close")}
             className="h-10 w-10 rounded-full bg-[#F1F0EA] text-xl">×</button>
         </div>
+        {context}
         <p className="mt-3 flex flex-wrap justify-between gap-1 rounded-xl bg-[#F1F0EA] p-3 text-sm">
           {due > 0 ? localize("Còn phải thu", "Outstanding") : due < 0
             ? localize("Khách đã trả trước dư", "Guest credit") : localize("Đã thanh toán đủ", "Paid in full")}
@@ -48,10 +50,10 @@ export default function CheckoutTenderDialog({ tender, due, paid, pending, busy,
         </div>
         {due > 0 && !pending && <div className="mt-2 grid grid-cols-2 gap-2">
           {[50, 100].map(rate => (
-            <button type="button" key={rate} disabled={busy}
+            <button type="button" key={rate} disabled={busy} aria-label={rate + "%"}
               onClick={() => setInput(String(rate === 50 ? Math.ceil(due / 2) : due))}
               className="min-h-11 rounded-lg border border-[#80632F] text-sm font-bold hover:bg-[#F0EADF]">
-              {rate}%
+              {rate}% <span className="block tabular-nums">{formatVND(rate === 50 ? Math.ceil(due / 2) : due)}</span>
             </button>
           ))}
         </div>}
@@ -63,13 +65,14 @@ export default function CheckoutTenderDialog({ tender, due, paid, pending, busy,
               + localize(". Khoản này được trừ vào chi phí phát sinh và đối soát khi trả phòng.",
                 ". Applied to new charges and settled at checkout.")}
         </p>
+        {valid && preview?.(amount)}
         <p className="mt-2 text-xs leading-5 text-slate-600">{cash
           ? localize("Chỉ ghi số tiền giữ lại sau khi trả tiền thối.", "Exclude any change returned to the guest.")
           : localize("Chỉ ghi nhận khi ngân hàng xác nhận tiền vào.", "Recorded upon bank confirmation.")}</p>
-        <div className="mt-5 flex flex-wrap gap-2">
+        <div className="sticky bottom-0 mt-5 flex flex-wrap gap-2 bg-white py-1">
           <button type="button" disabled={busy} onClick={onCancel}
             className="min-h-11 rounded-lg border border-slate-400 px-4 text-sm font-semibold">{localize("Hủy", "Cancel")}</button>
-          <button type="button" disabled={busy || !valid} onClick={() => onConfirm(amount)}
+          <button type="button" disabled={busy || !valid || !!disableSubmit} onClick={() => onConfirm(amount)}
             className="min-h-11 flex-1 rounded-lg bg-[#0F2A43] px-3 py-2 text-sm font-bold text-white disabled:bg-slate-500">
             {label}{valid && " " + formatVND(amount)}
           </button>

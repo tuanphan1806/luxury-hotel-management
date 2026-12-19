@@ -1,4 +1,4 @@
-import { createShiftStaff } from "../qa/staff-shift";
+import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { expect, test, type APIRequestContext } from "@playwright/test";
@@ -169,7 +169,9 @@ test("the last-room preview separates folio payment from group debt at all desk 
   await qaData(await d.api.post(d.folios, {slotIds: first, command: {...d.command(await d.quote(first)), billingMode: "GROUP"}}));
   const remaining = (await d.options()).occupied;
   await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
-  await page.getByRole("button", {name: "Trả từng căn", exact: true}).click();
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  await page.getByRole("tab",{name:"Theo căn"}).click();
+  await page.getByRole("button",{name:"Trả nhóm căn",exact:true}).click();
   const dialog = page.getByRole("dialog", {name: "Trả từng căn"});
   for (const room of remaining) await dialog.getByRole("checkbox", {name: room.name, exact: true}).check();
   const warning = dialog.getByRole("status").filter({hasText: "Đoàn còn thiếu"});
@@ -631,7 +633,11 @@ test("BAA Q7 stops grouped checkout until the extra dong is reconciled",async({r
 test("BAA room counter keeps the stay open after partial cash and shows group debt",async({request,page})=>{
   const d=await folioStay(request,"QA BAA UI",1,2,0,900000);
   const first=(await d.options()).occupied[0];
-  await openDesk(page,"/dashboard/reservations?reservationCode="+d.stay.reservationCode);
+  const user = await createShiftStaff(request,d.api.token);
+  const actor = await desk(request,user.username,user.password);
+  const close = await openStaffShift(request,d.api.token,actor.token);
+  try {
+  await openDesk(page,"/dashboard/reservations?reservationCode="+d.stay.reservationCode,user);
   await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
   const sheet=page.getByTestId("checkout-modal");
   await expect(sheet.getByRole("tab",{name:"Toàn đơn"})).toHaveAttribute("aria-selected","true");
@@ -659,6 +665,10 @@ test("BAA room counter keeps the stay open after partial cash and shows group de
   const invoice=await d.closeAndClean();
   expect(invoice.separatelySettledAmount).toBe(0);
   expect(invoice.netPaidAmount).toBe(1800000);
+  } finally {
+    const fresh = await desk(request,user.username,user.password);
+    await close(fresh.token);
+  }
 });
 
 type BankClaim = {bookingId:number;refundId:string;refundVersion:number;amount:number;refundCode:string;refundChannel:string};

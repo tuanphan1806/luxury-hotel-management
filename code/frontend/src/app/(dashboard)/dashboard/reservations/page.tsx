@@ -62,6 +62,7 @@ const ReservationInvoiceModal = dynamic(
 );
 import CheckoutTenderDialog, { type Tender } from "@/components/reservations/CheckoutTenderDialog";
 import CheckoutTenderActions from "@/components/reservations/CheckoutTenderActions";
+import StayCheckout from "@/components/reservations/StayCheckout";
 const RoomDepartureModal = dynamic(() => import("@/components/reservations/RoomDepartureModal"), { ssr: false });
 
 type ReservationStatus = "DRAFT" | "PAYMENT_PENDING" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
@@ -922,6 +923,7 @@ export default function ReservationsManagement() {
   const [manualQrFailed, setManualQrFailed] = useState(false);
   const [invoice, setInvoice] = useState<ReservationInvoice | null>(null);
   const [departureTarget, setDepartureTarget] = useState<ReservationItem | null>(null);
+  const [stayStart,setStayStart] = useState<{slot:number; purpose?:number; depart?:"GROUP"|"SEPARATE"}>();
   const [serviceReservationTarget, setServiceReservationTarget] = useState<ReservationItem | null>(null);
   const [reservationAuditTarget, setReservationAuditTarget] = useState<ReservationItem | null>(null);
   const [reservationAuditLogs, setReservationAuditLogs] = useState<ReservationAuditItem[]>([]);
@@ -1179,6 +1181,7 @@ export default function ReservationsManagement() {
 
   const closeReservationModal = () => {
     setTender(null);
+    setStayStart(undefined);
     checkInRequest.current++;
     setIsActionLoading(false);
     setIsChargeBreakdownOpen(false);
@@ -1366,7 +1369,17 @@ export default function ReservationsManagement() {
     if (Number.isSafeInteger(folioId) && folioId > 0) {
       void apiClient.get(`/api/reservations/${folioId}`).then(response => {
         const reservation = toData<ReservationItem>(response);
-        if (reservation.status === "CHECKED_IN") setDepartureTarget(reservation);
+        if (reservation.status === "CHECKED_IN") {
+          const saved = browserSession.getItem("stay_return:"+folioId);
+          const physical = Number(params.get("roomId"));
+          const target = reservation.rooms?.find(r=>r.roomId===physical && r.status==="CHECKED_IN");
+          if (saved || physical) {
+            browserSession.removeItem("stay_return:"+folioId);
+            const back = physical ? { slot:target?.id ?? -1 } : JSON.parse(saved || "{}");
+            setStayStart(back);
+            setPendingFinalPaymentId(folioId);
+          } else setDepartureTarget(reservation);
+        }
         window.history.replaceState(null, "", "/dashboard/reservations");
       }).catch(error => showToast(getApiErrorMessage(error, "Không mở được phiếu phòng"), "error"));
     }
@@ -3155,15 +3168,8 @@ export default function ReservationsManagement() {
         </button>
       )}
       {reservation.status === "CHECKED_IN" && (
-        <button type="button" onClick={() => openFinalPayment(reservation)} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white hover:bg-[#091E30]">
+        <button type="button" onClick={() => {setStayStart(undefined); void openFinalPayment(reservation);}} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white hover:bg-[#091E30]">
           {localize("Đối soát & trả phòng", "Settle & check out")}
-        </button>
-      )}
-      {reservation.status === "CHECKED_IN"
-        && (reservation.roomTypes?.reduce((sum, line) => sum + line.quantity, 0) || 0) > 1 && (
-        <button type="button" onClick={() => setDepartureTarget(reservation)} className="min-h-10 rounded-lg border border-[#0F2A43]/25 bg-white px-3 text-xs font-bold text-[#0F2A43]">
-          {(reservation.rooms?.filter(slot => slot.status === "CHECKED_IN").length ?? 2) > 0
-            ? localize("Trả từng căn", "Individual room checkout") : localize("Xem phiếu từng căn", "View room folios")}
         </button>
       )}
       {reservation.status === "CHECKED_OUT" && (
@@ -3978,6 +3984,24 @@ export default function ReservationsManagement() {
               <h2 id="checkout-reconciliation-title" className="mt-1 text-2xl font-bold text-[#0F2A43]">{localize("Đơn đặt phòng", "Reservation")} {selectedReservation.reservationCode}</h2>
               <p className="mt-1 text-sm text-[#66727C]">{localize("Kiểm tra tiền phòng, phụ phí và khoản đã thanh toán trước khi trả phòng.", "Review room charges, fees and payments before checkout.")}</p>
             </div>
+            {(selectedReservation.roomTypes?.reduce((sum,line)=>sum+line.quantity,0)??0)>1 ?
+              <div>
+                <div className="flex flex-wrap justify-between gap-1 px-6 pt-3 text-sm font-semibold">
+                  <span>{selectedReservation.customerName}</span>
+                  <span>{formatDate(selectedReservation.checkIn)} → {formatDate(selectedReservation.checkOut)}</span>
+                </div>
+                <StayCheckout key={selectedReservation.id} id={selectedReservation.id} start={stayStart}
+                  matched={finalPayment.reconciliationStatus==="MATCHED"} busy={isActionLoading}
+                  priceDetails={()=>setIsChargeBreakdownOpen(true)} editFee={openCheckoutAdditionalFee}
+                  escalate={openCheckoutEscalation}
+                  legacy={()=>{setDepartureTarget(selectedReservation);setSelectedReservation(null);setFinalPayment(null);}}
+                  refresh={()=>{void loadPendingRefunds();void loadReservations();void openFinalPayment(selectedReservation,false,true);}}
+                  completed={()=>{closeReservationModal();void loadReservations();showToast(localize("Đã trả phòng","Checked out"),"success");}}
+                  claim={id=>{
+                    const refund=pendingRefunds.find(r=>r.refundId===id && r.bookingId===selectedReservation.id);
+                    return refund ? renderRefundItem(refund,false) : null;
+                  }}/>
+              </div> : <>
             <div className={`mx-6 mt-5 rounded-xl border p-4 ${finalPayment.reconciliationStatus === "MATCHED" ? "border-emerald-200 bg-emerald-50" : "border-amber-300 bg-amber-50"}`}>
               <p className={`text-xs font-black uppercase tracking-wider ${finalPayment.reconciliationStatus === "MATCHED" ? "text-emerald-700" : "text-amber-800"}`}>{finalPayment.reconciliationStatus === "MATCHED" ? localize("Đối soát đã khớp", "Reconciliation matched") : localize("Đối soát chưa khớp", "Reconciliation mismatch")}</p>
               <div className="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-lg font-bold tabular-nums text-[#0F2A43]">
@@ -4144,6 +4168,7 @@ export default function ReservationsManagement() {
               {finalPayment.reconciliationStatus === "MATCHED" && <><button disabled={isActionLoading} onClick={openCheckoutAdditionalFee} className="min-h-11 rounded-lg border border-orange-300 bg-orange-50 px-5 py-3 text-xs font-bold uppercase tracking-wider text-orange-800 hover:bg-orange-100 disabled:opacity-50">{localize("Thêm / sửa phụ phí", "Add / edit fee")}</button><button disabled={isActionLoading} onClick={handleCheckOut} className="rounded-xl bg-rose-700 px-5 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-sm hover:bg-rose-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">{localize("Hoàn tất trả phòng", "Complete checkout")}</button></>}
               {finalPayment.reconciliationStatus === "MISMATCH" && <button type="button" disabled={isActionLoading} onClick={() => void openFinalPayment(selectedReservation)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-xs font-bold uppercase tracking-wider text-[#0F2A43] hover:bg-[#F1F0EA] disabled:opacity-50">{localize("Đối soát lại", "Recheck")}</button>}
             </div>
+            </>}
           </section>
         </ViewportModal>
       )}

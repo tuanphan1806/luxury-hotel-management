@@ -203,7 +203,6 @@ export default function RoomsManagement() {
   const [swapTargetRoomName, setSwapTargetRoomName] = useState("");
   const [isSwapLoading, setIsSwapLoading] = useState(false);
   const [checkoutRoomId, setCheckoutRoomId] = useState<number | null>(null);
-  const [checkoutConfirmation, setCheckoutConfirmation] = useState<{ reservationId: number; reservationCode: string; roomCount: number } | null>(null);
 
   // US: Housekeeping & Maintenance state variables
   const [confirmCleanOpen, setConfirmCleanOpen] = useState(false);
@@ -572,11 +571,7 @@ export default function RoomsManagement() {
         0,
       );
       if (roomCount > 1) {
-        setCheckoutConfirmation({
-          reservationId,
-          reservationCode: reservation.reservationCode || `#${reservationId}`,
-          roomCount,
-        });
+        router.push(`/dashboard/reservations?roomFolioId=${reservationId}&roomId=${roomId}`);
       } else {
         router.push(`/dashboard/reservations?finalPaymentId=${reservationId}`);
       }
@@ -1471,31 +1466,6 @@ export default function RoomsManagement() {
         </ViewportModal>
       )}
 
-      {checkoutConfirmation && (
-        <ViewportModal
-          open
-          onClose={() => setCheckoutConfirmation(null)}
-          labelledBy="checkout-room-warning-title"
-          busy={checkoutRoomId !== null}
-          panelClassName="max-w-md"
-          backdropClassName="bg-[#091E30]/65"
-          zIndexClassName="z-[90]"
-        >
-          <section className="flex min-h-0 flex-col">
-            <header className="border-b border-[#0F2A43]/10 px-6 py-5">
-              <p className="text-xs font-bold uppercase tracking-[0.14em] text-rose-700">{localize("Xác nhận trả phòng toàn đơn", "Confirm full reservation checkout")}</p>
-              <h2 id="checkout-room-warning-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Đơn đặt phòng", "Reservation")} {checkoutConfirmation.reservationCode}</h2>
-            </header>
-            <div className="px-6 py-5 text-sm leading-6 text-[#66727C]">
-              {localize("Phòng này thuộc đơn có", "This room belongs to a reservation with")} <strong className="text-[#0F2A43]">{checkoutConfirmation.roomCount} {localize("phòng", "rooms")}</strong>. {localize("Tiếp tục sẽ mở đối soát và trả toàn bộ phòng trong đơn, không chỉ phòng đang chọn.", "Continuing opens reconciliation and checks out the entire reservation, not only the selected room.")}
-            </div>
-            <footer className="flex justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
-              <Button variant="secondary" onClick={() => setCheckoutConfirmation(null)}>{localize("Hủy", "Cancel")}</Button>
-              <Button variant="danger" onClick={() => router.push(`/dashboard/reservations?finalPaymentId=${checkoutConfirmation.reservationId}`)}>{localize("Mở đối soát toàn đơn", "Open reservation reconciliation")}</Button>
-            </footer>
-          </section>
-        </ViewportModal>
-      )}
 
       {/* TOAST alerts */}
       {toast && (

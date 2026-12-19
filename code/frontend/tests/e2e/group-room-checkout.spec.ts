@@ -109,7 +109,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect((await post("/api/payments/result/" + pending.transactionId + "/abandon", {})).status()).toBe(204);
 
   await openReservation(unit.reservationCode);
-  const individual = page.getByRole("button", { name: "Trả từng căn", exact: true });
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  await page.getByRole("tab",{name:"Theo căn"}).click();
+  const individual = page.getByRole("button", { name: "Trả nhóm căn", exact: true });
   await expect(individual).toBeVisible({ timeout: 30_000 });
   await individual.scrollIntoViewIfNeeded();
   await capture("01-dashboard.png");
@@ -211,7 +213,11 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await page.getByRole("button", {name: "Đóng", exact: true}).click();
   await openReservation(newStay.reservationCode);
   await expect(page.getByRole("button", {name: "Đối soát & trả phòng", exact: true})).toBeVisible();
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  await expect(page.getByTestId("checkout-modal")).toBeVisible();
+  await expect(page.getByRole("tab",{name:"Theo căn"})).toHaveCount(0);
   await expect(individual).toHaveCount(0);
+  await page.getByRole("button",{name:"Đóng hộp thoại đối soát"}).click();
   const single = await get<Slots>(base(newStay) + "/room-departures");
   expect((await post(base(newStay) + "/room-departures/" + single.occupied[0].id + "/quote", { services: [], additionalFee: 0 })).status()).toBe(400);
 
@@ -376,7 +382,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     const receipts: Folio[] = [];
     if (size === 7) {
       await openReservation(group.reservationCode);
-      await page.getByRole("button", {name: "Trả từng căn", exact: true}).click();
+      await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+      await page.getByRole("tab",{name:"Theo căn"}).click();
+      await page.getByRole("button",{name:"Trả nhóm căn",exact:true}).click();
       const panel = page.getByRole("dialog");
       const firstPair = [options.occupied[0], options.occupied[5]];
       await panel.getByRole("checkbox", {name: firstPair[1].name, exact: true}).check();

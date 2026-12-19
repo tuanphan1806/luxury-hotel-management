@@ -1,0 +1,395 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
+import { apiClient, getApiErrorMessage } from "@/lib/api";
+import { browserSession } from "@/lib/browser-storage";
+import { formatVND as money } from "@/lib/checkout-reconciliation";
+import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
+import CheckoutTenderActions from "./CheckoutTenderActions";
+import CheckoutTenderDialog, { type Tender } from "./CheckoutTenderDialog";
+
+type Person = { id: number; name: string };
+type Units = { orderId: number; quantity: number };
+type Line = {
+  slotId: number; name: string; status: "OPEN" | "GROUP" | "SEPARATE"; guests: Person[];
+  cost: number; paid: number; reserved: number; maximum: number; due: number; surplus: number;
+  service: number; services: Units[]; fee: number; blocked: boolean; handedOverAt?: string;
+  revision: string; refundable: Record<string,number>;
+};
+type Source = {
+  paymentId: string; reference: string; label: string; method: string; status: string;
+  slotId?: number; payerId?: number; originalRoom?: string; received: number; accepted: number;
+  refunded: number; transferred: number; available: number; unmatched: number;
+  temporary: number; expected: number; time?: string; shiftId?: number; operatorId?: number;
+};
+type View = {
+  operator: string; revision: string; shiftId: number; rooms: Line[]; sources: Source[];
+  claims: { id: string; paymentId: string; payerId?: number; slotId?: number; amount: number; status: string; channel: string }[];
+  total: number; gross: number; net: number; refunded: number; due: number; surplus: number;
+  difference: number; commonCost: number; applicable: number; issued: number;
+  groupSurplus: number; free: number; held: number; shared: number; waiting: number; remainingFee: number;
+  services: {id: number; name: string; quantity: number}[];
+  blocked: boolean; legacy: boolean; refundable: Record<string,number>;
+};
+type Props = {
+  id: number; start?: {slot:number; purpose?:number; depart?:"GROUP"|"SEPARATE"}; matched: boolean; busy: boolean; priceDetails: () => void;
+  editFee: () => void; legacy: () => void; refresh: () => void;
+  completed: () => void; claim: (id: string) => ReactNode; escalate: () => void;
+};
+const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 py-2 text-sm font-bold hover:border-[#80632F] disabled:opacity-50";
+const primary = "min-h-11 rounded-lg bg-[#0F2A43] px-4 py-2 text-sm font-bold text-white hover:bg-[#091E30] disabled:opacity-50";
+const field = "block min-h-11 w-full min-w-0 rounded-lg border border-slate-400 bg-white px-3 py-2 text-base font-semibold";
+const invalid = (s:string) => !/^\d+$/.test(s) || !Number.isSafeInteger(Number(s));
+const cash = (v:number) => money(Math.abs(v));
+const row = (label:string,n:number) => <div className="flex flex-wrap justify-between gap-x-2"><span>{label}</span><strong>{money(n)}</strong></div>;
+
+export default function StayCheckout(props: Props) {
+  const {id, start, refresh} = props;
+  const router = useRouter();
+  const {localize:t} = useLanguage();
+  const [view,setView] = useState<View>();
+  const [scope,setScope] = useState(start?.slot ?? 0);
+  const [purpose,setPurpose] = useState(start?.purpose??0);
+  const [tender,setTender] = useState<Tender>();
+  const [credit,setCredit] = useState<string>();
+  const [payer,setPayer] = useState<number>();
+  const [depart,setDepart] = useState<"GROUP"|"SEPARATE"|undefined>(start?.depart);
+  const [error,setError] = useState("");
+  const [notice,setNotice] = useState("");
+  const [review,setReview] = useState(false);
+  const [saving,setSaving] = useState(false);
+  const [decision,setDecision] = useState<{id:string;type:"CASH"|"BANK"|"TRANSFER"}>();
+  const writing = useRef(false);
+  const serial = useRef(0);
+  const url = "/api/reservations/"+id+"/room-departures/settlement";
+  const load = useCallback(async () => {
+    const seq = ++serial.current;
+    const response = await apiClient.get<{data:View}>(url);
+    if (seq !== serial.current) return;
+    const v = response.data.data;
+    setView(v);
+    return v;
+  },[url]);
+  const revision = view?.revision;
+  const current = view?.rooms.find(r=>r.slotId===(scope || purpose));
+  const relevant = current?.revision ?? revision;
+  useEffect(()=>{
+    let canceled=false;
+    const update = async () => {
+      if (writing.current || canceled || document.hidden) return;
+      try {
+        const next = await load();
+        if(!next || canceled) return;
+        const nextRevision = next.rooms.find(r=>r.slotId===(scope || purpose))?.revision ?? next.revision;
+        if(relevant && relevant!==nextRevision && (tender || depart || credit!==undefined || decision)) {
+          setReview(true);
+          setDecision(undefined);
+        }
+      } catch(e) {
+        if(!canceled) setError(getApiErrorMessage(e,t("Không tải được phiếu. Hãy kiểm tra lại.","Unable to load the statement.")));
+      }
+    };
+    void update();
+    const timer=window.setInterval(update,5000);
+    window.addEventListener("focus",update);
+    return ()=>{ canceled=true; window.clearInterval(timer); window.removeEventListener("focus",update); };
+  },[load,scope,purpose,relevant,tender,depart,credit,decision,t]);
+  function select(slot:number, target=0) {
+    setScope(slot); setPurpose(target); setTender(undefined); setPayer(undefined);
+    setCredit(undefined); setDepart(undefined); setDecision(undefined);
+    setError(""); setNotice(""); setReview(false);
+  }
+  function openQr(transactionId:string){
+    browserSession.setItem("staff_room_folio_transaction",transactionId);
+    browserSession.setItem("stay_return:"+id,JSON.stringify({slot:scope,purpose,depart}));
+    router.push("/booking/payment-result?transactionId="+encodeURIComponent(transactionId));
+  }
+  async function write(kind:string, line?:Line, fields:Record<string,unknown>={}) {
+    if(!view || writing.current || review || props.busy) return;
+    writing.current=true;
+    ++serial.current;
+    setSaving(true); setError(""); setNotice("");
+    const data={action:kind,slotId:line?.slotId,revision:line?.revision ?? view.revision,
+      operator:view.operator,shiftId:view.shiftId,...fields};
+    const key="stay:"+id+":"+JSON.stringify(data);
+    try {
+      const {data:reply}=await apiClient.post<{data:{transactionId?:string}}>(url,data,
+        {headers:{"Idempotency-Key":getOrCreateIdempotencyKey(key)}});
+      clearIdempotencyKey(key);
+      if(kind==="CLOSE"){ props.completed(); return; }
+      if(kind==="SEPAY" && reply.data.transactionId){openQr(reply.data.transactionId); return;}
+      // Keep this response authoritative while the tender dialog unmounts.
+      // Changing tabs or closing a dialog must not invalidate a committed read.
+      await load();
+      setTender(undefined); setDecision(undefined); setCredit(undefined); setReview(false);
+      if(kind==="SEPARATE" || kind==="GROUP") select(-1);
+      refresh();
+      setNotice(kind==="CASH"?t("Đã ghi nhận tiền mặt. Khách vẫn đang ở.","Cash recorded. Stay remains open.")
+        :kind==="TRANSFER"?t("Đã chuyển vào tiền chung.","Transferred to the group.")
+        :kind==="REFUND"?t("Đã tạo hồ sơ hoàn, chưa xác nhận chi.","Refund opened. Payment not confirmed.")
+        :t("Đã cập nhật phiếu.","Statement updated."));
+    } catch(e) {
+      setTender(undefined); setDecision(undefined); setReview(true);
+      setError(getApiErrorMessage(e,t("Chưa rõ kết quả. Kiểm tra lịch sử trước khi tiếp tục.","Check history before continuing.")));
+      await load().catch(()=>undefined);
+    } finally {writing.current=false;setSaving(false);}
+  }
+  const busy=props.busy||saving;
+  const retry=async()=>{
+    try {await load();refresh();setError("");setReview(false);}
+    catch(e){setError(getApiErrorMessage(e,t("Không thể làm mới phiếu.","Cannot refresh statement.")));}
+  };
+  const warning=(review || error) && <div role="alert" className="my-2 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">
+    {error || t("Dữ liệu đã thay đổi. Kiểm tra lại căn, người nộp, phí và nguồn tiền.","Room, payer, charges or credit changed. Review the statement.")}
+    <button type="button" className={button+" mt-1 block"} disabled={busy} onClick={()=>void retry()}>{t("Kiểm tra lại trạng thái","Refresh status")}</button>
+  </div>;
+  if(!view) return <div className="p-5">{warning || t("Đang đối soát…","Checking payments…")}</div>;
+  const whole=scope===0;
+  const active=view.rooms.filter(r=>r.status==="OPEN");
+  const people=view.rooms.flatMap(r=>r.guests);
+  const who=(key?:number)=>people.find(p=>p.id===key)?.name ?? t("Xác minh theo nguồn gốc","Verify against receipt");
+  const picked=payer ?? (current?.guests.length===1 ? current.guests[0].id : undefined);
+  const shared=credit??String(current?.reserved??0);
+  const amount=Number(shared);
+  const bad=invalid(shared)||amount>(current?.maximum??0);
+  const due=current?current.cost-current.paid-(bad?0:amount):view.due-view.groupSurplus;
+  const groupTools=!view.legacy && !view.sources.some(p=>p.payerId) && view.rooms.every(r=>!r.reserved && !r.handedOverAt && !r.fee && !r.services.length);
+  const ready=!view.blocked&&!view.surplus&&!view.due;
+  const stop=busy || review || !!error || !!(current?.blocked??view.blocked) || bad;
+  const status=(line:Line)=> line.status==="GROUP"?t("Đã trả gộp","Grouped checkout")
+    :line.status==="SEPARATE"?t("Đã chốt riêng","Invoiced separately"):t("Đang ở","In house");
+  const roomName=(line:Line)=>(t("Căn","Room")+" ")+line.name;
+  const balance=(line:Line)=>line.blocked?t("Chờ đối soát","Pending review")
+    :line.surplus?(t("Trả trước dư","Prepaid credit")+" ")+money(line.surplus)
+    :!line.due?t("Đã thu đủ","Paid"):ready?t("Toàn đơn đã đủ","Group is covered"):(t("Còn thiếu","Due")+" ")+money(line.due);
+  const amountLine=(n:number)=> n>0?(t("Còn thiếu","Due")+" ")+cash(n):n<0?(t("Trả trước dư","Prepaid credit")+" ")+cash(n):t("Đã thu đủ","Paid");
+  const groupLabel=view.due?(t("Toàn đơn còn thiếu","Group due")+" ")+money(view.due)
+    :ready?t("Toàn đơn đã đủ","Group is covered"):t("Toàn đơn còn khoản cần xử lý","Group has unresolved items");
+  const projection=(n:number)=>{
+    const extra=current?Math.max(0,current.paid+n-current.cost)-current.surplus:0;
+    const difference=view.difference-n;
+    const privateSurplus=view.surplus-view.groupSurplus+extra;
+    return <div className="mt-2 rounded-lg bg-[#F1F0EA] p-3 text-sm">
+      {row(t("Toàn đơn còn thu","Group still due"),Math.max(0,difference+privateSurplus))}
+      {row(t("Tổng dư sau thu","Total credit after payment"),Math.max(privateSurplus,-difference))}
+      {current && row(t("Chung còn dành sau thu","Shared credit retained"),Math.max(0,Math.min(amount,current.cost-current.paid-n)))}
+    </div>;
+  };
+  const creditField=current && (view.free>0 || current.reserved>0) && <div className="mt-3 rounded-lg bg-[#F1F0EA] p-3">
+    {row(t("Chung còn có thể sử dụng","Available shared credit"),view.free)}
+    <label className="mt-2 block font-semibold">{t("Sử dụng tiền đã thu","Use shared receipts")}
+      <input type="text" inputMode="numeric" autoComplete="off" className={field} value={shared}
+        aria-invalid={bad} disabled={busy||current.blocked} onFocus={e=>e.target.select()} onChange={e=>setCredit(e.target.value)}/>
+    </label>
+    <div className="mt-2 flex flex-wrap gap-2">
+      <button type="button" className={button} disabled={busy||current.blocked} onClick={()=>setCredit("0")}>{t("Không sử dụng","Do not use")}</button>
+      <button type="button" className={button} disabled={busy||current.blocked} onClick={()=>setCredit(String(current.maximum))}>{t("Dùng tối đa","Use maximum")} · {money(current.maximum)}</button>
+      {amount!==current.reserved && !depart && <button type="button" className={primary} disabled={stop}
+        onClick={()=>void write("RESERVE",current,{useShared:amount})}>{(t("Xác nhận dùng","Apply")+" ")}{money(amount||0)}</button>}
+    </div>
+    {bad && <p role="alert">{(t("Nhập số nguyên từ 0 đến","Enter a whole amount from 0 to")+" ")}{money(current.maximum)}</p>}
+  </div>;
+  const actions=<CheckoutTenderActions disabled={stop} onCash={()=>setTender({method:"CASH",operator:view.operator})}
+    onQr={()=>setTender({method:"SEPAY",operator:view.operator})}/>;
+  const collect=due<=0?<details className="mt-3"><summary className="min-h-10 cursor-pointer font-bold underline">{t("Thu thêm","Collect more")}</summary>{actions}</details>:actions;
+  const rights=(line?:Line)=>{
+    const eligible=line?.refundable??view.refundable;
+    return Object.entries(eligible).map(([key,value])=>{
+      const source=view.sources.find(s=>s.paymentId===key);
+      if(!source) return null;
+      const move=decision?.id===key && decision.type==="TRANSFER";
+      const total=Object.entries(eligible).filter(([k])=>view.sources.find(s=>s.paymentId===k)?.payerId===source.payerId)
+        .reduce((sum,[,n])=>sum+n,0);
+      const disabled=busy||review||!!error||(line?.blocked??view.blocked);
+      return <div key={key} className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3">
+        <strong>{line?roomName(line):t("Tiền chung","Shared credit")} · {who(source.payerId)}</strong>
+        <p className="break-all text-xs">{source.reference} · {source.method}</p>
+        {row(t("Hoàn lại cho khách","Return to payer"),value)}
+        <div className="mt-2 flex flex-wrap gap-2">
+          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"CASH"})}>{t("Hoàn tiền mặt","Cash refund")}</button>
+          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"BANK"})}>{t("Hoàn QR","Bank refund")}</button>
+          {line && <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"TRANSFER"})}>{t("Chuyển vào tiền chung","Transfer to group")}</button>}
+        </div>
+        {decision?.id===key && <div className="mt-3 space-y-2 border-t border-amber-300 pt-3">
+          {row(t("Toàn đơn còn thu","Group still due"),Math.max(0,view.due-(move?total:0)))}
+          {row(t("Tổng dư còn xử lý sau bước này","Credit after this step"),move?view.surplus-Math.min(total,view.due):view.surplus-value)}
+          {move && <p>{t("Giữ quyền nhận lại theo người nộp ban đầu. Chỉ xác nhận khi khách đã đồng ý.","The payer keeps refund rights. Confirm only with their consent.")}</p>}
+          <button type="button" className={primary} disabled={disabled} onClick={()=>void write(move?"TRANSFER":"REFUND",line,{
+            paymentId:key,payerId:source.payerId,amount:move?total:value,confirmed:true,
+            channel:move?undefined:decision.type==="CASH"?"CASH_AT_COUNTER":"MANUAL_BANK_TRANSFER"})}>
+            {move?(t("Khách đồng ý chuyển","Consent received, transfer")+" ")+money(total)+(" "+t("vào tiền chung","to group"))
+              :(t("Tạo hồ sơ hoàn","Open refund")+" ")+money(value)+(decision.type==="CASH"?(" "+t("tiền mặt","cash")):" QR")}</button>
+          <button type="button" className={button} onClick={()=>setDecision(undefined)}>{t("Hủy","Cancel")}</button>
+        </div>}
+      </div>;
+    });
+  };
+  const open=active[0];
+  const history=view.sources.filter(p=>whole || scope===-1 || p.slotId===scope);
+  const pending=history.filter(p=>p.status==="PENDING" || p.unmatched>0);
+  const allocation=current && <details className="mt-3">
+    <summary className="min-h-10 cursor-pointer font-bold">{t("Dịch vụ và phụ phí của căn","Room services and fees")} · {money(current.fee+current.service)}</summary>
+    <form key={current.revision} className="space-y-2" onSubmit={e=>{
+      e.preventDefault();
+      const form=new FormData(e.currentTarget);
+      const services=view.services.map(s=>({orderId:s.id,quantity:Number(form.get("service-"+s.id))})).filter(s=>s.quantity>0);
+      void write("ALLOCATE",current,{services,fee:Number(form.get("fee"))});
+    }} onKeyDown={e=>{if(e.key==="Enter" && e.target instanceof HTMLInputElement)e.preventDefault();}}>
+      {view.services.map(s=><label key={s.id} className="block">{s.name} · {t("Số lượng","Quantity")}
+        <input type="number" className={field} min="0" max={s.quantity} name={"service-"+s.id}
+          defaultValue={current.services.find(x=>x.orderId===s.id)?.quantity??0}/></label>)}
+      <label className="block">{t("Phụ phí từ đơn","Fee from the order")} · {(t("Tối đa","Up to")+" ")}{money(current.fee+view.remainingFee)}
+        <input className={field} type="number" inputMode="numeric" min="0" max={current.fee+view.remainingFee} name="fee" defaultValue={current.fee}/></label>
+      <button type="button" className={button} onClick={props.editFee}>{t("Thêm / sửa phụ phí","Add / edit fee")}</button>
+      <button className={button} type="submit" disabled={stop}>{t("Xác nhận phân bổ","Assign to room")}</button>
+    </form>
+  </details>;
+  const canDepart=current && current.status==="OPEN" && !whole;
+  return <div className="space-y-4 p-4 text-sm leading-6 tabular-nums text-[#0F2A43] [overflow-wrap:anywhere] sm:p-6">
+    <div role="tablist" aria-label={t("Phạm vi","Scope")} className="grid grid-cols-2 rounded-xl bg-[#F1F0EA] p-1">
+      {[t("Toàn đơn","Whole stay"),t("Theo căn","By room")].map((name,i)=>
+        <button role="tab" type="button" key={name} disabled={busy} aria-selected={whole===(i===0)}
+          onClick={()=>select(i===0?0:-1)} className={"min-h-11 rounded-lg text-sm font-bold "+(whole===(i===0)?"bg-[#0F2A43] text-white":"")}>{name}</button>)}
+    </div>
+    {warning}
+    {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 font-semibold text-emerald-900">{notice}</p>}
+    <div className={"rounded-xl border p-4 "+(ready?"border-emerald-200 bg-emerald-50":"border-amber-300 bg-amber-50")}>
+      <div className="flex flex-wrap justify-between gap-1"><strong className="text-base">{groupLabel}</strong>
+        <span>{t("Đang ở","In house")} · {active.length}/{view.rooms.length}</span></div>
+      {view.surplus>0 && row(t("Dư cần xử lý","Credit to resolve"),view.surplus)}
+      {view.blocked && <p>{t("Đang chờ thu, hoàn hoặc đối soát. Kiểm tra lịch sử trước khi tiếp tục.","Payment, refund or reconciliation pending. Check history.")}</p>}
+      {whole && <>
+        {row(t("Chi phí chưa lập hóa đơn","Unbilled charges"),view.total)}
+        {row(t("Tiền đã thu","Gross receipts"),view.gross)}
+        {row(t("Đã hoàn","Refunded"),view.refunded)}
+        {row(t("Thu ròng thực tế","Net received"),view.net)}
+        {row(t("Tiền được trừ lần này","Credit applied now"),Math.max(0,view.applicable-view.surplus))}
+        {row(t("Chênh lệch ròng","Net difference"),view.difference)}
+      </>}
+      {row(t("Chung còn có thể sử dụng","Shared credit available"),view.free)}
+      {view.held>0 && row(t("Giữ tạm cho QR","Temporary QR hold"),view.held)}
+    </div>
+    {view.legacy && <button type="button" className={button} onClick={props.legacy}>{t("Mở phiếu đang xử lý","Open active room folio")}</button>}
+    {pending.map(p=><div key={p.paymentId} className="rounded-xl bg-sky-50 p-3">
+      <b>{p.label} · {p.unmatched?t("Đã nhận tiền · Chờ đối soát","Received · Review pending"):t("Chờ khách chuyển","Waiting for transfer")}</b>
+      {row(t("Lệnh QR","QR order"),p.expected)}
+      {row(t("Thực nhận","Received"),p.received)}
+      {row(t("Đã áp dụng","Accepted"),p.accepted)}
+      {!!p.unmatched && row(t("Ngoài lệnh","Unmatched"),p.unmatched)}
+      {p.status==="PENDING" && !view.legacy && <button type="button" disabled={busy} className={button} onClick={()=>openQr(p.paymentId)}>
+        {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
+    </div>)}
+    {view.claims.filter(c=>whole || scope===-1 || c.slotId===scope).map(c=><div key={c.id} className="rounded-xl border border-slate-200 p-3">
+      <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {who(c.payerId)}</b>
+      <p className="text-xs">{c.id} · {c.channel==="CASH_AT_COUNTER"?t("Tiền mặt","Cash"):"QR"}</p>
+      {c.status==="AWAITING_CUSTOMER_INFO" && <p>{t("Xác minh đúng người nhận. Khách bổ sung thông tin tại Đơn của tôi.","Verify the recipient. Guests can add bank details under My bookings.")}</p>}
+      {c.status!=="SUCCEEDED" && props.claim(c.id)}
+    </div>)}
+    {whole && <div className="space-y-2">
+      <p className="font-bold">{t("Căn sắp trả","To check out")} · {active.map(l=>l.name).join(", ")||"—"}</p>
+      {row(t("Chi phí chung và điều chỉnh","Shared costs and adjustments"),view.commonCost)}
+      {row(t("Đã chốt riêng","Separately settled"),view.issued)}
+      {view.rooms.map(r=><div className="rounded-lg border border-slate-200 p-3" key={r.slotId}>
+        <div className="flex flex-wrap justify-between gap-2"><b>{roomName(r)} · {status(r)}</b><b>{money(r.cost)}</b></div>
+        {r.status!=="SEPARATE" && <p>{roomName(r)} {r.due===0 && !r.surplus && !r.blocked?t("đã đủ","paid"):balance(r)} · {t("Riêng","Private")} {money(r.paid)} · {t("Chung đã dành","Reserved")} {money(r.reserved)}</p>}
+        {rights(r)}
+      </div>)}
+      {rights()}
+      {view.due>0 && <p className="rounded-lg bg-[#F1F0EA] px-3 py-2">{t("Công nợ chung của đơn. Xác minh với đoàn và bàn giao số còn thiếu cho ca tiếp theo.","Group balance. Confirm with the party and hand over the remaining amount.")}</p>}
+      {active.length===1 && open && <div className="flex flex-wrap gap-2">
+        <button className={purpose?button:primary} type="button" onClick={()=>select(0)}>{t("Thu cho đoàn","Collect for group")}</button>
+        <button className={purpose?primary:button} type="button" onClick={()=>select(0,open.slotId)}>{(t("Thu cho căn","Collect for room")+" ")}{open.name}</button>
+      </div>}
+      {purpose>0 && creditField}
+      {!view.legacy && !view.blocked && collect}
+    </div>}
+    {!whole && <>
+      <div className="flex flex-wrap gap-2">
+        {active.length>0 && <button type="button" className={primary} disabled={busy} onClick={()=>select(0)}>{t("Trả hết","Check out all")}</button>}
+        {groupTools && !current && active.length>1 && <button type="button" className={button} disabled={busy} onClick={props.legacy}>
+          {t("Trả nhóm căn","Group room checkout")}</button>}
+        {current && <button className={button} type="button" onClick={()=>select(-1)}>{t("Danh sách căn","Room list")}</button>}
+      </div>
+      {canDepart && <div className="rounded-xl border border-slate-200 p-3">
+        <h3 className="text-lg font-bold">{roomName(current)} · {status(current)}</h3>
+        <p>{current.guests.map(g=>g.name).join(", ")}</p>
+        {row(t("Tổng phiếu","Room total"),current.cost)}
+        {row(t("Đã thu riêng còn áp dụng","Private credit"),current.paid)}
+        {row(t("Chung đã dành","Reserved"),current.reserved)}
+        {allocation}
+        {depart && <fieldset className="my-2 flex flex-wrap gap-2">
+          {(["GROUP","SEPARATE"] as const).map(mode=><label key={mode} className={button}>
+            <input type="radio" className="mr-2" name="billingMode" checked={depart===mode}
+              onChange={()=>{setDepart(mode);setCredit(undefined);setDecision(undefined);}}/>
+            {mode==="GROUP"?t("Gộp vào hóa đơn cuối","Include on final bill"):t("Thanh toán riêng","Invoice separately")}</label>)}
+        </fieldset>}
+        {depart!=="GROUP" && (!ready||depart==="SEPARATE"?creditField:
+          <details><summary className="min-h-10 cursor-pointer font-bold">{t("Thu riêng","Collect for room")}</summary>{creditField}{collect}</details>)}
+        <p className="mt-2 font-bold">{current.blocked?balance(current):depart==="GROUP"||ready&&!depart?groupLabel:amountLine(due)}</p>
+        {!current.blocked && depart!=="GROUP" && (!ready||depart==="SEPARATE") && collect}
+        {!!current.surplus && rights(current)}
+        {!depart?<button className={primary+" mt-3"} type="button" disabled={busy}
+          onClick={()=>{if(active.length===1) select(0);else {setDepart("GROUP");setCredit(undefined);}}}>
+            {(t("Trả căn","Check out room")+" ")}{current.name}</button>:<>
+          <p className="mt-3">{t("Tiếp tục ở","Staying")} · {active.filter(r=>r!==current).map(r=>r.name).join(", ")}</p>
+          <button type="button" className={primary+" mt-2 w-full"} disabled={stop||current.surplus>0||(depart==="SEPARATE"&&due!==0)}
+            onClick={()=>void write(depart,current,{useShared:depart==="GROUP"?0:amount})}>
+            {(t("Xác nhận trả căn","Confirm checkout of room")+" ")}{current.name}</button>
+          <button type="button" className={button+" mt-2"} onClick={()=>setDepart(undefined)}>{t("Quay lại","Back")}</button>
+        </>}
+        {current.handedOverAt?<p>{t("Đã xác nhận bàn giao","Handover confirmed")} · {current.handedOverAt.replace("T"," ").slice(0,19)}</p>
+          :<details className="mt-3"><summary className="cursor-pointer font-bold">{t("Ghi nhận bàn giao thực tế","Record actual handover")}</summary>
+            <p>{t("Chỉ ghi khi đã nhận lại căn. Chưa trả phòng hoặc chốt tiền.","Only after taking the room back. This does not close the stay or bill.")}</p>
+            <button type="button" className={button} disabled={stop} onClick={()=>void write("HANDOVER",current,{confirmed:true})}>
+              {(t("Xác nhận đã nhận lại căn","Confirm handover of room")+" ")}{current.name}</button></details>}
+      </div>}
+      {!canDepart && view.rooms.map(r=><div key={r.slotId} className="rounded-xl border border-slate-200 p-3">
+        <b>{roomName(r)} · {status(r)}</b>
+        <p>{balance(r)}</p>
+        <p>{t("Chi phí","Cost")} {money(r.cost)} · {t("Riêng","Private")} {money(r.paid)} · {t("Chung","Shared")} {money(r.reserved)}</p>
+        {r.status==="OPEN" && <div className="mt-2 flex flex-wrap gap-2">
+          <button type="button" className={button} onClick={()=>select(r.slotId)}>{(t("Xem căn","View room")+" ")}{r.name}</button>
+          <button type="button" className={primary} onClick={()=>{
+            if(active.length===1) select(0); else {select(r.slotId);setDepart("GROUP");}
+          }}>{(t("Trả căn","Check out room")+" ")}{r.name}</button>
+        </div>}
+      </div>)}
+    </>}
+    <details className="rounded-xl border border-slate-200 p-3">
+      <summary className="cursor-pointer font-bold">{t("Lịch sử và nguồn tiền","History and funding")} · {history.length}</summary>
+      {history.map(p=><div key={p.paymentId} className="mt-2 border-t pt-2">
+        <b>{p.label} · {p.method} · {who(p.payerId)}</b>
+        <p className="break-all text-xs">{p.reference} · {p.status} · {p.time ? new Date(p.time).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"}):"—"}</p>
+        {p.operatorId && <p>{t("Nhân viên","Operator")} #{p.operatorId} · {t("Ca","Shift")} {p.shiftId||"—"}</p>}
+        {row(t("Thực nhận","Received"),p.received)}
+        {row(t("Đã áp dụng","Accepted"),p.accepted)}
+        {row(t("Đã hoàn","Refunded"),p.refunded)}
+        {row(t("Đã chuyển chung","Transferred to group"),p.transferred)}
+        {row(t("Chờ đối soát","Unmatched"),p.unmatched)}
+      </div>)}
+    </details>
+    <div className="flex flex-wrap gap-2 border-t pt-3">
+      <button className={button} type="button" disabled={busy} onClick={()=>void retry()}>{t("Đối soát lại","Refresh")}</button>
+      <button className={button} type="button" onClick={props.priceDetails}>{t("Xem cách tính","View calculation")}</button>
+      <button className={button} type="button" onClick={props.editFee}>{t("Thêm phụ phí","Add fee")}</button>
+      <button className={button} type="button" onClick={props.escalate}>{t("Báo quản trị viên","Request review")}</button>
+      {whole && <button className={primary} type="button" disabled={busy||!ready||!props.matched||review||!!error}
+        onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}
+    </div>
+    {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued}
+      busy={busy} disableSubmit={!picked||stop||view.blocked} onCancel={()=>setTender(undefined)}
+      context={<>
+        {warning}
+        <p className="mt-2 font-bold">{current?(t("Thu cho căn","Collect for room")+" ")+current.name:t("Thu cho đoàn","Collect for group")}</p>
+        <label className="mt-2 block text-sm">{t("Người nộp theo hồ sơ","Payer on record")}
+          <select className={field} value={picked??""} onChange={e=>setPayer(Number(e.target.value))}>
+            <option value="">{t("Chọn người nộp","Select payer")}</option>
+            {people.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
+          </select>
+        </label>
+        {current && row(t("Tiền chung đang chọn","Selected credit"),amount)}
+      </>} preview={projection} onConfirm={n=>void write(tender.method,current,{payerId:picked,amount:n,useShared:amount})}/>}
+  </div>;
+}
