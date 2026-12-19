@@ -1,7 +1,9 @@
 package com.hotel.backend.service;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.dto.request.RoomFolioSelection;
+import com.hotel.backend.dto.request.WholeDongDeserializer;
 import com.hotel.backend.dto.response.RoomFolio;
 import com.hotel.backend.entity.*;
 import com.hotel.backend.exception.*;
@@ -37,12 +39,16 @@ public class StaySettlementService {
     private final ReservationAuditService audit;
 
     public enum Action { CASH, SEPAY, RESERVE, ALLOCATE, HANDOVER, TRANSFER, REFUND, GROUP, SEPARATE, CLOSE }
-    public record Command(@NotNull Action action, @Positive Long slotId, @NotBlank String revision,
-                          @NotBlank String operator, @NotNull @PositiveOrZero Long shiftId,
-                          @Positive Long payerId, @Positive @Max(9999999999L) Long amount,
-                          @PositiveOrZero Long useShared, Boolean confirmed, RefundChannel channel,
+    public record Command(@NotNull Action action,
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @Positive Long slotId,
+                          @NotBlank String revision, @NotBlank String operator,
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @NotNull @PositiveOrZero Long shiftId,
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @Positive Long payerId,
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @Positive @Max(9999999999L) Long amount,
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @PositiveOrZero Long useShared,
+                          Boolean confirmed, RefundChannel channel,
                           String paymentId, @Size(max=100) List<RoomFolioSelection.@Valid @NotNull Units> services,
-                          @PositiveOrZero Long fee) {}
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @PositiveOrZero Long fee) {}
     public record Result(String transactionId, String folioNumber, List<String> refundIds) {
         static Result done() { return new Result(null, null, List.of()); }
     }
