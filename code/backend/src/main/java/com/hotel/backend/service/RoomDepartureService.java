@@ -93,7 +93,7 @@ public class RoomDepartureService {
         return calculation.quote();
     }
 
-    private record Charge(ReservationRoom slot, int guests, int extras, BigDecimal room,
+    record Charge(ReservationRoom slot, int guests, int extras, BigDecimal room,
                           BigDecimal extra, BigDecimal includedLate) {}
     private record Calculation(List<Charge> charges, List<RoomServiceAllocation> services, List<Guest> guests,
                                boolean lastOccupied, long previouslyIssued, long remainingGroupTotal, Quote quote, RoomFolioPayments.Progress collection) {}
@@ -124,7 +124,7 @@ public class RoomDepartureService {
         }
     }
 
-    private List<RoomServiceAllocation> allocateServices(Reservation r, List<ReservationRoom> all, RoomFolioSelection selection) {
+    List<RoomServiceAllocation> allocateServices(Reservation r, List<ReservationRoom> all, RoomFolioSelection selection) {
         if (selection.additionalFee() > remainingFee(r, all)) throw invalid("Phụ phí vượt phần chưa phân bổ trên đơn.");
         Map<Long, RoomFolio.ServiceLine> choices = new HashMap<>();
         availableServices(all, orders.findDetailedByReservationId(r.getId())).forEach(s -> choices.put(s.id(), s));
@@ -140,7 +140,43 @@ public class RoomDepartureService {
         return result;
     }
 
+    record Tariff(List<Charge> charges, BigDecimal projected) {}
+
+    Tariff tariff(Reservation r, List<ReservationRoom> selected, List<Guest> leavingGuests, LocalDateTime at) {
+        Map<Long, Integer> counts = new HashMap<>();
+        leavingGuests.forEach(g -> counts.merge(g.getReservationRoom().getId(), 1, Integer::sum));
+        List<Charge> charges = new ArrayList<>();
+        BigDecimal projected;
+        if (pricing.supports(r)) {
+            var projection = pricing.project(r, at);
+            projected = projection.projectedTotalAmount();
+            Map<Long, LineBalance> perLine = new HashMap<>();
+            projection.lines().forEach(l -> perLine.put(l.reservationLine().getId(), new LineBalance(l)));
+            for (var slot : selected) {
+                charges.add(perLine.get(slot.getReservationRoomType().getId()).take(slot, counts.getOrDefault(slot.getId(), 0)));
+            }
+        } else {
+            projected = legacy.project(r, at).total();
+            for (var slot : selected) {
+                var amount = legacy.active(r, slot.getReservationRoomType(), at);
+                charges.add(new Charge(slot, counts.getOrDefault(slot.getId(), 0), 0,
+                        amount.base().add(amount.late()), BigDecimal.ZERO, amount.late()));
+            }
+        }
+        return new Tariff(charges, projected);
+    }
+
+    record Exact(Charge charge, Map<String,Long> sources, long qr) {}
+
     private Calculation prepare(Reservation r, List<Long> slotIds, RoomFolioSelection selection, LocalDateTime at) {
+        if (slots.findAllByReservationId(r.getId()).stream().anyMatch(s -> s.getSettlementTerms() != null)
+                || payments.findByReservationId(r.getId()).stream().anyMatch(p -> p.getStayTender() != null)) {
+            throw invalid("Đơn đã có phiếu theo căn. Hãy mở lại Đối soát & trả phòng để dùng đúng nguồn.");
+        }
+        return prepare(r, slotIds, selection, at, null);
+    }
+
+    private Calculation prepare(Reservation r, List<Long> slotIds, RoomFolioSelection selection, LocalDateTime at, Exact exact) {
         var collection = folioPayments.current(r.getId());
         folioPayments.checkSelection(collection, new RoomFolioCollection.Pick(slotIds, selection));
         if (r.getStatus() != ReservationStatus.CHECKED_IN) throw invalid("Đơn phải đang lưu trú.");
@@ -164,32 +200,27 @@ public class RoomDepartureService {
         var services = allocateServices(r, all, selection);
         var leavingGuests = guests.findAllByReservationId(r.getId()).stream()
                 .filter(g -> g.getCheckedOutAt() == null && wanted.contains(g.getReservationRoom().getId())).toList();
-        Map<Long, Integer> counts = new HashMap<>();
-        leavingGuests.forEach(g -> counts.merge(g.getReservationRoom().getId(), 1, Integer::sum));
-        List<Charge> charges = new ArrayList<>();
-        BigDecimal projected;
-        if (pricing.supports(r)) {
-            var projection = pricing.project(r, at);
-            projected = projection.projectedTotalAmount();
-            Map<Long, LineBalance> perLine = new HashMap<>();
-            projection.lines().forEach(l -> perLine.put(l.reservationLine().getId(), new LineBalance(l)));
-            for (var slot : selected) {
-                charges.add(perLine.get(slot.getReservationRoomType().getId()).take(slot, counts.getOrDefault(slot.getId(), 0)));
-            }
-        } else {
-            projected = legacy.project(r, at).total();
-            for (var slot : selected) {
-                var amount = legacy.active(r, slot.getReservationRoomType(), at);
-                charges.add(new Charge(slot, counts.getOrDefault(slot.getId(), 0), 0,
-                        amount.base().add(amount.late()), BigDecimal.ZERO, amount.late()));
-            }
-        }
+        Tariff prices = tariff(r, selected, leavingGuests, at);
+        List<Charge> charges = exact == null ? prices.charges() : List.of(exact.charge());
+        BigDecimal projected = prices.projected();
         BigDecimal room = charges.stream().map(Charge::room).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal extra = charges.stream().map(Charge::extra).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal service = services.stream().map(RoomServiceAllocation::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
         long total = Math.addExact(room.add(extra).add(service).longValueExact(), selection.additionalFee());
         long previouslyIssued = all.stream().map(ReservationRoom::getDeparture).filter(Objects::nonNull)
                 .mapToLong(d -> d.getAllocatedPayment().longValueExact()).sum();
+        if (exact != null) {
+            long credit = selection.useCredit();
+            long cash = total - credit - exact.qr();
+            boolean last = all.stream().filter(s -> s.getStatus() == AssignStatus.CHECKED_IN).count() == selected.size();
+            if (last || collection != null || cash < 0 || !exact.sources().isEmpty() && total != StayFunds.sum(exact.sources())) {
+                throw invalid("Phiếu thanh toán đã thay đổi. Hãy kiểm tra lại.");
+            }
+            var snapshot = new Quote(room, extra, service, selection.additionalFee(), total, credit, credit, credit,
+                    0L, cash, exact.qr(), "", 0);
+            return new Calculation(charges, services, leavingGuests, false, previouslyIssued,
+                    projected.longValueExact() - previouslyIssued, snapshot, null);
+        }
         var funding = folioPayments.funding(r.getId(), previouslyIssued);
         long netPaid = funding.netPaid();
         long allocated = funding.netSeparate();
@@ -245,14 +276,25 @@ public class RoomDepartureService {
 
     @Transactional
     public RoomFolio depart(Long id, List<Long> slotIds, Command command, User operator, HttpServletRequest request) {
+        return finish(id, slotIds, command, operator, request, null);
+    }
+
+    RoomFolio finish(Long id, List<Long> slotIds, Command command, User operator, HttpServletRequest request, Exact exact) {
         Reservation r = reservations.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         LocalDateTime now = LocalDateTime.now();
-        Calculation calculation = prepare(r, slotIds, command.selection(), now);
+        Calculation calculation = exact == null ? prepare(r, slotIds, command.selection(), now)
+                : prepare(r, slotIds, command.selection(), now, exact);
         List<ReservationRoom> selected = calculation.charges().stream().map(Charge::slot).toList();
         lockSelected(calculation, command.selection());
         var quote = calculation.quote();
         boolean separate = command.billingMode() == RoomBillingMode.SEPARATE;
-        checkSettlementAllowed(id, calculation, command.billingMode());
+        if (exact == null) checkSettlementAllowed(id, calculation, command.billingMode());
+        else if (separate && quote.total() > calculation.remainingGroupTotal()) {
+            throw invalid("Phần tách vượt tổng còn lại sau giảm giá của đoàn.");
+        }
+        if (exact == null && !separate && refunds.checkoutFunds(id).blocked()) {
+            throw invalid("Còn khoản chờ đối soát. Hãy kiểm tra tiền nhận và hoàn trước khi trả gộp.");
+        }
         var collection = calculation.collection();
         if (collection != null && (collection.pendingTransactionId() != null || quote.cashDue() != 0)) {
             throw invalid("Phiếu chưa thu đủ hoặc mã QR đang chờ xác nhận.");
@@ -297,7 +339,10 @@ public class RoomDepartureService {
         }
         first.getDepartureServices().addAll(calculation.services());
         calculation.guests().forEach(g -> g.setCheckedOutAt(now));
-        if (separate) folioPayments.issue(id, collectionId, quote.total(), calculation.previouslyIssued());
+        if (separate) {
+            if (exact != null) folioPayments.issueExact(collectionId, exact.sources());
+            else folioPayments.issue(id, collectionId, quote.total(), calculation.previouslyIssued());
+        }
         if (calculation.lastOccupied()) r.setActualCheckOut(now);
         var folio = RoomFolio.from(selected);
         audit.record(r, "RESERVATION_ROOM", String.valueOf(first.getId()), ReservationAuditAction.PARTIAL_CHECK_OUT,

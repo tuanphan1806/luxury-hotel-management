@@ -90,6 +90,9 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class ReservationServiceImpl implements ReservationService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.hotel.backend.service.StaySettlementService settlements;
 
     private final ReservationRepository          reservationRepository;
     private final ReservationRoomTypeRepository  reservationRoomTypeRepository;
@@ -2591,6 +2594,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         Long version = reservation.getVersion();
         applyCheckoutPricing(reservation, LocalDateTime.now(), false);
         var funds = paymentRefundService.checkoutFunds(reservationId);
+        if (settlements != null && settlements.managed(reservationId) && funds.uncovered() == 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy chọn đúng nguồn và người nhận trong Đối soát & trả phòng.");
+        }
         long refundableAmount = Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
         long uncoveredRequiredRefund = funds.uncovered();
         if (request.getExpectedRefundAmount() != null || request.getPaymentRevision() != null
@@ -3165,7 +3171,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                         reservation.getId(), PaymentPurpose.WALK_IN, PaymentStatus.PENDING);
         long outstandingAmount = Math.max(0L, projected.totalAmount() - acceptedAmount);
         long deltaAmount = acceptedAmount - projected.totalAmount();
+        var scoped = settlements == null ? null : settlements.current(reservation);
+        if (scoped != null) outstandingAmount = scoped.due();
         List<String> blockers = new ArrayList<>();
+        if (scoped != null && scoped.surplus() > 0) blockers.add("Còn dư theo nguồn " + scoped.surplus() + " VND cần xử lý");
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN) {
             blockers.add("Reservation không ở trạng thái CHECKED_IN");
         }

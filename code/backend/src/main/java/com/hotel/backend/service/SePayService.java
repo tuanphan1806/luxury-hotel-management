@@ -65,6 +65,9 @@ import java.util.regex.Pattern;
 @Service
 @RequiredArgsConstructor
 public class SePayService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.hotel.backend.service.StaySettlementService settlements;
 
     private static final Pattern PAYMENT_CODE = Pattern.compile("(?i)LP[0-9A-Z]{8,38}");
     private static final Pattern REFUND_CODE = Pattern.compile(
@@ -1036,6 +1039,9 @@ public class SePayService {
                 || (!recoveredOnTime && transaction.getStatus() == PaymentStatus.CANCELLED)
                 || (!recoveredOnTime && !canAcceptSuccessfulPayment(
                 transaction, event.getProviderOccurredAtUtc()));
+        if (!latePayment && transaction.getStayTender() != null) {
+            latePayment = !settlements.acceptInstruction(transaction, receivedAmount < expected);
+        }
         if (latePayment || receivedAmount < expected) {
             boolean underpayment = !latePayment && receivedAmount < expected;
             transaction.setStatus(PaymentStatus.SUCCESS);
@@ -1084,7 +1090,8 @@ public class SePayService {
         long acceptedCapacity = Math.max(0L, reservationTotal - paidBefore);
         // An advance is authorized only by the original order. A lower bill cannot enlarge
         // it and a transfer above the QR still goes through the existing excess workflow.
-        long acceptedAmount = Math.min(expected, acceptedCapacity + transaction.authorizedAdvance());
+        long acceptedAmount = transaction.getStayTender() == null
+                ? Math.min(expected, acceptedCapacity + transaction.authorizedAdvance()) : expected;
 
         transaction.setStatus(PaymentStatus.SUCCESS);
         transaction.setAcceptedAmount(acceptedAmount);

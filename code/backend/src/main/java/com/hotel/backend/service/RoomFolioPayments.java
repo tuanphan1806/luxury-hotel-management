@@ -85,6 +85,11 @@ public class RoomFolioPayments {
             if (remaining == 0) break;
         }
         if (remaining != 0) throw new AppException(ErrorCode.INVALID_REQUEST, "Số tiền khả dụng không đủ để lập phiếu.");
+        issueExact(collectionId, applied);
+    }
+
+    void issueExact(Long collectionId, Map<String,Long> applied) {
+        var collection = collections.getReferenceById(collectionId);
         var pick = collection.getSelection();
         collection.setSelection(new RoomFolioCollection.Pick(pick.slotIds(), pick.selection(), applied));
         collection.setClosedAt(LocalDateTime.now());

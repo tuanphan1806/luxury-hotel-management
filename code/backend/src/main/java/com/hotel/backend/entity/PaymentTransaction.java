@@ -90,7 +90,7 @@ public class PaymentTransaction {
 
     /** SUCCESS records a bank receipt. Only this comparison verifies the ordered amount. */
     public Boolean wholeStayQrMatched() {
-        if (collectionIntent == null || provider != PaymentProvider.SEPAY || receivedAmount == null
+        if ((collectionIntent == null && stayTender == null) || provider != PaymentProvider.SEPAY || receivedAmount == null
                 || status != PaymentStatus.SUCCESS) return null;
         return receivedAmount.equals(expectedAmount)
                 && receivedAmount.equals(acceptedAmount);

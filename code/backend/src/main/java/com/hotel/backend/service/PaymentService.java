@@ -5,6 +5,7 @@ import com.hotel.backend.dto.response.PaymentResponse;
 import com.hotel.backend.dto.response.PaymentRefundResponse;
 
 import com.hotel.backend.entity.PaymentTransaction;
+import com.hotel.backend.entity.StayTender;
 import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.event.CheckoutReconciliationChangedEvent;
@@ -82,6 +83,31 @@ public class PaymentService {
 
     private PaymentResponse createOnlinePayment(PaymentRequest request, HttpServletRequest httpRequest, User currentUser,
                                                 String guestToken, Long folioAmount, Long collectionId) {
+        return createOnlinePayment(request, httpRequest, currentUser, guestToken, folioAmount, collectionId, null);
+    }
+
+    // Only called after locking and revalidating the stay, payer, drawer and funding.
+    PaymentResponse collectStay(Long bookingId, StayTender tender, long amount, PaymentProvider method,
+                                User operator, HttpServletRequest http) {
+        PaymentRequest payment = new PaymentRequest();
+        payment.setBookingId(bookingId);
+        payment.setPurpose(PaymentPurpose.FINAL_PAYMENT);
+        payment.setProvider(method);
+        payment.setOrderInfo(tender.slotId() == null ? "Thu thêm toàn đơn" : "Thu riêng căn " + tender.roomName());
+        return method == PaymentProvider.CASH
+                ? createCashPayment(payment, http, operator, amount, null, tender)
+                : createOnlinePayment(payment, http, operator, null, amount, null, tender);
+    }
+
+    private long stayAmount(long amount, PaymentBalanceCalculator.PaymentBalance balance) {
+        if (amount <= 0 || amount > MAX_WHOLE_DONG - balance.paidAmount()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Số tiền muốn thu nằm ngoài giới hạn cho phép.");
+        }
+        return amount;
+    }
+
+    private PaymentResponse createOnlinePayment(PaymentRequest request, HttpServletRequest httpRequest, User currentUser,
+                                                String guestToken, Long folioAmount, Long collectionId, StayTender tender) {
         String ipAddress = clientIpResolver.resolve(httpRequest);
         // Lock the payment aggregate before validation and insert. This prevents
         // concurrent requests from both observing an unpaid balance and creating
@@ -107,7 +133,9 @@ public class PaymentService {
         // Số tiền và mục đích phải khớp với phiên cũ trước khi cho
         // phép idempotent reuse; không trả nhầm QR đã cũ khi phụ phí thay đổi.
         var balance = collectibleBalance(reservation);
-        long amount = collectionAmount(request, reservation, currentUser, balance, folioAmount, PaymentProvider.SEPAY);
+        long amount = tender == null
+                ? collectionAmount(request, reservation, currentUser, balance, folioAmount, PaymentProvider.SEPAY)
+                : stayAmount(folioAmount, balance);
         PaymentPurpose purpose = resolvePaymentPurpose(reservation, request.getPurpose());
         // Expiry may be due between scheduler runs. Use the same aggregate transition
         // as the scheduler, never release a deposit or a room-folio hold here.
@@ -121,8 +149,8 @@ public class PaymentService {
                 }
             }
         }
-        PaymentTransaction reusablePayment = findReusablePendingPayment(reservation, amount, purpose, collectionId);
-        if (collectionId == null && reservation.getStatus() == ReservationStatus.CHECKED_IN) {
+        PaymentTransaction reusablePayment = tender == null ? findReusablePendingPayment(reservation, amount, purpose, collectionId) : null;
+        if (tender == null && collectionId == null && reservation.getStatus() == ReservationStatus.CHECKED_IN) {
             // The quote may have been opened before the QR or while it was pending.
             validateQrQuote(request, balance, reusablePayment != null ? reusablePayment : expired);
         }
@@ -155,6 +183,7 @@ public class PaymentService {
         PaymentTransaction transaction = PaymentTransaction.builder()
                 .reservation(reservation)
                 .txnRef(txnRef)
+                .stayTender(tender)
                 .roomFolioCollectionId(collectionId)
                 .provider(PaymentProvider.SEPAY)
                 .purpose(purpose)
@@ -245,6 +274,11 @@ public class PaymentService {
     @Transactional
     PaymentResponse createCashPayment(PaymentRequest request, HttpServletRequest httpRequest, User currentUser,
                                       Long roomFolioAmount, Long collectionId) {
+        return createCashPayment(request, httpRequest, currentUser, roomFolioAmount, collectionId, null);
+    }
+
+    private PaymentResponse createCashPayment(PaymentRequest request, HttpServletRequest httpRequest, User currentUser,
+                                              Long roomFolioAmount, Long collectionId, StayTender tender) {
         String ipAddress = clientIpResolver.resolve(httpRequest);
         // Cash collection shares the same critical section as online payment so
         // two front-desk requests cannot collect the same remaining balance.
@@ -256,8 +290,15 @@ public class PaymentService {
         validateCollectionScope(reservation, collectionId);
         validateNoPendingFinalPayment(reservation);
         var balance = collectibleBalance(reservation);
-        long amount = collectionAmount(request, reservation, currentUser, balance, roomFolioAmount, PaymentProvider.CASH);
+        long amount = tender == null
+                ? collectionAmount(request, reservation, currentUser, balance, roomFolioAmount, PaymentProvider.CASH)
+                : stayAmount(roomFolioAmount, balance);
         String shift = httpRequest == null ? null : httpRequest.getHeader("X-Cashier-Shift");
+        if (tender != null) {
+            String drawer = String.valueOf(tender.shiftId());
+            if (shift != null && !shift.equals(drawer)) throw new AppException(ErrorCode.CASHIER_SHIFT_CHANGED);
+            shift = drawer;
+        }
         if (request.getWholeStay() != null) {
             String confirmed = request.getWholeStay().shiftId().toString();
             if (shift != null && !shift.equals(confirmed)) throw new AppException(ErrorCode.CASHIER_SHIFT_CHANGED);
@@ -273,6 +314,7 @@ public class PaymentService {
         PaymentTransaction transaction = PaymentTransaction.builder()
                 .reservation(reservation)
                 .txnRef(txnRef)
+                .stayTender(tender)
                 .roomFolioCollectionId(collectionId)
                 .provider(PaymentProvider.CASH)
                 .purpose(resolvePaymentPurpose(reservation, request.getPurpose()))
@@ -639,6 +681,7 @@ public class PaymentService {
                 .filter(payment -> payment.getProvider() == PaymentProvider.SEPAY)
                 .filter(payment -> payment.getStatus() == PaymentStatus.PENDING)
                 .filter(payment -> payment.getPurpose() == expectedPurpose)
+                .filter(payment -> payment.getStayTender() == null)
                 .filter(payment -> java.util.Objects.equals(payment.getRoomFolioCollectionId(), collectionId))
                 .filter(payment -> java.util.Objects.equals(payment.effectiveExpectedAmount(), expectedAmount))
                 .filter(PaymentTransaction::hasLiveExpiry)

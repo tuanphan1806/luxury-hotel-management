@@ -138,6 +138,9 @@ public class PaymentRefundService {
     private final CashierShiftService cashierShiftService;
     private final FinancialJournalService financialJournalService;
     private final org.springframework.beans.factory.ObjectProvider<CheckoutProjectionPort> checkoutProjection;
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.hotel.backend.service.StaySettlementService settlements;
 
     @Value("${app.refund.cancellation-policy-code:CURRENT_CANCELLATION_POLICY}")
     private String cancellationPolicyCode;
@@ -398,6 +401,12 @@ public class PaymentRefundService {
                 .toList();
     }
 
+    PaymentRefund requestStayRefund(PaymentTransaction payment, long amount, RefundChannel channel, String actor,
+                                    String key, String reason) {
+        return allocate(List.of(payment), amount, normalizeRefundChannel(channel), reason, actor,
+                RefundSourceType.ACCEPTED_ALLOCATION, key, null).get(0);
+    }
+
     private List<PaymentRefund> allocate(
             List<PaymentTransaction> payments,
             long amount,
@@ -463,7 +472,8 @@ public class PaymentRefundService {
 
             RefundChannel channel = selectedChannel;
             RefundRecipient currentRecipient = effectiveSourceType == RefundSourceType.ACCEPTED_ALLOCATION
-                    && payment.getRoomFolioCollectionId() == null ? bookingRecipient : null;
+                    && payment.getRoomFolioCollectionId() == null && payment.getStayTender() == null
+                    && (sourceKey == null || !sourceKey.startsWith("stay-")) ? bookingRecipient : null;
             RefundStatus initialStatus = channel == RefundChannel.CASH_AT_COUNTER
                     ? RefundStatus.REQUESTED
                     : currentRecipient == null
@@ -854,6 +864,14 @@ public class PaymentRefundService {
     private boolean checkoutAmountChanged(PaymentRefund refund) {
         if (!checkoutProposal(refund)) return false;
         Long id = refund.getReservation().getId();
+        if (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
+            var view = settlements.current(refund.getReservation());
+            if (view == null) return true;
+            if (refund.getSourceKey().startsWith("stay-group:")) return view.due() > 0;
+            var tender = refund.getPaymentTransaction().getStayTender();
+            return tender == null || view.rooms().stream().noneMatch(room ->
+                    room.slotId().equals(tender.slotId()) && room.paid() >= room.cost());
+        }
         return getNetPaidAmount(id) < checkoutProjection.getObject().getProjectedCheckoutTotal(id);
     }
 

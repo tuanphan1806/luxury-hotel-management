@@ -43,7 +43,7 @@ public class PaymentBalanceCalculator {
             return reservation.getStatus() == ReservationStatus.PAYMENT_PENDING;
         }
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN) return false;
-        if (payment.getRoomFolioCollectionId() != null) {
+        if (payment.getRoomFolioCollectionId() != null || payment.getStayTender() != null) {
             return !paymentRefundService.checkoutFunds(reservation.getId()).blocked();
         }
         var balance = resolve(reservation);

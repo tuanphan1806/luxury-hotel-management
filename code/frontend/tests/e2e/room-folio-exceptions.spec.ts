@@ -522,3 +522,141 @@ test("per-cycle service can be split one billed unit at a time across a room fol
   const invoice = await d.closeAndClean();
   expect(invoice.separatelySettledAmount).toBe(q.total);
 });
+
+// A room receipt belongs to the stay slot. Amounts below are independent fixture
+// expectations, never computed from the server's payment recommendations.
+type StayView = {
+  operator: string; shiftId: number | null; revision: string;
+  total: number; gross: number; net: number; due: number; surplus: number; difference: number;
+  free: number; held: number; shared: number; blocked: boolean;
+  rooms: {slotId:number; name:string; cost:number; paid:number; reserved:number; maximum:number;
+    due:number; surplus:number; blocked:boolean; revision:string; guests:{id:number; name:string}[]}[];
+};
+type StayResult = {transactionId?:string; folioNumber?:string; refundIds?:string[]};
+function counter(d: Awaited<ReturnType<typeof folioStay>>) {
+  const url = d.folios + "/settlement";
+  const read = () => d.api.read<StayView>(url);
+  const body = (v:StayView, index:number, action:string, fields:Record<string,unknown> = {}) => {
+    const s = v.rooms[index];
+    return {slotId:s?.slotId, revision:s?.revision ?? v.revision, operator:v.operator, shiftId:v.shiftId, action, ...fields};
+  };
+  const send = (v:StayView, index:number, action:string, fields?:Record<string,unknown>) =>
+    d.api.post(url,body(v,index,action,fields)).then(r=>qaData<StayResult>(r));
+  const pay = (v:StayView, index:number, action:"CASH"|"SEPAY", amount:number, useShared=0) =>
+    send(v,index,action,{amount,useShared,payerId:v.rooms[Math.max(0,index)].guests[0].id});
+  return {url,read,body,send,pay};
+}
+
+test("BAA baseline control: two occupied rooms and a whole payment",async({request})=>{
+  const d=await folioStay(request,"QA BAA control",1,2,0,900000);
+  expect(await d.quote([d.ids[0]])).toMatchObject({total:900000,cashDue:900000});
+  expect(await d.api.read(d.path+"/checkout-reconciliation")).toMatchObject({outstandingAmount:1800000});
+  const invoice=await d.closeAndClean();
+  expect(invoice.netPaidAmount).toBe(1800000);
+});
+
+test("BAA T07 private surplus cannot settle another room without consent",async({request})=>{
+  const d=await folioStay(request,"QA BAA T07",1,2,0,1000000);
+  const c=counter(d);
+  expect(await d.quote([d.ids[0]])).toMatchObject({total:1000000});
+  const initial=await c.read();
+  expect(initial).toMatchObject({total:2000000,free:0,due:2000000,net:0});
+  await c.pay(initial,0,"CASH",1200000);
+  await c.pay(await c.read(),1,"CASH",800000);
+  const now=await c.read();
+  expect(now).toMatchObject({gross:2000000,free:0,due:200000,surplus:200000,difference:0,
+    rooms:[{paid:1200000,surplus:200000,due:0},{paid:800000,surplus:0,due:200000}]});
+  expect((await d.options()).occupied).toHaveLength(2);
+  expect((await d.api.patch("/api/reservations/check-out/"+d.stay.id,{})).ok()).toBe(false);
+  const consent={amount:200000,payerId:initial.rooms[0].guests[0].id};
+  expect((await d.api.post(c.url,c.body(now,0,"TRANSFER",consent))).ok()).toBe(false);
+  await c.send(now,0,"TRANSFER",{...consent,confirmed:true});
+  expect(await c.read()).toMatchObject({due:0,surplus:0,free:200000,gross:2000000,net:2000000});
+  expect((await d.closeAndClean()).payments).toHaveLength(2);
+});
+
+for (const cancel of [true,false]) test("BAA T04c protect confirmed credit during QR, cancel="+cancel,async({request})=>{
+  const d=await folioStay(request,"QA BAA T04c",1,2,0,1000000);
+  const c=counter(d);
+  await c.pay(await c.read(),-1,"CASH",1400000);
+  const initial=await c.read();
+  expect(initial).toMatchObject({free:1400000,rooms:[{reserved:0,maximum:1000000},{reserved:0}]});
+  await c.send(initial,0,"RESERVE",{useShared:300000});
+  const old=await c.read();
+  const qr=await c.pay(old,0,"SEPAY",100000,900000);
+  const payment=await d.api.read<BankPayment>("/api/payments/"+qr.transactionId);
+  expect(payment.expectedAmount).toBe(100000);
+  expect(await c.read()).toMatchObject({held:600000,free:500000,gross:1400000,rooms:[{reserved:300000},{maximum:500000}]});
+  expect((await d.api.post(c.url,c.body(old,1,"RESERVE",{useShared:900000}))).ok()).toBe(false);
+  if(cancel) {
+    expect((await d.api.post("/api/payments/result/"+qr.transactionId+"/abandon",{})).status()).toBe(204);
+    expect(await c.read()).toMatchObject({held:0,free:1100000,gross:1400000,rooms:[{reserved:300000},{}]});
+  } else {
+    await settleThroughSignedWebhook(request,payment,904,100000);
+    expect(await c.read()).toMatchObject({held:0,free:500000,gross:1500000,rooms:[{reserved:900000,paid:100000},{}]});
+    await c.send(await c.read(),0,"SEPARATE",{useShared:900000});
+    expect(await c.read()).toMatchObject({free:500000,due:500000,total:1000000});
+  }
+  const invoice=await d.closeAndClean();
+  expect(invoice.netPaidAmount).toBe(2000000);
+  expect(invoice.separatelySettledAmount).toBe(cancel?0:1000000);
+});
+
+test("BAA Q7 stops grouped checkout until the extra dong is reconciled",async({request})=>{
+  const d=await folioStay(request,"QA BAA Q7",1,2,0,1000000);
+  const x=await d.api.read<{paymentRevision:string}>(d.path+"/checkout-reconciliation");
+  const qr=await qaData<BankPayment>(await d.api.post("/api/payments/create",{bookingId:d.stay.id,
+    purpose:"FINAL_PAYMENT",expectedAmount:2000000,paymentRevision:x.paymentRevision}));
+  await settleThroughSignedWebhook(request,qr,8192,2000001);
+  const slotIds=[d.ids[0]], selection={services:[],additionalFee:0,expectedRooms:d.expectedRooms};
+  const group=async()=>{
+    const q=await qaData<Quote>(await d.api.post(d.folios+"/quote",{slotIds,selection,billingMode:"GROUP"}));
+    return d.api.post(d.folios,{slotIds,command:{...d.command(q),billingMode:"GROUP"}});
+  };
+  expect((await group()).status()).toBe(400);
+  expect((await d.options()).occupied).toHaveLength(2);
+  const claim=(await d.api.read<{bookingId:number;refundId:string;refundCode:string;amount:number}[]>("/api/payments/refunds/pending"))
+    .find(r=>r.bookingId===d.stay.id)!;
+  expect(claim.amount).toBe(1);
+  await qaData(await d.api.put("/api/payments/refunds/"+claim.refundId+"/recipient",
+    {bankCode:"TPB",bankName:"TPBank",accountNumber:"0123456789",accountHolderName:"QA HOTEL"}));
+  expect((await group()).status()).toBe(400);
+  await deliverSignedWebhook(request,{id:Date.now()+701,gateway:"TPBank",transactionDate:sePayTransactionDate(),
+    accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:"HOAN "+claim.refundCode,transferType:"out",
+    transferAmount:1,accumulated:0,referenceCode:"QA-Q7-"+randomUUID()});
+  await qaData(await group());
+  expect(await d.closeAndClean()).toMatchObject({netPaidAmount:2000000,completedRefundAmount:1});
+});
+
+test("BAA room counter keeps the stay open after partial cash and shows group debt",async({request,page})=>{
+  const d=await folioStay(request,"QA BAA UI",1,2,0,900000);
+  const first=(await d.options()).occupied[0];
+  await openDesk(page,"/dashboard/reservations?reservationCode="+d.stay.reservationCode);
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  const sheet=page.getByTestId("checkout-modal");
+  await expect(sheet.getByRole("tab",{name:"Toàn đơn"})).toHaveAttribute("aria-selected","true");
+  await sheet.getByRole("tab",{name:"Theo căn"}).click();
+  await sheet.getByRole("button",{name:"Xem căn "+first.name,exact:true}).click();
+  await sheet.getByRole("button",{name:"Thu tiền mặt",exact:true}).click();
+  const dialog=page.getByTestId("whole-stay-tender");
+  await dialog.getByRole("button",{name:"50%",exact:true}).click();
+  const amount=dialog.getByLabel("Số tiền muốn thu");
+  await expect(amount).toHaveValue("450000");
+  await amount.fill("427531");
+  await amount.press("Enter");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button",{name:/Xác nhận đã thu 427.531/}).click();
+  await expect(sheet.getByText(/Còn thiếu 472.469/).first()).toBeVisible();
+  expect(await counter(d).read()).toMatchObject({gross:427531,due:1372469,rooms:[{paid:427531},{}]});
+  expect((await d.options()).occupied).toHaveLength(2);
+  await sheet.getByRole("button",{name:"Trả căn "+first.name,exact:true}).click();
+  await sheet.getByRole("button",{name:"Xác nhận trả căn "+first.name,exact:true}).click();
+  await expect(sheet.getByText(/Đã trả gộp/).first()).toBeVisible();
+  expect((await d.options()).occupied).toHaveLength(1);
+  await sheet.getByRole("button",{name:"Trả hết",exact:true}).click();
+  await expect(sheet.getByRole("tab",{name:"Toàn đơn"})).toHaveAttribute("aria-selected","true");
+  await expect(sheet.getByText(/Toàn đơn còn thiếu 1.372.469/).first()).toBeVisible();
+  const invoice=await d.closeAndClean();
+  expect(invoice.separatelySettledAmount).toBe(0);
+  expect(invoice.netPaidAmount).toBe(1800000);
+});
