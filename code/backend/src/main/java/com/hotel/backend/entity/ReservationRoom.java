@@ -41,6 +41,14 @@ public class ReservationRoom extends AbstractEntity<Long> implements Serializabl
     @Embedded
     private RoomDeparture departure;
 
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "settlement_terms", columnDefinition = "jsonb")
+    private StayTerms settlementTerms;
+
+    public StayTerms terms() {
+        return settlementTerms == null ? StayTerms.empty() : settlementTerms;
+    }
+
     @ElementCollection
     @CollectionTable(name = "room_departure_services", joinColumns = @JoinColumn(name = "reservation_room_id"))
     @OrderBy("orderId")

@@ -36,6 +36,10 @@ public class PaymentTransaction {
     @Column(name = "room_folio_collection_id")
     private Long roomFolioCollectionId;
 
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "stay_tender", columnDefinition = "jsonb", updatable = false)
+    private StayTender stayTender;
+
     // Mã giao dịch nội bộ (gửi sang cổng thanh toán)
     @Column(name = "txn_ref", unique = true, nullable = false)
     private String txnRef;
