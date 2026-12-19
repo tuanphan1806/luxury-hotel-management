@@ -186,7 +186,7 @@ export default function StayCheckout(props: Props) {
     <div className="mt-2 flex flex-wrap gap-2">
       <button type="button" className={button} disabled={busy||current.blocked} onClick={()=>setCredit("0")}>{t("Không sử dụng","Do not use")}</button>
       <button type="button" className={button} disabled={busy||current.blocked} onClick={()=>setCredit(String(current.maximum))}>{t("Dùng tối đa","Use maximum")} · {money(current.maximum)}</button>
-      {amount!==current.reserved && !depart && <button type="button" className={primary} disabled={stop}
+      {amount!==current.reserved && !depart && !tender && <button type="button" className={primary} disabled={stop}
         onClick={()=>void write("RESERVE",current,{useShared:amount})}>{(t("Xác nhận dùng","Apply")+" ")}{money(amount||0)}</button>}
     </div>
     {bad && <p role="alert">{(t("Nhập số nguyên từ 0 đến","Enter a whole amount from 0 to")+" ")}{money(current.maximum)}</p>}
@@ -379,6 +379,7 @@ export default function StayCheckout(props: Props) {
         onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}
     </div>
     {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued}
+      selectedCredit={bad ? 0 : amount} scopeLabel={current ? roomName(current) : t("Toàn đơn","Whole stay")}
       busy={busy} disableSubmit={!picked||stop||view.blocked} onCancel={()=>setTender(undefined)}
       context={<>
         {warning}
@@ -389,7 +390,7 @@ export default function StayCheckout(props: Props) {
             {people.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
           </select>
         </label>
-        {current && row(t("Tiền chung đang chọn","Selected credit"),amount)}
+        {creditField || (current && row(t("Tiền chung đang chọn","Selected credit"),amount))}
       </>} preview={projection} onConfirm={n=>void write(tender.method,current,{payerId:picked,amount:n,useShared:amount})}/>}
   </div>;
 }

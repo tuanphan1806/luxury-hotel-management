@@ -7,9 +7,10 @@ import { formatVND } from "@/lib/checkout-reconciliation";
 
 export type Tender = { method: "CASH" | "SEPAY"; operator: string; shiftId?: number };
 
-export default function CheckoutTenderDialog({ tender, due, paid, pending, busy, context, preview, disableSubmit, onCancel, onConfirm }: {
+export default function CheckoutTenderDialog({ tender, due, paid, pending, busy, selectedCredit = 0, scopeLabel, context, preview, disableSubmit, onCancel, onConfirm }: {
   tender: Tender; due: number; paid: number; pending?: number; busy: boolean;
   context?: React.ReactNode; preview?: (amount: number) => React.ReactNode; disableSubmit?: boolean;
+  selectedCredit?: number; scopeLabel?: string;
   onCancel: () => void; onConfirm: (amount: number) => void;
 }) {
   const { localize } = useLanguage();
@@ -18,7 +19,9 @@ export default function CheckoutTenderDialog({ tender, due, paid, pending, busy,
   const amount = /^[0-9]+$/.test(input) ? Number(input) : 0;
   const limit = 9_999_999_999 - paid;
   const valid = Number.isSafeInteger(amount) && amount > 0 && amount <= limit;
-  const after = due - amount;
+  // A larger private receipt releases the room's unused share first.
+  const released = Math.min(selectedCredit, Math.max(0, amount - due));
+  const after = due - amount + released;
   const label = cash ? localize("Xác nhận đã thu", "Confirm receipt of")
     : pending ? localize("Mở lại QR", "Reopen QR") : localize("Tạo QR", "Create QR");
   const title = cash ? localize("Thu tiền mặt", "Collect cash") : localize("Thanh toán QR", "QR payment");
@@ -74,7 +77,7 @@ export default function CheckoutTenderDialog({ tender, due, paid, pending, busy,
             className="min-h-11 rounded-lg border border-slate-400 px-4 text-sm font-semibold">{localize("Hủy", "Cancel")}</button>
           <button type="button" disabled={busy || !valid || !!disableSubmit} onClick={() => onConfirm(amount)}
             className="min-h-11 flex-1 rounded-lg bg-[#0F2A43] px-3 py-2 text-sm font-bold text-white disabled:bg-slate-500">
-            {label}{valid && " " + formatVND(amount)}
+            {label}{valid && " " + formatVND(amount)}{scopeLabel && " · " + scopeLabel}
           </button>
         </div>
       </div>
