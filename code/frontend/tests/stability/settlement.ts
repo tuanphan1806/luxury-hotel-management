@@ -9,7 +9,11 @@ export type Balance = {
   requiredAmount: number; acceptedAmount: number; outstandingAmount: number;
   reservedRefundAmount: number; refundPending: boolean; paymentRevision?: string;
 };
-export type Refund = { refundId: string; bookingId: number; refundVersion: number; amount: number; status: string };
+export type Refund = { refundId: string; bookingId: number; refundVersion: number; amount: number; status: string;
+  cashDrawer?: number; proposedDrawer?: number; cashClaimedBy?: string; cashSource?: string;
+  mayHandOver?: boolean; mine?: boolean; screenOwner?: boolean; cashReleaseAllowed?: boolean;
+  actualRefundAmount?: number; verificationRequired?: boolean; verifiedReceiver?: string;
+  receiptPayerKey?: string; transactionId?: string; refundChannel?: string; reportedCash?: boolean };
 export type Payment = { status: string; transactionId: string; acceptedAmount: number; expectedAmount: number };
 export type Invoice = { totalAmount: number; grossPaidAmount: number; completedRefundAmount: number;
   netPaidAmount: number; balanceAmount: number };
@@ -25,12 +29,27 @@ export async function desk(request: APIRequestContext, username = 'admin', passw
     request.fetch(api + path, { method, data, headers: { ...headers, 'Idempotency-Key': key } });
   const post = write('POST');
   const patch = write('PATCH');
-  const begin = (r: Refund) => post('/api/reservation-operations/refunds/' + r.refundId + '/begin-cash',
-    { version: r.refundVersion }).then(res => qaData<Refund>(res));
+  // One desk is one document, even when another desk logs into the same account.
+  const screen = randomUUID();
+  const path = (r: Refund) => '/api/reservation-operations/refunds/' + r.refundId + '/';
+  const cashStatus = (r: Refund) => post(path(r) + 'cash-status', { version: r.refundVersion, screen })
+    .then(res => qaData<Refund>(res));
+  const claimBody = async (r: Refund) => {
+    const position = await cashStatus(r);
+    return { version: r.refundVersion, screen, expectedDrawer: position.proposedDrawer ?? null };
+  };
+  const tryBegin = async (r: Refund) => post(path(r) + 'begin-cash', await claimBody(r));
+  const begin = (r: Refund) => tryBegin(r).then(res => qaData<Refund>(res));
   const complete = (r: Refund, key?: string) => patch('/api/payments/refund/' + r.refundId + '/cash-complete',
-    { confirmed: true, version: r.refundVersion }, key);
+    { confirmed: true, version: r.refundVersion, screen }, key);
+  const awaitPermit = async (r: Refund) => {
+    await expect.poll(async () => (await cashStatus(r)).mayHandOver, {timeout: 6500}).toBe(true);
+    const current = await cashStatus(r);
+    expect(current).toMatchObject({ screenOwner: true, mine: true, mayHandOver: true });
+    return current;
+  };
   const rooms = () => read<QaRoom[]>('/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN').then(orderedQaRooms);
-  return { token, post, patch, read, begin, complete, rooms };
+  return { token, post, patch, read, screen, cashStatus, claimBody, tryBegin, begin, awaitPermit, complete, rooms };
 }
 
 export async function cashier(request: APIRequestContext, admin: Awaited<ReturnType<typeof desk>>) {

@@ -51,8 +51,7 @@ test('P1-02 reserved refund cannot fund a new cash or QR collection', async ({ r
     expect.soft((await res.json()).message ?? '').toMatch(/hoàn/);
   }
   expect((await s.balance()).acceptedAmount).toBe(b.acceptedAmount);
-  const restart = await s.post('/api/reservation-operations/refunds/' + claimed.refundId + '/begin-cash',
-    { version: claimed.refundVersion });
+  const restart = await s.tryBegin(claimed);
   expect(restart.status()).toBe(409);
   expect((await s.balance()).reservedRefundAmount).toBe(s.refund.amount);
   const settled = await qaData<Refund>(await s.complete(claimed));
