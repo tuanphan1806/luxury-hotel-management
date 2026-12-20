@@ -1775,6 +1775,8 @@ class ReservationScenarioIntegrationTest {
         var a = rows.stream().filter(r -> r.getPaymentTransaction().getId().equals(last.getId())).findFirst().orElseThrow();
         var b = rows.stream().filter(r -> r!=a).findFirst().orElseThrow();
         assertEquals(part*2-part/2,a.getAmount()+b.getAmount());
+        assertEquals(part,a.getAmount(),"Newest accepted transaction is allocated first");
+        assertEquals(part-part/2,b.getAmount(),"The original deposit covers the remainder");
         assertEquals(List.of(part-part/2,part),rows.stream().map(PaymentRefund::getAmount).sorted().toList());
         var manager = userRepository.save(admin());
         var evidence = depositCheck(a,PAYER,"Cường","Sổ liên hệ 21/12 mục 4","BANK_RECORD",false);
@@ -1788,6 +1790,24 @@ class ReservationScenarioIntegrationTest {
         assertEquals("An",b.getPayoutEvidence().receiver());
         assertNotEquals(a.getPayoutEvidence().payerKey(),b.getPayoutEvidence().payerKey());
         assertEquals(0L,a.disbursedAmount()+b.disbursedAmount());
+        var claimed = paymentRefundService.beginCashPayout(a.getId(),
+                new CashDeskRequest(a.getVersion(),BANK_SCREEN,"OFF_SHIFT",false,null,null),manager);
+        var confirm = new CashRefundCompleteRequest();
+        confirm.setConfirmed(true);
+        confirm.setVersion(claimed.getRefundVersion());
+        confirm.setScreen(BANK_SCREEN);
+        paymentRefundService.completeCashAtCounter(a.getId(),confirm,manager);
+        assertEquals(part,a.disbursedAmount());
+        assertEquals(0L,b.disbursedAmount());
+        assertEquals("An",b.getPayoutEvidence().receiver());
+        assertEquals("Cường",paymentRefundService.cashStatus(a.getId(),BANK_SCREEN,manager).getCancellationReceipt().deliveredTo());
+        // The booking balance already deducts reserved obligations. The disbursed amount does not.
+        long outstanding = paymentRefundService.getOutstandingReservedRefundAmount(booking.getId());
+        long balance = paymentRefundService.getNetPaidAmount(booking.getId());
+        assertEquals(part-part/2,outstanding);
+        assertEquals(part/2,balance);
+        assertEquals(part,balance+outstanding);
+        assertEquals(part,part*2-a.disbursedAmount()-b.disbursedAmount());
     }
 
     @Test
@@ -1936,6 +1956,57 @@ class ReservationScenarioIntegrationTest {
         assertEquals(PAYER,snapshot.getCancellationReceipt().deliveredTo());
         assertFalse(snapshot.isMayHandOver());
         assertEquals(500000L,r.disbursedAmount());
+    }
+
+    @Test
+    void correctPayeeStillNeedsTheCurrentDrawerAndItsFullBalance() {
+        var r = cancelledAdvance(true);
+        documentDeposit(r);
+        var staff = userRepository.save(staff());
+        var denied = assertThrows(AppException.class,()->paymentRefundService.beginCashPayout(r.getId(),
+                new CashDeskRequest(r.getVersion(),BANK_SCREEN,null,false,null,0L),staff));
+        assertTrue(denied.getMessage().contains("mở ca"),denied::getMessage);
+        openCashierShift(staff);
+        Long id = cashierShiftService.current(staff).id();
+        fundRefundDrawer(staff,r.getAmount()-1);
+        var request = new CashDeskRequest(r.getVersion(),BANK_SCREEN,null,false,null,id);
+        var shortage = assertThrows(AppException.class,()->paymentRefundService.beginCashPayout(r.getId(),request,staff));
+        assertTrue(shortage.getMessage().contains("còn thiếu 1 ₫"),shortage::getMessage);
+        assertNull(r.getCashClaimUserId());
+        assertNull(r.getPayoutStartedAt());
+        fundRefundDrawer(staff,1L);
+        assertThrows(AppException.class,()->paymentRefundService.beginCashPayout(r.getId(),
+                new CashDeskRequest(r.getVersion(),BANK_SCREEN,"OFF_SHIFT",false,null,null),staff));
+        assertThrows(AppException.class,()->paymentRefundService.beginCashPayout(r.getId(),
+                new CashDeskRequest(r.getVersion(),BANK_SCREEN,null,false,null,0L),staff));
+        assertNull(r.getCashClaimShiftId());
+        var held = paymentRefundService.beginCashPayout(r.getId(),request,staff);
+        assertEquals(0L,held.getCashAfter());
+        assertEquals(PAYER,held.getCancellationReceipt().receiver());
+        assertEquals(r.getAmount(),paymentRefundService.cashStatus(r.getId(),BANK_SCREEN,staff).getAvailableCash());
+    }
+
+    @Test
+    void issuedQrRejectsDestinationEditAndDoesNotAttributeAnUnrelatedDebitToTheNamedPerson() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var pre = paymentRefundService.getManualDetails(r.getId());
+        var v = depositCheck(r,pre.getAccountHolderName(),null,null,"BANK_RECORD",false);
+        var issued = paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),admin,BANK_SCREEN,v);
+        assertEquals(pre.getAccountNumber(),issued.getAccountNumber());
+        assertTrue(issued.getTransferContent().contains("TK"));
+        var account = v.account();
+        account.setAccountNumber("001212380000");
+        assertThrows(AppException.class,()-> refundRecipientService.submitForRefund(r.getId(),account,admin,null));
+        assertEquals(pre.getAccountNumber(),paymentRefundService.getManualDetails(r.getId()).getAccountNumber());
+        var out = outgoingFor(r);
+        assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),out,r.getAmount(),"HOAN "+r.getRefundCode()+" TK0000"));
+        var review = paymentRefundService.getManualDetails(r.getId(),BANK_SCREEN);
+        assertTrue(review.isPayoutReconciliationRequired());
+        assertNull(review.getRefundQrCodeUrl());
+        assertNull(review.getCancellationReceipt().deliveredTo());
+        assertNull(r.getActualRefundAmount());
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),admin,BANK_SCREEN));
     }
 
     private PaymentRefund heldCancellation() {
