@@ -859,6 +859,7 @@ export default function ReservationsManagement() {
   const [isWalkInAddOnLoading, setIsWalkInAddOnLoading] = useState(false);
   const [walkInAddOnError, setWalkInAddOnError] = useState("");
   const [isRefundFeeOpen, setIsRefundFeeOpen] = useState(false);
+  const [privateSurplus, setPrivateSurplus] = useState(0);
   const [refundAdditionalFee, setRefundAdditionalFee] = useState("0");
   const [refundFeeReasonCode, setRefundFeeReasonCode] = useState("LATE_SERVICE_CHARGE");
   const [refundFeeReason, setRefundFeeReason] = useState("");
@@ -2122,7 +2123,8 @@ export default function ReservationsManagement() {
     }
   };
 
-  const openCheckoutAdditionalFee = () => {
+  const openCheckoutAdditionalFee = (privateCredit = 0) => {
+    setPrivateSurplus(privateCredit);
     setRefundAdditionalFee(String(finalPayment?.checkoutAdditionalFee || 0));
     setRefundFeeReasonCode("LATE_SERVICE_CHARGE");
     setRefundFeeReason("");
@@ -4173,7 +4175,7 @@ export default function ReservationsManagement() {
                         "Add any unrecorded service, damage, or incidental charge and document the reason. The system will reconcile again after saving.",
                       )}
                     </p>
-                    <button type="button" disabled={isActionLoading} onClick={openCheckoutAdditionalFee} className="mt-3 min-h-10 rounded-lg border border-orange-400 bg-white px-4 text-xs font-bold text-orange-900 hover:bg-orange-100 disabled:opacity-50">
+                    <button type="button" disabled={isActionLoading} onClick={()=>openCheckoutAdditionalFee()} className="mt-3 min-h-10 rounded-lg border border-orange-400 bg-white px-4 text-xs font-bold text-orange-900 hover:bg-orange-100 disabled:opacity-50">
                       {localize("Thêm phụ phí", "Add fee")}
                     </button>
                   </div>
@@ -4182,7 +4184,7 @@ export default function ReservationsManagement() {
               </div>
             )}
             <div className="flex flex-wrap justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
-              {finalPayment.reconciliationStatus === "MATCHED" && <><button disabled={isActionLoading} onClick={openCheckoutAdditionalFee} className="min-h-11 rounded-lg border border-orange-300 bg-orange-50 px-5 py-3 text-xs font-bold uppercase tracking-wider text-orange-800 hover:bg-orange-100 disabled:opacity-50">{localize("Thêm / sửa phụ phí", "Add / edit fee")}</button><button disabled={isActionLoading} onClick={handleCheckOut} className="rounded-xl bg-rose-700 px-5 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-sm hover:bg-rose-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">{localize("Hoàn tất trả phòng", "Complete checkout")}</button></>}
+              {finalPayment.reconciliationStatus === "MATCHED" && <><button disabled={isActionLoading} onClick={()=>openCheckoutAdditionalFee()} className="min-h-11 rounded-lg border border-orange-300 bg-orange-50 px-5 py-3 text-xs font-bold uppercase tracking-wider text-orange-800 hover:bg-orange-100 disabled:opacity-50">{localize("Thêm / sửa phụ phí", "Add / edit fee")}</button><button disabled={isActionLoading} onClick={handleCheckOut} className="rounded-xl bg-rose-700 px-5 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-sm hover:bg-rose-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">{localize("Hoàn tất trả phòng", "Complete checkout")}</button></>}
               {finalPayment.reconciliationStatus === "MISMATCH" && <button type="button" disabled={isActionLoading} onClick={() => void openFinalPayment(selectedReservation)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-xs font-bold uppercase tracking-wider text-[#0F2A43] hover:bg-[#F1F0EA] disabled:opacity-50">{localize("Đối soát lại", "Recheck")}</button>}
             </div>
             </>}
@@ -4333,11 +4335,19 @@ export default function ReservationsManagement() {
               {(() => {
                 const nextTotal = finalPayment.totalAmount - (finalPayment.checkoutAdditionalFee || 0) + Number(refundAdditionalFee || 0);
                 const difference = finalPayment.paidAmount - nextTotal;
+                const due = Math.max(0, privateSurplus - difference);
+                const surplus = Math.max(privateSurplus, difference);
                 return <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#F1F0EA] p-4">
                   <div><p className="text-xs text-[#66727C]">Tổng sau phụ phí</p><p className="mt-1 font-bold tabular-nums text-[#0F2A43]">{formatVND(nextTotal)}</p></div>
                   <div className="text-right"><p className="text-xs text-[#66727C]">Kết quả dự kiến</p><p className={`mt-1 font-bold tabular-nums ${difference > 0 ? "text-emerald-700" : difference < 0 ? "text-rose-700" : "text-[#0F2A43]"}`}>{finalPayment.refundPending
                     ? localize("Chờ xử lý khoản hoàn", "Pending refund review")
-                    : difference > 0 ? `Hoàn ${formatVND(difference)}` : difference < 0 ? `Thu thêm ${formatVND(-difference)}` : "Đã cân bằng"}</p></div>
+                    : privateSurplus > 0 ? <>
+                        <span className="block text-rose-700">{localize("Còn thu","Due")} {formatVND(due)}</span>
+                        <span className="block text-amber-800">{localize("Dư cần xử lý","Credit to resolve")} {formatVND(surplus)}</span>
+                      </>
+                    : difference > 0 ? localize("Hoàn ", "Refund ") + formatVND(difference)
+                    : difference < 0 ? localize("Thu thêm ", "Collect ") + formatVND(-difference)
+                    : localize("Đã cân bằng", "Balanced")}</p></div>
                 </div>;
               })()}
 

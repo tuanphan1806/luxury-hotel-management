@@ -877,6 +877,20 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R10 fee preview retains private rights and separates debt", async ({request,page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 1000000);
+  const c = counter(d);
+  await c.pay(await c.read(), 0, "CASH", 1200000);
+  await c.pay(await c.read(), 1, "CASH", 800000);
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+  await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+  await page.getByTestId("checkout-modal").getByRole("button", {name:"Thêm phụ phí", exact:true}).click();
+  await page.locator('[aria-describedby="refund-fee-help"]').fill("50000");
+  const preview = page.getByText("Kết quả dự kiến", {exact:true}).locator("..");
+  expect(await preview.innerText()).toMatch(/250.000/);
+  expect(await preview.innerText()).toMatch(/200.000/);
+});
+
 test("Desk R06 fee consumes the earlier shared receipt before another person's surplus", async ({request}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);
