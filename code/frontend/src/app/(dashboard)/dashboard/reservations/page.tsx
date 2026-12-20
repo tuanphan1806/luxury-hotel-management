@@ -2242,7 +2242,8 @@ export default function ReservationsManagement() {
     setRefundMethodTarget({
       reservation: selectedReservation, context: "CHECKOUT",
       quote: {
-        expectedRefundAmount: finalPayment.refundableAmount || 0,
+        expectedRefundAmount: (selectedReservation.roomTypes?.reduce((sum,line)=>sum+line.quantity,0) ?? 0)>1
+          ? finalPayment.uncoveredRefundAmount : finalPayment.refundableAmount || 0,
         paymentRevision: finalPayment.paymentRevision, reservationVersion: finalPayment.reservationVersion,
       },
     });
@@ -3994,6 +3995,12 @@ export default function ReservationsManagement() {
                   <span>{selectedReservation.customerName}</span>
                   <span>{formatDate(selectedReservation.checkIn)} → {formatDate(selectedReservation.checkOut)}</span>
                 </div>
+                {finalPayment.uncoveredRefundAmount>0 && (
+                  <button type="button" className="mx-6 mt-2 min-h-11 rounded-lg border border-amber-700 px-3 text-sm font-bold"
+                    disabled={isActionLoading || finalPayment.paymentPending} onClick={handleCheckoutRefund}>
+                    {localize("Lập lại khoản hoàn ngoài lệnh", "Reissue unmatched refund")} · {formatVND(finalPayment.uncoveredRefundAmount)}
+                  </button>
+                )}
                 <StayCheckout key={selectedReservation.id} id={selectedReservation.id} start={stayStart}
                   matched={finalPayment.reconciliationStatus==="MATCHED"} busy={isActionLoading}
                   priceDetails={()=>setIsChargeBreakdownOpen(true)} editFee={openCheckoutAdditionalFee}

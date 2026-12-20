@@ -2595,10 +2595,12 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         Long version = reservation.getVersion();
         applyCheckoutPricing(reservation, LocalDateTime.now(), false);
         var funds = paymentRefundService.checkoutFunds(reservationId);
-        if (settlements != null && settlements.managed(reservationId) && funds.uncovered() == 0) {
+        boolean bySource = settlements != null && settlements.managed(reservationId);
+        if (bySource && funds.uncovered() == 0) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy chọn đúng nguồn và người nhận trong Đối soát & trả phòng.");
         }
-        long refundableAmount = Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
+        // Replacing an outside obligation never grants authority over private credit.
+        long refundableAmount = bySource ? 0L : Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
         long uncoveredRequiredRefund = funds.uncovered();
         if (request.getExpectedRefundAmount() != null || request.getPaymentRevision() != null
                 || request.getReservationVersion() != null) {

@@ -877,6 +877,22 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R07 replacing an outside refund preserves the private surplus", async ({request}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  await c.pay(await c.read(), 0, "CASH", 1000000);
+  const qr = await c.pay(await c.read(), 1, "SEPAY", 900000);
+  await settleThroughSignedWebhook(request, await d.api.read<BankPayment>("/api/payments/" + qr.transactionId), 547, 900001);
+  const pending = async () => (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
+  const outside = (await pending())[0];
+  expect(outside.amount).toBe(1);
+  await qaData(await d.api.patch("/api/payments/refunds/" + outside.refundId + "/cancel", {reason:"QA chưa chi"}));
+  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund", {refundChannel:"CASH_AT_COUNTER"}));
+  expect((await pending()).map(r => r.amount)).toEqual([1]);
+  await payClaim(request, d, 1);
+  expect(await c.read()).toMatchObject({blocked:false, net:1900000, rooms:[{surplus:100000},{}]});
+});
+
 test("Desk R05 first refund after a legacy prepayment", async ({request}) => {
   const d = await folioStay(request, "QA An", 2, 2, 400000, 900000);
   legacyTerms(d.stay.id, 2, 150000, 0, 0, 0);
