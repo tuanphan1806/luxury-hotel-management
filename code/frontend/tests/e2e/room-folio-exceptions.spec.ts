@@ -20,11 +20,15 @@ async function desk(request: APIRequestContext, username = "admin", password = "
   requireIsolation();
   const api = process.env.E2E_QA_API!;
   const login = await qaData<{accessToken: string}>(await request.post(api + "/auth/login", {data: {username, password}}));
-  const headers = {Authorization: "Bearer " + login.accessToken};
+  return connectedDesk(request, login.accessToken);
+}
+function connectedDesk(request: APIRequestContext, token: string) {
+  const api = process.env.E2E_QA_API!;
+  const headers = {Authorization: "Bearer " + token};
   const write = (method: "POST" | "PATCH" | "PUT", path: string, data: unknown) =>
     request.fetch(api + path, {method, data, headers: {...headers, "Idempotency-Key": randomUUID()}});
   return {
-    token: login.accessToken,
+    token,
     read: <T>(path: string) => request.get(api + path, {headers}).then(r => qaData<T>(r)),
     post: (path: string, data: unknown) => write("POST", path, data),
     patch: (path: string, data: unknown) => write("PATCH", path, data),
@@ -2222,4 +2226,168 @@ for (const delivered of [false,true]) test("NT4 late debit following R15, delive
   }
   expect(await drawer(a,staff.id)).toMatchObject({cashRefundAmount:Number(delivered),expectedCashAmount:delivered?0:1});
   expect(cashTrace(held)).toEqual({...before,debits:1,flagged:1});
+});
+
+async function cancelledReceipt(request:APIRequestContext) {
+  const a=await desk(request),customer=await desk(request,"customer1");
+  const date=(n:number)=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Ho_Chi_Minh"}).format(Date.now()+n*86400000);
+  const stay={checkIn:date(9)+"T14:00:00",checkOut:date(12)+"T10:00:00",guestCount:1};
+  const rooms=[{roomTypeId:1,quantity:1,lineGuestCount:1}];
+  const {quoteId,quoteHash}=await qaData<{quoteId:string;quoteHash:string}>(
+    await customer.post("/api/pricing/quote",{...stay,rooms}));
+  const booking=await qaData<{id:number;totalAmount:number}>(await customer.post("/api/reservations",{
+    ...stay,roomTypes:rooms,quoteId,quoteHash,paymentPlan:"PREPAY_100"}));
+  expect(booking.totalAmount).toBeGreaterThanOrEqual(500000);
+  const paid=await qaData<BankPayment>(await customer.post("/api/payments/create",{
+    bookingId:booking.id,provider:"SEPAY",purpose:"DEPOSIT"}));
+  expect(paid.expectedAmount).toBe(booking.totalAmount);
+  console.log("CANCELLATION",booking.id,paid.expectedAmount,paid.expectedAmount-500000);
+  await settleThroughSignedWebhook(request,paid,9304);
+  await qaData(await a.patch("/api/reservations/confirm/"+booking.id,{}));
+  await qaData(await a.patch("/api/reservations/cancel/"+booking.id+"/staff",{
+    cancellationReason:"QA hủy trước nhận phòng",refundPayment:true,refundChannel:"CASH_AT_COUNTER",
+    cancellationPenaltyAmount:paid.expectedAmount-500000,penaltyReasonCode:"LATE_CANCELLATION",
+    penaltyNote:"Điều khoản hủy theo chứng từ QA"}));
+  const r=await getCash(a,booking.id);
+  expect(r).toMatchObject({amount:500000,transactionId:paid.transactionId,status:"REQUESTED",cancellationRefund:true});
+  return {a,r};
+}
+
+// Fail only the selected QA transfer AFTER the row update. Never change a payment or a posted ledger entry.
+async function failTakeover(r:Cash,admin:Desk) {
+  const sql=(input:string)=>execFileSync("docker",["exec","-i",verifiedQaPostgres(),"psql","-XAtq","-U","hotel_qa",
+    "-d","hotel_qa","-v","ON_ERROR_STOP=1","-v","target="+r.refundId],{input,encoding:"utf8"});
+  const before=cashTrace(r);
+  sql(`BEGIN;
+    CREATE FUNCTION qa_stop_cash_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'QA rollback before cash transfer commit' USING ERRCODE='23514'; END; $$;
+    CREATE TRIGGER qa_stop_cash_transfer AFTER UPDATE ON payment_refunds FOR EACH ROW
+      WHEN (OLD.id=:'target' AND NEW.cash_source='OFF_SHIFT') EXECUTE FUNCTION qa_stop_cash_transfer();
+    COMMIT;`);
+  try {
+    const failed=await admin.post(op(r)+"release-cash",{version:r.refundVersion,screen:randomUUID(),...stopped});
+    console.log("INJECTED_FAILURE",failed.status());
+    expect(failed.ok()).toBe(false);
+  } finally {
+    sql("BEGIN; DROP TRIGGER qa_stop_cash_transfer ON payment_refunds; DROP FUNCTION qa_stop_cash_transfer(); COMMIT;");
+  }
+  expect(cashTrace(r)).toEqual(before);
+}
+
+test("NT4 cancellation direct manager transfer survives interrupted handover",async({request,page:counterPage,browser,baseURL})=>{
+  const {a,r}=await cancelledReceipt(request);
+  const b=await ntStaff(request,a),staff=await ntStaff(request,a);
+  for(const person of [staff,b]) await qaData(await fund(a,person.id,500000));
+  const url="/dashboard/reservations";
+  await ntLocal(counterPage);
+  await openDesk(counterPage,url,staff.user);
+  const initialBox=counterPage.getByTestId("dashboard-confirm-modal");
+  await card(counterPage,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true}).click();
+  const begin=initialBox.getByRole("button",{name:"Bắt đầu giao tiền",exact:true});
+  await expect(begin).toBeEnabled();
+  await expect(box).toContainText("500.000");
+  await expect(box).toContainText("chứng từ gốc");
+  expect(cashTrace(r)).toMatchObject({holder:null,held:0,paid:0});
+  await begin.focus();
+  await pictures(counterPage,initialBox,"cancel-start");
+  const initial=counterPage.waitForResponse(x=>x.url().endsWith("/begin-cash"));
+  await begin.press("Enter");
+  const started=await initial;
+  expect(started.status()).toBe(200);
+  const original=started.request().postDataJSON();
+  expect(original.expectedDrawer).toBe(staff.id);
+  await expect(box).toContainText("Được phép giao tiền");
+  const sender=await desk(request,staff.user.username,staff.user.password);
+  const held=await status(sender,r,original.screen);
+  expect(held).toMatchObject({mayHandOver:true,cashDrawer:staff.id,mine:true});
+  const before=cashTrace(r);
+  expect(before).toMatchObject({held:500000,paid:0,journal:0,drawer:staff.id});
+  const generic="/api/reservation-operations/"+r.bookingId+"/refunds/"+r.refundId+"/";
+  await blocked(await a.post(generic+"verify-unpaid",{reason:stopped.reason}),/phiếu giao tiền/);
+  await blocked(await a.post(generic+"resume",{reason:stopped.reason}),/xác minh/);
+  expect(cashTrace(r)).toEqual(before);
+  await initialBox.getByRole("button",{name:"Đóng",exact:true}).click();
+  const review=(person:Desk,row:Cash,action:string,evidence:string)=>person.post(op(r)+"review-cash",
+    {version:row.refundVersion,action,verified:true,evidence});
+  const unknown=await qaData<Cash>(await review(sender,held,"REPORT","QA interruption, delivery not established"));
+  await blocked(await a.post(op(r)+"release-cash",{version:unknown.refundVersion,screen:randomUUID(),...stopped}),/kết quả/);
+  await blocked(await pay(sender,unknown,original.screen),/đối soát/);
+  expect(cashTrace(r)).toMatchObject({holder:before.holder,drawer:staff.id,held:500000,paid:0});
+  const unpaid=await qaData<Cash>(await review(a,unknown,"UNPAID",stopped.reason));
+  await failTakeover(unpaid,a);
+  const old=await status(sender,unpaid,original.screen);
+  expect(old).toMatchObject({mine:true,screenOwner:false,mayHandOver:false,availableCash:500000,cashAfter:0});
+  const page=await browser.newPage({baseURL});
+  const box=page.getByTestId("dashboard-confirm-modal");
+  await ntLocal(page);
+  await openDesk(page,url,{username:"admin",password:"123456"});
+  // Navigation refreshes the QA session. Use the current document's operator for the read-back.
+  const inspected=page.waitForRequest(req=>req.url().endsWith(op(r)+"cash-status"));
+  await card(page,r).getByRole("button",{name:"Xem khoản hoàn"}).click();
+  const session=await (await inspected).headerValue("authorization");
+  expect(Boolean(session?.startsWith("Bearer "))).toBe(true);
+  const admin=connectedDesk(request,session!.slice(7));
+  const take=box.getByRole("button",{name:"Tiếp nhận và hoàn tiền"});
+  const attest=async()=>{
+    await box.getByLabel("Căn cứ đã dừng").fill(stopped.reason);
+    await box.getByLabel(/Đã dừng ở nơi cũ/).check();
+    await expect(take).toBeEnabled();
+  };
+  await expect(take).toBeDisabled();
+  await attest();
+  const unchanged=cashTrace(r);
+  let dropped=0;
+  await page.route("**/release-cash",route=>{dropped++;return route.abort("connectionreset");},{times:1});
+  await take.click();
+  await expect.poll(()=>dropped).toBe(1);
+  await expect(box).not.toContainText("Được phép giao tiền");
+  expect(cashTrace(r)).toEqual(unchanged);
+  const previous=await status(sender,r,original.screen);
+  const pendingManager=await status(admin,r,randomUUID());
+  snapshot("NOT_SENT_A",previous);snapshot("NOT_SENT_ADMIN",pendingManager);
+  expect(previous).toMatchObject({mine:true,cashDrawer:staff.id,availableCash:500000,cashAfter:0});
+  expect(pendingManager).toMatchObject({mine:false,mayHandOver:false,cashReleaseAllowed:true});
+  expect(await drawer(admin,staff.id)).toMatchObject({status:"OPEN",expectedCashAmount:500000,cashRefundAmount:0});
+  await box.getByRole("button",{name:"Đóng",exact:true}).click();
+  await card(page,r).getByRole("button",{name:"Xem khoản hoàn"}).click();
+  await expect(take).toBeDisabled();
+  await attest();
+  const screenB=randomUUID();
+  const results=await Promise.all([page.waitForResponse(x=>x.url().endsWith("/release-cash")),take.click(),
+    b.api.post(op(r)+"begin-cash",{version:previous.refundVersion,screen:screenB,expectedDrawer:b.id})]);
+  const transfer=results[0];
+  expect(transfer.status()).toBe(200);
+  await blocked(results[2],/phụ trách|thay đổi/i);
+  const target=transfer.request().postDataJSON().screen;
+  expect(target).not.toBe(original.screen);
+  const prior=await status(sender,r,original.screen);
+  expect(prior).toMatchObject({mine:false,mayHandOver:false,screenOwner:false});
+  await blocked(await pay(sender,prior,original.screen),/phụ trách/);
+  const denied=await status(b.api,r,screenB);
+  expect(denied).toMatchObject({mine:false,mayHandOver:false});
+  const moved=cashTrace(r);
+  expect(moved).toMatchObject({source:"OFF_SHIFT",drawer:null,held:0,paid:0,journal:0,drawerOut:0,transfers:1,receipt:before.receipt});
+  expect(moved.holder).not.toBe(before.holder);
+  await staff.close(sender.token);
+  await b.close();
+  const ready=await awaitPermit(admin,prior,target);
+  snapshot("AFTER_A",prior);snapshot("AFTER_B",denied);snapshot("AFTER_ADMIN",ready);
+  await expect(box).toContainText("Được phép giao tiền");
+  await expect(box).toContainText("Quản lý chi ngoài ca");
+  const finish=box.getByRole("button",{name:"Xác nhận đã giao tiền"});
+  await finish.focus();
+  await pictures(page,box,"cancel-manager");
+  const posting=page.waitForResponse(x=>x.url().endsWith("/cash-complete"));
+  await finish.press("Enter");
+  const result=await posting;
+  expect(result.status()).toBe(200);
+  expect(result.request().headers()["idempotency-key"]).toBeTruthy();
+  await expect(box).not.toBeVisible();
+  const done=await status(admin,r,target);
+  expect(done).toMatchObject({refundId:r.refundId,transactionId:r.transactionId,status:"SUCCEEDED",actualRefundAmount:500000});
+  expect(cashTrace(r)).toMatchObject({holder:moved.holder,paid:500000,journal:1,drawerOut:0,transfers:1,held:0});
+  for(const person of [staff,b]) expect(await drawer(admin,person.id)).toMatchObject({
+    status:"CLOSED",expectedCashAmount:500000,cashRefundAmount:0});
+  expect(await admin.read("/api/reservations/"+r.bookingId)).toMatchObject({status:"CANCELLED"});
+  await page.close();
 });
