@@ -1110,6 +1110,15 @@ class ReservationScenarioIntegrationTest {
 
     @Test
     void contactPauseCannotHideABankDebitOrStartAnotherPayout() {
+        pausedCancellationDebit(true);
+    }
+
+    @Test
+    void mismatchedDebitRestoresThePausedCancellationToReview() {
+        pausedCancellationDebit(false);
+    }
+
+    private void pausedCancellationDebit(boolean matchesAmount) {
         var type = roomType(2);
         room(type);
         var owner = customer();
@@ -1121,8 +1130,15 @@ class ReservationScenarioIntegrationTest {
         recovery.changeRecipientContact(id, refundId, refund.getVersion(), true, "Chờ khách");
         reloadPersistenceContext();
         var debit = outgoingFor(refund);
-        assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
-        assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
+        assertTrue(refund.cancellationAllocation());
+        if (matchesAmount) {
+            assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
+            assertNull(paymentRefundService.recordSePayOutgoing(refundId, debit, debit.getAmount()));
+        } else {
+            debit.setAmount(refund.getAmount()-1);
+            paymentProviderEventRepository.saveAndFlush(debit);
+            paymentRefundService.holdRecipientCorrectionForMismatchedDebit(refundId);
+        }
         reloadPersistenceContext();
         var actual = paymentRefundRepository.findById(refundId).orElseThrow();
         assertFalse(actual.isRecipientContactPaused());

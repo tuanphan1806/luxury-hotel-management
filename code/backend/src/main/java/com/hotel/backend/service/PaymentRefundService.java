@@ -1838,16 +1838,20 @@ public class PaymentRefundService {
         refundRepository.findByIdForUpdate(refundId).ifPresent(this::holdRecipientCorrectionForDebit);
     }
 
-    private void holdRecipientCorrectionForDebit(PaymentRefund refund) {
-        if (PayoutAuthority.required(refund) && refund.getStatus() != RefundStatus.SUCCEEDED) {
-            refund.setPayoutReconciliationRequired(true);
-            return;
-        }
-        if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO && refund.getCancellationId() != null) {
+    private static void flagPayoutReview(PaymentRefund refund) {
+        // A paused request for bank details must return to the desk if a debit is reported.
+        if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
+                && (refund.getCancellationId() != null || CancellationPayee.applies(refund)))
             refund.setRecipientContactPaused(false);
-            refund.setPayoutReconciliationRequired(true);
-        } else if (refund.isAwaitingBankConfirmation() && (refund.getRecipientCorrectionRequestedAt() != null || refund.getRecipientQrVersion() != null)) {
-            refund.setPayoutReconciliationRequired(true);
+        refund.setPayoutReconciliationRequired(true);
+    }
+
+    private void holdRecipientCorrectionForDebit(PaymentRefund refund) {
+        if ((PayoutAuthority.required(refund) && refund.getStatus() != RefundStatus.SUCCEEDED)
+                || (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO && refund.getCancellationId() != null)
+                || (refund.isAwaitingBankConfirmation() && (refund.getRecipientCorrectionRequestedAt() != null
+                    || refund.getRecipientQrVersion() != null))) {
+            flagPayoutReview(refund);
         }
     }
 
@@ -1902,7 +1906,7 @@ public class PaymentRefundService {
                 && (!PayoutAuthority.occurredUnderAuthority(refund, event.getProviderOccurredAtUtc())
                 || refund.getBankPayoutUserId() == null || refund.getRecipientQrVersion() == null
                 || (refund.isPayoutReconciliationRequired() && !refund.isAwaitingBankConfirmation()))) {
-            refund.setPayoutReconciliationRequired(true);
+            flagPayoutReview(refund);
             return null;
         }
         if (!paidAtDesk && !refund.isAwaitingBankConfirmation() && !refund.isAwaitingStaffConfirmation()) {
