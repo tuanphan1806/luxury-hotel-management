@@ -98,13 +98,17 @@ final class CancellationPayee {
                 (date.length == 3 ? "/" + date[2] : "") + " " + words[words.length-1];
     }
 
+    // A report by the operator can be reconciled by receipt. A bank conflict cannot.
     static boolean recordingExistingTransfer(PaymentRefund r) {
-        var evidence = r.getPayoutEvidence();
-        return applies(r) && !r.requiresCashClaim() && (r.isAwaitingBankConfirmation() || r.isAwaitingStaffConfirmation())
-                && r.getBankPayoutUserId() != null && !r.isPayoutReconciliationRequired()
-                && evidence != null && !evidence.revoked() && evidence.expires() != null
-                && !evidence.expires().isAfter(java.time.Instant.now())
-                && validAt(r,r.getPayoutStartedAt());
+        var e = r.getPayoutEvidence();
+        if (!applies(r) || r.requiresCashClaim() || r.getBankPayoutUserId() == null
+                || (!r.isAwaitingBankConfirmation() && !r.isAwaitingStaffConfirmation())
+                || r.getActualRefundAmount() != null || r.getManualTransferredAtUtc() != null
+                || e == null || e.revoked() || !validAt(r,r.getPayoutStartedAt())) return false;
+        if (!r.isPayoutReconciliationRequired())
+            return e.expires() != null && !e.expires().isAfter(java.time.Instant.now());
+        var reported = e.cancellation().uncertainAt();
+        return reported != null && !reported.isBefore(r.getPayoutStartedAt());
     }
 
     static PayoutEvidence.Cancellation capture(PaymentRefund r, VerifyPayoutRequest v, User actor, boolean proxy) {
@@ -142,7 +146,7 @@ final class CancellationPayee {
         if (r.requiresCashClaim() && v.account() != null)
             throw invalid("Kênh chi không khớp với khoản hoàn.");
         return new PayoutEvidence.Cancellation(r.getSourceKey(), r.getCancellationId(), r.getVersion(),
-                ref, proxy && agreement(v.mandate()) ? v.receiver().strip() : v.payer().strip(), false, retired);
+                ref, proxy && agreement(v.mandate()) ? v.receiver().strip() : v.payer().strip(), false, retired, null);
     }
 
     static CancellationReceipt view(PaymentRefund r) {

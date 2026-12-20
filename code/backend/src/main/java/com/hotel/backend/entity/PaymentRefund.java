@@ -261,6 +261,7 @@ public class PaymentRefund {
 
     public boolean canRequestRecipientCorrection() {
         return isAwaitingBankConfirmation() && recipientCorrectionRequestedAt == null && !voidedByRestoration
+                && !(cancellationAllocation() && payoutReconciliationRequired)
                 && noPayoutVerifiedAt == null && !isManualFallbackOpen() && proofAsset == null
                 && manualTransferredAtUtc == null && providerRefundTxnId == null && actualRefundAmount == null;
     }

@@ -1510,6 +1510,8 @@ public class PaymentRefundService {
         boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
                 && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        boolean receiptOnly = CancellationPayee.recordingExistingTransfer(refund)
+                && !bankReportedDebit && !legacyHold && !checkoutAmountChanged(refund);
         boolean reconcile = refund.needsRecipientConfirmation() || refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold
                 || checkoutAmountChanged(refund);
         boolean waitingForCorrection = refund.isWaitingForRecipientCorrection() && !bankReportedDebit;
@@ -1520,8 +1522,7 @@ public class PaymentRefundService {
                     && pageDigest(screen).equals(refund.getCashScreenHash()));
         var details = ManualRefundDetailsResponse.builder()
                 .cancellationReceipt(CancellationPayee.view(refund))
-                .earlierTransferOnly(!entitled && !reconcile && CancellationPayee.recordingExistingTransfer(refund)
-                        ? Boolean.TRUE : null)
+                .earlierTransferOnly(receiptOnly ? Boolean.TRUE : null)
                 .verificationRequired(!entitled && !refund.isRecipientLocked())
                 .verifiedReceiver(entitled && ev != null ? ev.receiver() : null)
                 .verifiedReceiverKey(entitled && ev != null ? ev.receiverKey() : null)
@@ -1653,6 +1654,10 @@ public class PaymentRefundService {
     }
 
     private void requireReceiptStage(PaymentRefund refund, User operator) {
+        if (refund.isAwaitingBankConfirmation() && CancellationPayee.applies(refund)
+                && (hasOutgoingEvidence(refund) || checkoutAmountChanged(refund)
+                    || (refund.isPayoutReconciliationRequired() && !CancellationPayee.recordingExistingTransfer(refund))))
+            throw changed("Cần đối soát giao dịch ngân hàng trước khi thay biên lai.");
         if (!CancellationPayee.recordingExistingTransfer(refund)) PayoutAuthority.require(refund);
         ensureManualBankTransfer(refund);
         requireRefundOperator(operator);
@@ -1843,6 +1848,8 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
                 && (refund.getCancellationId() != null || CancellationPayee.applies(refund)))
             refund.setRecipientContactPaused(false);
+        if (CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null)
+            refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(null));
         refund.setPayoutReconciliationRequired(true);
     }
 
@@ -1900,6 +1907,9 @@ public class PaymentRefundService {
                 && refund.getCompletionMethod() == RefundCompletionMethod.MANUAL_FALLBACK
                 && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
                 && java.util.Objects.equals(refund.getActualRefundAmount(), transferredAmount);
+        if (paidAtDesk && CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null
+                && !PayoutAuthority.occurredUnderAuthority(refund,event.getProviderOccurredAtUtc()))
+            return null; // keep the receipt, send the inconsistent event to review
         // The provider event remains in the reconciliation queue, never assume that
         // an outgoing amount alone proves who received an unverified refund.
         if (!paidAtDesk && PayoutAuthority.required(refund)
@@ -1965,7 +1975,9 @@ public class PaymentRefundService {
         if (!historical) PayoutAuthority.require(refund);
         if (historical && !Objects.equals(request.getRefundVersion(),refund.getVersion()))
             throw changed("Kiểm tra lại phiên bản lệnh chuyển trước khi đối soát biên lai.");
-        if (PayoutAuthority.required(refund) && (refund.getPayoutStartedAt() == null || requiresBankReconciliation(refund)))
+        if (PayoutAuthority.required(refund) && (refund.getPayoutStartedAt() == null
+                || (historical ? hasOutgoingEvidence(refund) || checkoutAmountChanged(refund)
+                               : requiresBankReconciliation(refund))))
             throw PayoutAuthority.invalid("Kiểm tra lệnh chi đã xác minh trước khi mở dự phòng.");
         if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Cần đối soát giao dịch tiền ra cũ trước khi mở xác nhận dự phòng.");
@@ -2048,6 +2060,10 @@ public class PaymentRefundService {
         boolean anotherOperator = refund.getPayoutStartedAt() != null
                 && !ownsPayout(refund, operator);
         boolean reconcile = !notSent || anotherOperator || requiresBankReconciliation(refund);
+        if (CancellationPayee.applies(refund) && !notSent && !refund.isPayoutReconciliationRequired()
+                && refund.getBankPayoutUserId() != null && !hasOutgoingEvidence(refund)
+                && PayoutAuthority.validAt(refund,refund.getPayoutStartedAt()))
+            refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(Instant.now()));
         refund.setPayoutReconciliationRequired(reconcile);
         String message = reconcile ? "Đã về mục QR, đang đối soát lệnh chuyển. Tạm khóa mã chuyển khoản."
                 : "Đã xác nhận chưa gửi lệnh chuyển và quay lại mục QR.";
@@ -2086,11 +2102,13 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.SUCCEEDED && refund.getCompletionMethod() == method) {
             return PaymentRefundResponse.from(refund);
         }
-        // An expired instruction never authorizes a new payment. For a locked cancellation already in
-        // receipt processing, validate the original transfer time below instead of the posting time.
-        if (!CancellationPayee.recordingExistingTransfer(refund)) PayoutAuthority.require(refund);
+        // Keep the lock until completion. Only the existing transfer can be recorded.
+        boolean historical = CancellationPayee.recordingExistingTransfer(refund);
+        if (!historical) PayoutAuthority.require(refund);
+        if (fallback && CancellationPayee.applies(refund) && (hasOutgoingEvidence(refund) || checkoutAmountChanged(refund)))
+            throw changed("Có giao dịch hoặc thay đổi cần đối soát. Không xác nhận lại.");
         if (PayoutAuthority.required(refund) && (refund.getPayoutStartedAt() == null
-                || refund.isPayoutReconciliationRequired() || request.getRefundVersion() == null))
+                || (refund.isPayoutReconciliationRequired() && !historical) || request.getRefundVersion() == null))
             throw PayoutAuthority.invalid("Kiểm tra lệnh chi và phiên bản trước khi xác nhận.");
         if (fallback && bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Cần đối soát giao dịch tiền ra cũ trước khi xác nhận hoàn thủ công.");
@@ -2114,6 +2132,9 @@ public class PaymentRefundService {
         if (PayoutAuthority.required(refund)
                 && !PayoutAuthority.occurredUnderAuthority(refund, transferredAt.atZone(HOTEL_ZONE).toInstant()))
             throw changed("Giờ chuyển trên chứng từ không phù hợp với quyền nhận. Vui lòng đối soát.");
+        if (historical && refund.isPayoutReconciliationRequired()
+                && transferredAt.atZone(HOTEL_ZONE).toInstant().isAfter(refund.getPayoutEvidence().cancellation().uncertainAt()))
+            throw changed("Thời điểm chuyển sau khi dừng lệnh. Cần đối soát ngân hàng.");
         var proof = refund.getProofAsset();
         if (proof == null || !isReceiptImage(proof.getContentType()) || request.getProofAssetId() == null
                 || !java.util.Objects.equals(proof.getId(), request.getProofAssetId())) {

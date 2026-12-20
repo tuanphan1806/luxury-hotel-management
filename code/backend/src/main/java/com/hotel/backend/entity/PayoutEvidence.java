@@ -10,13 +10,15 @@ public record PayoutEvidence(String refund, String payment, Long booking, long a
                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                              Cancellation cancellation) {
     public record Cancellation(String sourceKey, Long decision, Long version, String receipt,
-                               String holder, boolean destinationChanged, java.util.Set<String> retiredMandates) {
+                               String holder, boolean destinationChanged, java.util.Set<String> retiredMandates,
+                               @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                               Instant uncertainAt) {
         public Cancellation {
             retiredMandates = retiredMandates == null ? java.util.Set.of() : java.util.Set.copyOf(retiredMandates);
         }
 
         Cancellation changed(boolean value) {
-            return new Cancellation(sourceKey, decision, version, receipt, holder, value, retiredMandates);
+            return new Cancellation(sourceKey, decision, version, receipt, holder, value, retiredMandates, null);
         }
     }
 
@@ -25,6 +27,15 @@ public record PayoutEvidence(String refund, String payment, Long booking, long a
             Instant expires, String account, Long verifier, Instant verifiedAt, boolean revoked, Instant revokedAt) {
         this(refund, payment, booking, amount, channel, payerKey, payer, receiverKey, receiver, basis,
                 mandate, expires, account, verifier, verifiedAt, revoked, revokedAt, null);
+    }
+
+    public PayoutEvidence withUncertainReport(Instant at) {
+        var c = cancellation;
+        if (c == null || java.util.Objects.equals(c.uncertainAt(), at)) return this;
+        return new PayoutEvidence(refund, payment, booking, amount, channel, payerKey, payer, receiverKey,
+                receiver, basis, mandate, expires, account, verifier, verifiedAt, revoked, revokedAt,
+                new Cancellation(c.sourceKey(), c.decision(), c.version(), c.receipt(), c.holder(),
+                        c.destinationChanged(), c.retiredMandates(), at));
     }
 
     public PayoutEvidence changeDestination() {

@@ -2479,7 +2479,9 @@ export default function ReservationsManagement() {
   const reportableBookingId = isAdmin && manualRefundDetails?.canRequestRecipientCorrection ? manualRefundDetails.reservationId : undefined;
   const transferMillis = Date.parse(`${manualTransferredAt}+07:00`);
   const validTransferTime = Number.isFinite(transferMillis) && transferMillis <= Date.now();
-  const canFinishRefund = validTransferTime && Boolean(manualTransferProof?.assetId)
+  const receiptConflict = Boolean(recipientCheck && fallbackOpen && manualRefundDetails?.payoutReconciliationRequired
+    && !manualRefundDetails.earlierTransferOnly);
+  const canFinishRefund = !receiptConflict && validTransferTime && Boolean(manualTransferProof?.assetId)
     && (awaitingReceipt || (fallbackOpen && manualTransferConfirmed && Boolean(manualRefundDetails?.fallbackReason)));
 
   useEffect(() => {
@@ -4551,8 +4553,8 @@ export default function ReservationsManagement() {
                   <section className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4" aria-labelledby="manual-recipient-title">
                     <h3 id="manual-recipient-title" className="text-sm font-bold text-[#0F2A43]">{localize("Tài khoản khách nhận tiền", "Customer recipient account")}</h3>
                     {manualRefundDetails.earlierTransferOnly && <p role="status" className="my-2 text-sm font-bold text-amber-950">
-                      {localize("Căn cứ đã hết hạn. Chỉ đối soát lệnh cũ theo biên lai ghi đúng giờ chuyển. Không chuyển thêm tiền.",
-                        "Authority expired. Reconcile the earlier transfer using its receipt and time. Do not transfer again.")}
+                      {localize("Chỉ đối soát lệnh cũ theo biên lai ghi đúng giờ chuyển. Không chuyển thêm tiền.",
+                        "Reconcile the earlier transfer using its receipt and time. Do not transfer again.")}
                     </p>}
                     {recipientCheck && !manualRefundDetails.waitingForRecipientCorrection &&
                       <CancellationRecipient key={operatorScope+"-"+manualRefundDetails.refundId+"-"+manualRefundDetails.refundVersion}
@@ -4702,7 +4704,7 @@ export default function ReservationsManagement() {
                   {(awaitingReceipt || fallbackOpen || completedRefund) && (
                     <section className="space-y-4 rounded-xl border border-[#0F2A43]/15 bg-white p-4" aria-labelledby="refund-receipt-title">
                       <h3 id="refund-receipt-title" className="text-sm font-bold text-[#0F2A43]">{localize("Biên lai chuyển khoản", "Transfer receipt")}</h3>
-                      {recipientCheck && fallbackOpen && manualRefundDetails.payoutReconciliationRequired && <p role="status">
+                      {recipientCheck && fallbackOpen && manualRefundDetails.earlierTransferOnly && <p role="status">
                         {localize("Không chuyển thêm. Chỉ ghi nhận giao dịch đã thực hiện khi căn cứ còn hiệu lực, theo thời điểm trên biên lai.",
                           "Do not transfer again. Only record an earlier transfer made while authorization was valid.")}
                       </p>}
@@ -4739,7 +4741,7 @@ export default function ReservationsManagement() {
                         value={manualTransferProof?.url || ""} label={localize("Ảnh biên lai *", "Receipt image *")} alt={localize("Biên lai hoàn tiền", "Refund receipt")}
                         description={localize("Ảnh JPEG, PNG hoặc WebP, tối đa 5 MB.", "JPEG, PNG or WebP, up to 5 MB.")}
                         changeReason={completedRefund ? receiptChangeReason : undefined} previousProofAssetId={manualRefundDetails.proofAssetId}
-                        disabled={isActionLoading || (!isAdmin && Boolean(manualRefundDetails.proofAssetId)) || (completedRefund && !receiptChangeReason.trim())}
+                        disabled={receiptConflict || isActionLoading || (!isAdmin && Boolean(manualRefundDetails.proofAssetId)) || (completedRefund && !receiptChangeReason.trim())}
                         onUploaded={receiptUploaded} onUploadingChange={setIsManualProofUploading} />)}
                       {fallbackOpen && isAdmin && <label className="block text-sm font-semibold">{localize("Trạng thái lệnh chuyển khi quay lại QR", "Transfer status when returning to QR")}
                         <select className="mt-1 block min-h-11 w-full rounded-lg border px-2" value={transferState}

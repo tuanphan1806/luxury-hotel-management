@@ -351,6 +351,8 @@ public class ReservationCancellationService {
         refund.setCashReadyAt(null);
         refund.setStatus(RefundStatus.FAILED);
         refund.setPayoutReconciliationRequired(false);
+        if (refund.cancellationAllocation() && refund.getPayoutEvidence() != null)
+            refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(null));
         refund.setNoPayoutVerifiedAt(Instant.now());
         refund.setPayoutStartedAt(null);
         refund.setBankPayoutUserId(null);
