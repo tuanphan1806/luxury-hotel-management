@@ -17,7 +17,10 @@ export function checkHandoverLedger(stayId: number, refundId: string, drawer: nu
       'invoiceNet', i.total_amount, 'due', i.balance_amount,
       'drawer', s.id, 'closed', s.status = 'CLOSED', 'drawerNet', s.expected_cash_amount,
       'movements', (SELECT count(*) FROM cash_movements WHERE cashier_shift_id=s.id),
-      'owner', r.cash_claim_user_id=s.opened_by AND r.cash_claim_user_id=m.created_by,
+      'owner', CASE WHEN r.cash_source='OFF_SHIFT' THEN r.cash_claim_user_id<>s.opened_by
+        AND r.cash_claim_shift_id IS NULL AND m.id IS NULL AND r.payout_started_by='admin'
+        ELSE r.cash_claim_user_id=s.opened_by AND r.cash_claim_user_id=m.created_by AND m.cashier_shift_id=s.id END,
+      'source',r.cash_source,
       'cashOut', m.amount, 'cashIn', c.amount,
       'journals', (SELECT count(*) FROM financial_journal_entries j
         WHERE (j.source_type='PAYMENT_REFUND' AND j.source_id=r.id)
@@ -34,18 +37,19 @@ export function checkHandoverLedger(stayId: number, refundId: string, drawer: nu
     FROM payment_refunds r
     JOIN payment_transactions p ON p.id=r.payment_transaction_id AND p.reservation_id=:'stay'::bigint
     JOIN reservation_invoices i ON i.reservation_id=p.reservation_id
-    JOIN cashier_shifts s ON s.id=r.cash_claim_shift_id
-    JOIN cash_movements m ON m.refund_id=r.id AND m.cashier_shift_id=s.id AND m.direction='OUT'
-    JOIN cash_movements c ON c.payment_transaction_id=p.id AND c.cashier_shift_id=s.id AND c.direction='IN'
+    JOIN cash_movements c ON c.payment_transaction_id=p.id AND c.direction='IN'
+    JOIN cashier_shifts s ON s.id=c.cashier_shift_id
+    LEFT JOIN cash_movements m ON m.refund_id=r.id AND m.direction='OUT'
     WHERE r.id=:'refund' AND r.status='SUCCEEDED' AND r.channel='CASH_AT_COUNTER';
     COMMIT;
   ` });
   expect(JSON.parse(result)).toEqual({
     received: gross, accepted: gross, returned: paidOut,
     invoiceGross: gross, invoiceRefund: paidOut, invoiceNet: gross - paidOut, due: 0,
-    drawer, closed: true, drawerNet: gross - paidOut, movements: 2, owner: true,
-    cashOut: paidOut, cashIn: gross, journals: 2, receiptDebit: gross, refundCredit: paidOut,
-    auditRoles: reassigned ? ['STAFF', 'ADMIN', 'STAFF', 'STAFF'] : ['STAFF', 'STAFF'],
+    drawer, closed: true, drawerNet: reassigned ? gross : gross - paidOut,
+    movements: reassigned ? 1 : 2, owner: true, source: reassigned ? 'OFF_SHIFT' : 'DRAWER',
+    cashOut: reassigned ? null : paidOut, cashIn: gross, journals: 2, receiptDebit: gross, refundCredit: paidOut,
+    auditRoles: reassigned ? ['STAFF', 'ADMIN', 'ADMIN'] : ['STAFF', 'STAFF', 'STAFF'],
     signedByOwner: true,
   });
 }
