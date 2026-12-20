@@ -188,4 +188,90 @@ class WorkSchedulePostgresMigrationIT {
         assertEquals(105,count("reservation_audit_logs WHERE action='WORK_SHIFT_AUTO_CHECKED_OUT'"));
         assertEquals(100,count("payment_refunds WHERE id LIKE 'qr-%' AND status='REQUESTED' AND amount=35000"));
     }
+
+    @Autowired com.hotel.backend.service.PaymentRefundService refunds;
+    @Autowired com.hotel.backend.service.CashierShiftService drawers;
+    @Autowired com.hotel.backend.repository.UserRepository users;
+    @Autowired com.hotel.backend.repository.CashierShiftRepository drawerRows;
+
+    @Test
+    @org.junit.jupiter.api.Order(Integer.MAX_VALUE - 1)
+    void dueDrawersRespectNewCashClaimAndAtomicTakeover() {
+        db.execute("""
+                INSERT INTO users(id,username,email,email_verified,full_name,type,status)
+                SELECT i,'nt'||i,'qa'||i||'@example.invalid',true,'QA '||i,
+                    CASE WHEN i=90503 THEN 'ADMIN' ELSE 'STAFF' END,'ACTIVE' FROM generate_series(90501,90503) i;
+                INSERT INTO work_shift_templates(id,code,name,start_time,end_time)
+                    VALUES(90501,'QA_NT4','QA','22:00','06:00');
+                INSERT INTO work_schedule_assignments(id,employee_id,employee_name_snapshot,shift_template_id,
+                    shift_code_snapshot,shift_name_snapshot,shift_color_snapshot,check_in_early_minutes_snapshot,
+                    late_tolerance_minutes_snapshot,work_date,scheduled_start_utc,scheduled_end_utc,created_by)
+                SELECT i,i,'QA '||i,90501,'QA_NT4','QA','#0F2A43',30,15,current_date-1,
+                    now()-interval '9 hours',now()-interval '1 hour',90503 FROM generate_series(90501,90502) i;
+                INSERT INTO work_shift_sessions(id,assignment_id,employee_id,status,actual_check_in_utc,check_in_by)
+                SELECT id,id,id,'ACTIVE',scheduled_start_utc,id FROM work_schedule_assignments WHERE id IN (90501,90502);
+                INSERT INTO cashier_shifts(id,shift_code,business_date,status,opened_by,opened_by_name,opened_by_role,
+                    opened_at_utc,opening_cash_amount,work_shift_session_id)
+                SELECT id,'QA'||id,current_date-1,'OPEN',id,'QA '||id,'STAFF',actual_check_in_utc,0,id
+                    FROM work_shift_sessions WHERE id IN (90501,90502);
+                INSERT INTO payment_provider_events(id,provider,provider_event_id,dedup_key,status,payload_hash,amount)
+                SELECT 'nt-'||i,'SEPAY','nt-'||i,'nt-'||i,'PROCESSED',repeat('2',64),100000 FROM generate_series(90501,90502) i;
+                INSERT INTO payment_refunds(id,refund_code,provider,channel,status,amount,requested_amount,request_id,
+                    provider_event_id,source_type)
+                SELECT 'nt-'||i,'RF'||lpad(i::text,16,'0'),'CASH','CASH_AT_COUNTER','REQUESTED',100000,100000,
+                    'nt-'||i,'nt-'||i,'UNMATCHED_TRANSFER' FROM generate_series(90501,90502) i
+                """);
+        var a = users.findById(90501L).orElseThrow();
+        var b = users.findById(90502L).orElseThrow();
+        var admin = users.findById(90503L).orElseThrow();
+        var in = new com.hotel.backend.dto.request.CashMovementRequest();
+        in.setAmount(java.math.BigDecimal.valueOf(100000));
+        in.setReason("Simulated cash from safe");
+        in.setExternalHandoverConfirmed(true);
+        in.setFundingReference("QA-NT4-90501");
+        drawers.addCashIn(90501L, in, "QA-NT4-90501", admin);
+        var screen = java.util.UUID.randomUUID().toString();
+        var other = java.util.UUID.randomUUID().toString();
+        var first = refunds.cashStatus("nt-90501", screen, a);
+        var empty = refunds.cashStatus("nt-90502", other, b);
+        var held = refunds.beginCashPayout("nt-90501", new com.hotel.backend.dto.request.CashDeskRequest(
+                first.getRefundVersion(), screen, null, false, null, first.getCashDrawer()), a);
+        assertTrue(held.isMayHandOver());
+        var insufficient = assertThrows(com.hotel.backend.exception.AppException.class, () ->
+                refunds.beginCashPayout("nt-90502", new com.hotel.backend.dto.request.CashDeskRequest(
+                        empty.getRefundVersion(), other, null, false, null, empty.getCashDrawer()), b));
+        assertTrue(insufficient.getMessage().contains("còn thiếu"));
+        assertEquals(2, count("work_schedule_assignments WHERE id IN (90501,90502) AND scheduled_end_utc < now()-interval '30 minutes'"));
+        assertEquals(1, schedules.autoCloseForgottenAssignments(30));
+        String linked = "cashier_shifts d JOIN work_shift_sessions w ON w.id=d.work_shift_session_id WHERE d.id=";
+        String open = "90501 AND d.status='OPEN' AND w.status='ACTIVE' AND w.actual_check_out_utc IS NULL";
+        String closed = " AND d.status='CLOSED' AND w.status='AUTO_CLOSED'"
+                + " AND d.counted_cash_amount=d.expected_cash_amount AND d.variance_amount=0";
+        assertEquals(1, count(linked + open));
+        assertEquals(1, count(linked + "90502" + closed + " AND d.expected_cash_amount=0"));
+        assertEquals(1, count("payment_refunds WHERE id='nt-90502' AND status='REQUESTED' AND cash_claim_user_id IS NULL AND payout_started_at IS NULL"));
+        assertEquals(100000L, drawerRows.reservedForHandover(90501L, 90501L, a.getUsername(), "none"));
+
+        var dest = java.util.UUID.randomUUID().toString();
+        var take = new com.hotel.backend.dto.request.CashDeskRequest(held.getRefundVersion(), dest,
+                "OFF_SHIFT", true, "QA staff stopped, no payment in flight", null);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            refunds.releaseCashPayout("nt-90501", take, admin);
+            assertEquals(1, count("payment_refunds WHERE id='nt-90501' AND cash_claim_user_id=90503 AND cash_claim_shift_id IS NULL"));
+            assertEquals(0L, drawerRows.reservedForHandover(90501L, 90501L, a.getUsername(), "none"));
+            tx.setRollbackOnly();
+        });
+        assertEquals(1, count(linked + open));
+        var restored = refunds.cashStatus("nt-90501", screen, a);
+        assertTrue(restored.isMayHandOver());
+        assertEquals(held.getRefundVersion(), restored.getRefundVersion());
+        assertEquals(100000L, drawerRows.reservedForHandover(90501L, 90501L, a.getUsername(), "none"));
+        assertEquals(0, schedules.autoCloseForgottenAssignments(30));
+        refunds.releaseCashPayout("nt-90501", take, admin);
+        assertEquals(0L, drawerRows.reservedForHandover(90501L, 90501L, a.getUsername(), "none"));
+        assertEquals(1, schedules.autoCloseForgottenAssignments(30));
+        assertEquals(1, count(linked + "90501" + closed + " AND d.expected_cash_amount=100000"));
+        assertEquals(1, count("payment_refunds WHERE id='nt-90501' AND status='REQUESTED' AND cash_claim_user_id=90503 AND cash_source='OFF_SHIFT' AND actual_refund_amount IS NULL"));
+        assertEquals(0, count("cash_movements WHERE cashier_shift_id IN (90501,90502) AND direction='OUT'"));
+    }
 }
