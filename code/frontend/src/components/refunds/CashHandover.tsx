@@ -6,10 +6,10 @@ import { formatVND } from "@/lib/checkout-reconciliation";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { primary, VerifyRecipient, type PayoutInfo } from "./VerifyRecipient";
-import { activeInstruction, sameReview } from "@/lib/cash-instruction";
+import { activeInstruction, canStartFromQueue, sameReview } from "@/lib/cash-instruction";
 
 export interface CashInfo extends PayoutInfo {
-  cashSource?: string; cashDrawer?: number; proposedDrawer?: number; mayRecalculate?: boolean; canChangeSource?: boolean; cashClaimedBy?: string; cashReleaseAllowed?: boolean;
+  cancellationRefund?: boolean; cashSource?: string; cashDrawer?: number; proposedDrawer?: number; mayRecalculate?: boolean; canChangeSource?: boolean; cashClaimedBy?: string; cashReleaseAllowed?: boolean;
   originalPayerName?: string; originalPayerId?: number; transactionReference?: string; refundCode?: string;
   refundDetail?: { role?: string; recipientName?: string; recipientId?: number };
   reservationCode?: string; status: string; availableCash?: number; cashAfter?: number;
@@ -142,7 +142,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       if (cancelled || launched.current || !row) return;
       launched.current = true;
       // Only an explicit action from the queue can claim. Never on reload or inspection.
-      if (!cancelFlow && !initial.payoutStartedAt && !row.payoutStartedAt && !row.sourceChoice
+      if (canStartFromQueue(!!cancelFlow, row) && !initial.payoutStartedAt && !row.payoutStartedAt && !row.sourceChoice
           && !row.verificationRequired && !row.cashBlock && row.status === "REQUESTED"
           && initial.refundVersion === row.refundVersion) void execute(false,row);
       else if (row.payoutStartedAt && row.mine) setReview(true);
@@ -207,6 +207,9 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
     <p id="dashboard-confirm-description">{item.reservationCode} · {item.refundCode} · {item.transactionReference}</p>
     <p className="text-lg font-bold tabular-nums">{formatVND(item.amount)}</p>
     {receiver && !item.verificationRequired && <p className="font-bold">{item.originalPayerName && !item.verifiedReceiver && !item.refundDetail?.recipientId ? t("Người nộp gốc và người nhận","Original payer and recipient") : t("Người nhận","Recipient")} · {receiver} {(item.refundDetail?.recipientId || item.originalPayerId) && !item.verifiedReceiver ? "#" + (item.refundDetail?.recipientId || item.originalPayerId) : ""}</p>}
+    {item.cancellationRefund && !receiver && !item.verificationRequired &&
+      <p>{t("Đối chiếu người nhận theo chứng từ gốc của khoản hủy. Nếu chưa xác minh được, không giao tiền.",
+        "Check the recipient against the original cancellation receipt. Do not pay if unverified.")}</p>}
     {item.refundDetail?.role==="FINAL_SETTLER" && <p>{t("Người quyết toán cuối cùng","Final settler")} · {item.refundDetail.recipientName}
       <br/>{t("Người nộp gốc","Original payer")} · {item.originalPayerName || item.receiptPayer}</p>}
     {held && <p>{t("Người phụ trách","Assigned to")} · {item.cashClaimedBy} · {new Date(item.payoutStartedAt!).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"})}</p>}
@@ -281,7 +284,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
           !item.payoutReconciliationRequired && !recordOnly && ((!held && (!item.cashBlock || item.sourceChoice)) || needsStop) &&
           <button className={primary} disabled={Boolean((item.sourceChoice && !source) || (needsStop && (!stopped || reason.trim().length<5)))}
             onClick={()=>{setReview(false);void execute(Boolean(takeover));}}>
-            {switching ? t("Xác nhận đổi nguồn","Confirm source change") : takeover ? t("Tiếp nhận và hoàn tiền","Take over") : rotate ? t("Tiếp tục tại đây","Continue here") : cancelFlow ? t("Bắt đầu giao tiền","Start cash handover") : t("Hoàn tiền mặt","Refund in cash")}
+            {switching ? t("Xác nhận đổi nguồn","Confirm source change") : takeover ? t("Tiếp nhận và hoàn tiền","Take over") : rotate ? t("Tiếp tục tại đây","Continue here") : (cancelFlow || item.cancellationRefund) ? t("Bắt đầu giao tiền","Start cash handover") : t("Hoàn tiền mặt","Refund in cash")}
           </button>}
         {review && !switching && !reconciling && !recordOnly && item.screenOwner && item.mayHandOver && !pause && <button className={secondary}
           onClick={()=>setReview(false)}>{t("Đã kiểm tra chưa giao, tiếp tục","Verified unpaid, resume")}</button>}

@@ -24,6 +24,7 @@ public class PaymentRefundResponse {
     private String receiptPayerKey;
     private boolean collectedByProxy;
     private Long refundVersion;
+    private boolean cancellationRefund;
     private boolean cashStartRequired;
     private String cashClaimedBy;
     private String cashSource;
@@ -113,6 +114,7 @@ public class PaymentRefundResponse {
                 .cashDrawer(refund.getCashClaimShiftId())
                 .reportedCash(refund.getCashReportedAt() != null)
                 .refundVersion(refund.getVersion())
+                .cancellationRefund(refund.getCancellationId() != null)
                 .cashStartRequired(refund.requiresCashClaim()
                         && refund.getStatus() == RefundStatus.REQUESTED && refund.getPayoutStartedAt() == null)
                 .payoutStartedAt(refund.getPayoutStartedAt())

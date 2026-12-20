@@ -48,10 +48,10 @@ public class ReservationRefundResponse {
                 .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection())
                 .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())
                 .recipientLocked(refund.isRecipientLocked())
-                .needsPayoutReview((refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
+                .needsPayoutReview(!refund.hasCashResponsibility() && (refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
                         && refund.getNoPayoutVerifiedAt() == null && (refund.isPayoutReconciliationRequired() || refund.getPayoutStartedAt() != null || refund.isManualFallbackOpen()
                         || refund.getProofAsset() != null || refund.getStatus() == RefundStatus.FAILED || refund.getStatus() == RefundStatus.PROCESSING || refund.getStatus() == RefundStatus.MANUAL_REVIEW))
-                .verifiedUnpaid(refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
+                .verifiedUnpaid(!refund.hasCashResponsibility() && refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
                 .bankSummary(refund.getRecipient() == null ? null
                         : refund.getRecipient().getBankName() + " ****" + refund.getRecipient().getAccountNumberLast4())
                 .completionMethod(refund.getCompletionMethod())

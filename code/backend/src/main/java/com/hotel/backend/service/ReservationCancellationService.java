@@ -342,8 +342,7 @@ public class ReservationCancellationService {
                 && !refund.isPayoutReconciliationRequired() && refund.getStatus() != RefundStatus.FAILED
                 && refund.getStatus() != RefundStatus.PROCESSING && refund.getStatus() != RefundStatus.MANUAL_REVIEW)
             throw invalid("Khoản hoàn chưa có thao tác chi cần xác minh");
-        if (refund.requiresCashClaim() && (refund.getCashReportedAt() != null ||
-                (refund.getCashClaimUserId() != null && booking.getStatus() != ReservationStatus.CANCELLED)))
+        if (refund.hasCashResponsibility())
             throw invalid("Đối soát khoản tiền mặt đang phụ trách trên đúng phiếu giao tiền.");
         refund.setCashScreenHash(null);
         refund.setCashSource(null);
@@ -364,7 +363,9 @@ public class ReservationCancellationService {
         var r = refunds.findByIdForUpdate(refundId).filter(row ->
                 refunds.findAggregateReservationId(row.getId()).filter(booking.getId()::equals).isPresent())
                 .orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
-        if (r.getStatus() != RefundStatus.FAILED || r.getNoPayoutVerifiedAt() == null || r.isVoidedByRestoration()) throw invalid("Chỉ thử lại sau khi xác minh chưa chi");
+        if (r.hasCashResponsibility() || r.getStatus() != RefundStatus.FAILED
+                || r.getNoPayoutVerifiedAt() == null || r.isVoidedByRestoration())
+            throw invalid("Chỉ thử lại sau khi xác minh chưa chi");
         checkFunds(List.of(r));
         r.setNoPayoutVerifiedAt(null);
         r.setPayoutStartedBy(null);

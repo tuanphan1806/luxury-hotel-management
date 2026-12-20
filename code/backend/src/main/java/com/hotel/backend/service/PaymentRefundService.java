@@ -1384,10 +1384,11 @@ public class PaymentRefundService {
         var stay = refund.getReservation() != null ? refund.getReservation()
                 : refund.getPaymentTransaction() == null ? null : refund.getPaymentTransaction().getReservation();
         boolean inStay = stay != null && stay.getStatus() == ReservationStatus.CHECKED_IN;
-        // Cancelled stays retain their existing verify-unpaid / resume process.
+        boolean cancellation = stay != null && stay.getStatus() == ReservationStatus.CANCELLED
+                && refund.getCancellationId() != null;
         return refund.requiresCashClaim() && refund.getStatus() == RefundStatus.REQUESTED
                 && refund.getPayoutStartedAt() != null && !refund.isVoidedByRestoration()
-                && (inStay || unmatched) && refund.getCashReportedAt() == null
+                && (inStay || cancellation || unmatched) && refund.getCashReportedAt() == null
                 && refund.getActualRefundAmount() == null && refund.getManualTransferredAt() == null
                 && refund.getManualTransferredAtUtc() == null && refund.getProofAsset() == null
                 && refund.getCompletionProviderEvent() == null && refund.getProviderRefundTxnId() == null

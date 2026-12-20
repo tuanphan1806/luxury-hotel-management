@@ -22,3 +22,7 @@ export function sameReview(previous: ReviewedClaim, next: ReviewedClaim) {
     && previous.proposedDrawer === next.proposedDrawer && previous.cashDrawer === next.cashDrawer
     && previous.cashSource === next.cashSource;
 }
+
+export function canStartFromQueue(preview: boolean, current: { cancellationRefund?: boolean }) {
+  return !preview && !current.cancellationRefund;
+}

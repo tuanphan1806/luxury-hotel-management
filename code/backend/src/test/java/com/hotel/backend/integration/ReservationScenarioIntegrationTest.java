@@ -1592,6 +1592,65 @@ class ReservationScenarioIntegrationTest {
         assertEquals("000000005678", paymentRefundService.getManualDetails(second.getId()).getAccountNumber());
     }
 
+    private PaymentRefund heldCancellation() {
+        var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
+                stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())
+                        .description("Cancellation handover").maxGuests(2).build(), 180, 1_000_000, 10_000);
+        room(type);
+        var booking = confirmedReservation(customer(), type, 1, 1);
+        var cancel = cancellation("Khách hủy trước ngày đến", true);
+        cancel.setRefundChannel(RefundChannel.CASH_AT_COUNTER);
+        reservationService.cancelByStaff(booking.getId(), cancel);
+        reloadPersistenceContext();
+        var refund = paymentRefundRepository.findByReservationId(booking.getId()).get(0);
+        assertEquals(500_000L, refund.getAmount());
+        assertEquals(ReservationStatus.CANCELLED, refund.getReservation().getStatus());
+        assertTrue(com.hotel.backend.dto.response.PaymentRefundResponse.from(refund).isCancellationRefund());
+        var cashier = userRepository.save(staff());
+        openCashierShift(cashier);
+        fundRefundDrawer(cashier, refund.getAmount());
+        var drawer = cashierShiftService.current(cashier).id();
+        paymentRefundService.beginCashPayout(refund.getId(), new CashDeskRequest(refund.getVersion(),
+                UUID.randomUUID().toString(), null, false, null, drawer), cashier);
+        assertEquals(cashier.getId(), refund.getCashClaimUserId());
+        assertEquals(drawer, refund.getCashClaimShiftId());
+        return refund;
+    }
+
+    @Test
+    void heldCancellationCannotBeDroppedByGenericVerification() {
+        var refund = heldCancellation();
+        var holder = refund.getCashClaimUserId();
+        var drawer = refund.getCashClaimShiftId();
+        assertThrows(AppException.class, () -> recovery.verifyNoPayout(refund.getReservation().getId(),
+                refund.getId(), "Đã đối chiếu chưa giao tại quầy", "admin"));
+        assertEquals(holder, refund.getCashClaimUserId());
+        assertEquals(drawer, refund.getCashClaimShiftId());
+        assertEquals(RefundStatus.REQUESTED, refund.getStatus());
+        assertFalse(com.hotel.backend.dto.response.ReservationRefundResponse.from(refund).isNeedsPayoutReview());
+    }
+
+    @Test
+    void heldCancellationTransfersDirectlyToManagerWithoutDisbursement() {
+        var refund = heldCancellation();
+        var manager = userRepository.save(admin());
+        var id = refund.getReservation().getId();
+        var oldScreen = refund.getCashScreenHash();
+        var take = new CashDeskRequest(refund.getVersion(), UUID.randomUUID().toString(), "OFF_SHIFT",
+                true, "A đã dừng giao, khách và quầy xác nhận chưa nhận", null);
+        var response = paymentRefundService.releaseCashPayout(refund.getId(), take, manager);
+        assertFalse(response.isCashReleaseAllowed());
+        assertEquals(manager.getId(), refund.getCashClaimUserId());
+        assertNull(refund.getCashClaimShiftId());
+        assertEquals("OFF_SHIFT", refund.getCashSource());
+        assertNotEquals(oldScreen, refund.getCashScreenHash());
+        assertEquals(0L, refund.disbursedAmount());
+        assertEquals(RefundStatus.REQUESTED, refund.getStatus());
+        assertEquals(1, paymentRefundRepository.findByReservationId(id).size());
+        assertEquals(ReservationStatus.CANCELLED, refund.getReservation().getStatus());
+        assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+    }
+
     @Test
     void staffCashCancellationReleasesRoomBeforeCashHandover() {
         RoomType roomType = roomType(2);

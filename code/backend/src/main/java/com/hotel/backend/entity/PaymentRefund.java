@@ -52,6 +52,11 @@ public class PaymentRefund {
         return channel == RefundChannel.CASH_AT_COUNTER;
     }
 
+    /** Only the cash desk may resolve an outstanding handover, even after cancellation. */
+    public boolean hasCashResponsibility() {
+        return requiresCashClaim() && (cashClaimUserId != null || cashClaimShiftId != null || cashReportedAt != null);
+    }
+
     private Instant noPayoutVerifiedAt;
     private Instant recipientCorrectionRequestedAt;
     private Long recipientQrVersion;
