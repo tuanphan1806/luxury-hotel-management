@@ -653,6 +653,11 @@ test("BAA room counter keeps the stay open after partial cash and shows group de
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button",{name:/Xác nhận đã thu 427.531/}).click();
   await expect(sheet.getByText(/Còn thiếu 472.469/).first()).toBeVisible();
+  await expect(dialog).toBeHidden();
+  const focusInCheckout = () => sheet.evaluate(el => el.contains(document.activeElement));
+  await expect.poll(focusInCheckout).toBe(true);
+  await page.keyboard.press("Tab");
+  expect(await focusInCheckout()).toBe(true);
   expect(await counter(d).read()).toMatchObject({gross:427531,due:1372469,rooms:[{paid:427531},{}]});
   expect((await d.options()).occupied).toHaveLength(2);
   await sheet.getByRole("button",{name:"Trả căn "+first.name,exact:true}).click();

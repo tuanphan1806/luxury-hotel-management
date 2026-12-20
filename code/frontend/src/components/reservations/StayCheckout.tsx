@@ -63,6 +63,15 @@ export default function StayCheckout(props: Props) {
   const [decision,setDecision] = useState<{id:string;type:"CASH"|"BANK"|"TRANSFER"}>();
   const writing = useRef(false);
   const serial = useRef(0);
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const warningRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // A balance update can replace or disable the button that opened the tender.
+    // Keep the modal's normal focus restoration when that button still works.
+    if (!tender && document.activeElement === document.body) {
+      (warningRef.current ?? noticeRef.current)?.focus();
+    }
+  }, [tender]);
   const url = "/api/reservations/"+id+"/room-departures/settlement";
   const load = useCallback(async () => {
     const seq = ++serial.current;
@@ -141,7 +150,7 @@ export default function StayCheckout(props: Props) {
     try {await load();refresh();setError("");setReview(false);}
     catch(e){setError(getApiErrorMessage(e,t("Không thể làm mới phiếu.","Cannot refresh statement.")));}
   };
-  const warning=(review || error) && <div role="alert" className="my-2 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">
+  const warning=(review || error) && <div ref={warningRef} tabIndex={-1} role="alert" className="my-2 rounded-xl bg-amber-50 p-3 text-sm text-amber-950">
     {error || t("Dữ liệu đã thay đổi. Kiểm tra lại căn, người nộp, phí và nguồn tiền.","Room, payer, charges or credit changed. Review the statement.")}
     <button type="button" className={button+" mt-1 block"} disabled={busy} onClick={()=>void retry()}>{t("Kiểm tra lại trạng thái","Refresh status")}</button>
   </div>;
@@ -265,7 +274,7 @@ export default function StayCheckout(props: Props) {
           onClick={()=>select(i===0?0:-1)} className={"min-h-11 rounded-lg text-sm font-bold "+(whole===(i===0)?"bg-[#0F2A43] text-white":"")}>{name}</button>)}
     </div>
     {warning}
-    {notice && <p role="status" className="rounded-lg bg-emerald-50 p-2 font-semibold text-emerald-900">{notice}</p>}
+    {notice && <p ref={noticeRef} tabIndex={-1} role="status" className="rounded-lg bg-emerald-50 p-2 font-semibold text-emerald-900">{notice}</p>}
     <div className={"rounded-xl border p-4 "+(ready?"border-emerald-200 bg-emerald-50":"border-amber-300 bg-amber-50")}>
       <div className="flex flex-wrap justify-between gap-1"><strong className="text-base">{groupLabel}</strong>
         <span>{t("Đang ở","In house")} · {active.length}/{view.rooms.length}</span></div>
