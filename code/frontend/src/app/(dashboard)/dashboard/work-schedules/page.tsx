@@ -177,6 +177,9 @@ export default function WorkSchedulesPage() {
   const [templateForm, setTemplateForm] = useState<WorkShiftTemplateForm>(emptyTemplateForm);
   const [templateError, setTemplateError] = useState("");
   const [checkoutTarget, setCheckoutTarget] = useState<WorkSchedule | null>(null);
+  type Blocker = {refundId:string; reservationCode?:string; refundCode:string; amount:number;
+    mine:boolean; cashDrawer:number; status:string; payoutReconciliationRequired?:boolean; reportedCash?:boolean};
+  const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [attendanceNote, setAttendanceNote] = useState("");
   const [attendanceError, setAttendanceError] = useState("");
   const [viewMode, setViewMode] = useState<WorkScheduleView>("calendar");
@@ -424,7 +427,13 @@ export default function WorkSchedulesPage() {
       setAttendanceNote("");
       setToast({ type: "success", message: "Đã checkout; ca thu ngân đã đóng tự động" });
       await loadData(false, true);
-    } catch (error) { setAttendanceError(getApiErrorMessage(error, "Không thể checkout ca làm việc")); }
+    } catch (error) {
+      setAttendanceError(getApiErrorMessage(error, "Không thể checkout ca làm việc"));
+      setBlockers([]);
+      const result = await apiClient.get<Blocker[]>("/api/payments/refunds/pending").catch(()=>null);
+      if (result && Array.isArray(result.data)) setBlockers(result.data.filter(r=>r.mine &&
+        r.cashDrawer===checkoutTarget.cashierShiftId && r.status==="REQUESTED"));
+    }
     finally { setSubmitting(false); }
   };
 
@@ -585,7 +594,16 @@ export default function WorkSchedulesPage() {
 
     <ViewportModal open={Boolean(cancelTarget)} onClose={() => { setCancelTarget(null); setCancelError(""); setCalendarOverlayActive(false); }} labelledBy="cancel-schedule-title" busy={submitting} panelClassName="max-w-lg" backdropClassName="bg-[#091E30]/48 backdrop-blur-[2px]" zIndexClassName="z-[115]"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-rose-700">Thay đổi lịch</p><h2 id="cancel-schedule-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Hủy lịch làm việc</h2></header><div className="p-5"><p className="text-sm leading-6 text-[#66727C]">{cancelTarget && `Hủy ${cancelTarget.shiftName} của ${cancelTarget.employeeName} ngày ${formatWorkDate(cancelTarget.workDate)}.`}</p><label className="mt-4 block"><span className={labelClass}>Lý do hủy *</span><textarea data-modal-autofocus value={cancelReason} maxLength={500} onChange={(event) => { setCancelReason(event.target.value); if (cancelError) setCancelError(""); }} rows={4} className={`${inputClass} resize-y`} /></label>{cancelError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{cancelError}</p>}</div><footer className="flex justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => { setCancelTarget(null); setCancelError(""); setCalendarOverlayActive(false); }} className="min-h-11 rounded-lg border px-4 text-sm font-bold">{calendarOverlayActive ? "Quay lại chi tiết ca" : "Quay lại"}</button><button type="button" disabled={submitting} onClick={() => void cancelSchedule()} className="min-h-11 rounded-lg bg-rose-700 px-5 text-sm font-bold text-white disabled:opacity-60">{submitting ? "Đang hủy..." : "Xác nhận hủy"}</button></footer></div></ViewportModal>
 
-    <ViewportModal open={Boolean(checkoutTarget)} onClose={() => setCheckoutTarget(null)} labelledBy="work-checkout-title" busy={submitting} panelClassName="max-w-lg"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">Kết thúc phiên làm việc</p><h2 id="work-checkout-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Check-out cuối ca</h2></header><div className="p-5"><p className="rounded-lg bg-[#0F2A43]/5 p-3 text-sm leading-6 text-[#27445F]">Ca thu ngân liên kết sẽ được đóng tự động trong cùng giao dịch. Nếu thao tác lỗi, cả hai trạng thái đều được giữ nguyên.</p><label className="mt-4 block"><span className={labelClass}>{checkoutTarget && now.getTime() < new Date(checkoutTarget.scheduledEndUtc).getTime() ? "Lý do checkout sớm *" : "Ghi chú bàn giao"}</span><textarea data-modal-autofocus value={attendanceNote} maxLength={1000} onChange={(event) => setAttendanceNote(event.target.value)} rows={4} className={`${inputClass} resize-y`} /></label>{attendanceError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{attendanceError}</p>}</div><footer className="flex justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => setCheckoutTarget(null)} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Chưa kết thúc</button><button type="button" disabled={submitting} onClick={() => void checkOut()} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Xác nhận check-out"}</button></footer></div></ViewportModal>
+    <ViewportModal open={Boolean(checkoutTarget)} onClose={() => setCheckoutTarget(null)} labelledBy="work-checkout-title" busy={submitting} panelClassName="max-w-lg"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">Kết thúc phiên làm việc</p><h2 id="work-checkout-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Check-out cuối ca</h2></header><div className="p-5"><p className="rounded-lg bg-[#0F2A43]/5 p-3 text-sm leading-6 text-[#27445F]">Ca thu ngân liên kết sẽ được đóng tự động trong cùng giao dịch. Nếu thao tác lỗi, cả hai trạng thái đều được giữ nguyên.</p><label className="mt-4 block"><span className={labelClass}>{checkoutTarget && now.getTime() < new Date(checkoutTarget.scheduledEndUtc).getTime() ? "Lý do checkout sớm *" : "Ghi chú bàn giao"}</span><textarea data-modal-autofocus value={attendanceNote} maxLength={1000} onChange={(event) => setAttendanceNote(event.target.value)} rows={4} className={`${inputClass} resize-y`} /></label>{attendanceError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{attendanceError}</p>}
+        {attendanceError && blockers.length>0 && <div className="mt-3 max-h-48 space-y-2 overflow-auto text-sm">
+          <b>{blockers.length} khoản hoàn còn vướng</b>
+          {blockers.map(r=><div key={r.refundId} className="rounded-lg bg-amber-50 p-3">
+            {r.reservationCode || r.refundCode} · {r.amount.toLocaleString("vi-VN")} ₫
+            <p>{r.payoutReconciliationRequired || r.reportedCash ? "Chờ đối soát. Không giao lại." :
+              "Kiểm tra kết quả. Chỉ bàn giao cho quản lý sau khi xác minh chưa chi."}</p>
+            <a className="inline-flex min-h-11 items-center font-bold underline" href={"/dashboard/reservations?refund="+encodeURIComponent(r.refundId)}>Xem khoản hoàn</a>
+          </div>)}
+        </div>}</div><footer className="flex justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => setCheckoutTarget(null)} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Chưa kết thúc</button><button type="button" disabled={submitting} onClick={() => void checkOut()} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Xác nhận check-out"}</button></footer></div></ViewportModal>
 
     <WorkDailyShiftModals
       action={dailyShiftAction}

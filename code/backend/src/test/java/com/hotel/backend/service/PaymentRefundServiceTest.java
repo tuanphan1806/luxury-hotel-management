@@ -453,4 +453,34 @@ class PaymentRefundServiceTest {
         assertNull(r.getActualRefundAmount());
         verify(financialJournalService, org.mockito.Mockito.never()).postRefund(any());
     }
+
+    @Test void expiredQrAllowsOnlyAnUncertainResultReport() {
+        var stay = new Reservation();
+        stay.setId(30L);
+        var p = PaymentTransaction.builder().id("in").provider(com.hotel.backend.constant.PaymentProvider.SEPAY)
+                .purpose(com.hotel.backend.constant.PaymentPurpose.FINAL_PAYMENT)
+                .receivedAmount(2000001L).expectedAmount(2000000L).reservation(stay).build();
+        var r = PaymentRefund.builder().id("expired").paymentTransaction(p).refundCode("RF0123456789ABCDEF")
+                .sourceType(RefundSourceType.CHECKOUT_OVERPAYMENT).channel(RefundChannel.MANUAL_BANK_TRANSFER)
+                .status(RefundStatus.REQUESTED).amount(1L).requestedAmount(1L).payoutStartedAt(java.time.Instant.now().minusSeconds(10))
+                .bankPayoutUserId(3L).build();
+        var now = java.time.Instant.now();
+        r.setRecipient(RefundRecipient.builder().id("recipient").reservation(stay).paymentRefund(r)
+                .bankCode("VCB").accountHolderCiphertext("name").accountNumberCiphertext("number").build());
+        r.setPayoutEvidence(new com.hotel.backend.entity.PayoutEvidence("expired","in",30L,1L,"MANUAL_BANK_TRANSFER",
+                "src","A","proxy-B","B","receipt","authority",now.minusSeconds(1),"recipient",3L,now.minusSeconds(20),false,null));
+        when(refundRepository.findById("expired")).thenReturn(Optional.of(r));
+        var actor = User.builder().username("desk").type(UserType.STAFF).status(com.hotel.backend.constant.UserStatus.ACTIVE).build();
+        actor.setId(3L);
+        var before = (com.hotel.backend.dto.response.ManualRefundDetailsResponse)
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(refundService, "manualDetails", "expired", actor, "nt4-test-unique-page-012345678901234");
+        assertEquals(true,before.isPayoutReconciliationRequired());
+        assertEquals(true,before.isMayReportUnknown());
+        assertNull(before.getRefundQrCodeUrl());
+        r.setPayoutReconciliationRequired(true);
+        var after = (com.hotel.backend.dto.response.ManualRefundDetailsResponse)
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(refundService, "manualDetails", "expired", actor, "nt4-test-unique-page-012345678901234");
+        assertEquals(false,after.isMayReportUnknown());
+        assertNull(after.getRefundQrCodeUrl());
+    }
 }

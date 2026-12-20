@@ -1497,6 +1497,9 @@ public class PaymentRefundService {
                 .canonicalStatus(refund.getStatus() != null
                         ? refund.getStatus().canonicalName() : null)
                 .payoutReconciliationRequired(reconcile || (!entitled && refund.isRecipientLocked()))
+                .mayReportUnknown(refund.isAwaitingBankConfirmation() && refund.getPayoutStartedAt() != null
+                        && !refund.isManualFallbackOpen() && !bankReportedDebit && !refund.isPayoutReconciliationRequired()
+                        && actor != null && (actor.getType() == UserType.ADMIN || ownsPayout(refund, actor)))
                 .payoutStartedAt(refund.getPayoutStartedAt())
                 .bankDebitReported(bankReportedDebit)
                 .waitingForRecipientCorrection(waitingForCorrection)

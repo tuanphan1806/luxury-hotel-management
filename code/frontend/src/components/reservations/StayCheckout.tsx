@@ -26,7 +26,7 @@ type Source = {
 };
 type View = {
   operator: string; revision: string; shiftId: number; rooms: Line[]; sources: Source[];
-  claims: { id: string; paymentId: string; payerId?: number; recipientId?: number; recipientName?: string; slotId?: number; amount: number; status: string; channel: string }[];
+  claims: { id: string; paymentId: string; verifiedReceiver?: string; payerName?: string; cashSource?: string; payerId?: number; recipientId?: number; recipientName?: string; slotId?: number; amount: number; status: string; channel: string }[];
   settlerSources?: string[]; finalSettler?: Person; disputed?: boolean; unresolvedTransfer?: boolean;
   total: number; gross: number; net: number; refunded: number; due: number; surplus: number;
   difference: number; commonCost: number; applicable: number; issued: number;
@@ -383,7 +383,9 @@ export default function StayCheckout(props: Props) {
         {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
     </div>)}
     {view.claims.filter(c=>whole || scope===-1 || c.slotId===scope).map(c=><div key={c.id} className="rounded-xl border border-slate-200 p-3">
-      <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {c.recipientName??who(c.payerId)}</b>
+      <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {c.verifiedReceiver??c.recipientName??c.payerName??who(c.payerId)}</b>
+      {c.payerName && c.payerName!==c.verifiedReceiver && <p>{t("Người nộp gốc","Original payer")} · {c.payerName}</p>}
+      {c.cashSource && <p>{c.cashSource==="OFF_SHIFT"?t("Quản lý chi ngoài ca","Outside shift"):t("Quỹ ca","Cash drawer")}</p>}
       {c.recipientId && <p>{t("Người nộp gốc","Original payer")} · {who(c.payerId)} · {t("Người nhận","Recipient")} #{c.recipientId}</p>}
       <p className="break-words text-xs">{t("Nguồn thu","Receipt")} · {view.sources.find(s=>s.paymentId===c.paymentId)?.reference ?? t("Cần xác minh","Check receipt")} · <span className="inline-block">{c.channel==="CASH_AT_COUNTER"?t("Hoàn tiền mặt","Cash refund"):t("Hoàn QR","QR refund")}</span></p>
       {c.status==="AWAITING_CUSTOMER_INFO" && <p>{c.recipientName
