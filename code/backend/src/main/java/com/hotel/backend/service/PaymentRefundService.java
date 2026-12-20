@@ -1845,6 +1845,16 @@ public class PaymentRefundService {
         refundRepository.findByIdForUpdate(refundId).ifPresent(this::holdRecipientCorrectionForDebit);
     }
 
+    // A late notification can settle the original instruction, never a later transfer.
+    // A reconciliation hold without this operator timestamp is not permission to settle.
+    private static boolean outsideReportedWindow(PaymentRefund refund, Instant occurredAt) {
+        if (!refund.isPayoutReconciliationRequired() || !CancellationPayee.applies(refund)) return false;
+        var evidence = refund.getPayoutEvidence();
+        var cancellation = evidence == null ? null : evidence.cancellation();
+        var stop = cancellation == null ? null : cancellation.uncertainAt();
+        return stop == null || occurredAt == null || occurredAt.isAfter(stop);
+    }
+
     private static void flagPayoutReview(PaymentRefund refund) {
         // A paused request for bank details must return to the desk if a debit is reported.
         if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
@@ -1918,6 +1928,7 @@ public class PaymentRefundService {
         if (!paidAtDesk && PayoutAuthority.required(refund)
                 && (!PayoutAuthority.occurredUnderAuthority(refund, event.getProviderOccurredAtUtc())
                 || refund.getBankPayoutUserId() == null || refund.getRecipientQrVersion() == null
+                || outsideReportedWindow(refund, event.getProviderOccurredAtUtc())
                 || (refund.isPayoutReconciliationRequired() && !refund.isAwaitingBankConfirmation()))) {
             flagPayoutReview(refund);
             return null;
@@ -2072,7 +2083,10 @@ public class PaymentRefundService {
                 : "Đã xác nhận chưa gửi lệnh chuyển và quay lại mục QR.";
         refund.setMessage(message);
         refundRepository.saveAndFlush(refund);
-        auditRefund(refund, ReservationAuditAction.REFUND, message);
+        var evidence = refund.getPayoutEvidence();
+        var stop = evidence == null || evidence.cancellation() == null ? null : evidence.cancellation().uncertainAt();
+        if (stop == null) auditRefund(refund, ReservationAuditAction.REFUND, message);
+        else auditRefund(refund, ReservationAuditAction.REFUND, message, null, null, Map.of("uncertainAt", stop));
         return PaymentRefundResponse.from(refund);
     }
 
@@ -2135,8 +2149,7 @@ public class PaymentRefundService {
         if (PayoutAuthority.required(refund)
                 && !PayoutAuthority.occurredUnderAuthority(refund, transferredAt.atZone(HOTEL_ZONE).toInstant()))
             throw changed("Giờ chuyển trên chứng từ không phù hợp với quyền nhận. Vui lòng đối soát.");
-        if (historical && refund.isPayoutReconciliationRequired()
-                && transferredAt.atZone(HOTEL_ZONE).toInstant().isAfter(refund.getPayoutEvidence().cancellation().uncertainAt()))
+        if (historical && outsideReportedWindow(refund, transferredAt.atZone(HOTEL_ZONE).toInstant()))
             throw changed("Thời điểm chuyển sau khi dừng lệnh. Cần đối soát ngân hàng.");
         var proof = refund.getProofAsset();
         if (proof == null || !isReceiptImage(proof.getContentType()) || request.getProofAssetId() == null

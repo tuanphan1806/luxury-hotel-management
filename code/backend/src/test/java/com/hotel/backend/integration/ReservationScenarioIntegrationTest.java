@@ -2280,6 +2280,77 @@ class ReservationScenarioIntegrationTest {
     }
 
 
+    private long postedRefunds(String id) {
+        entityManager.flush();
+        return ((Number) entityManager.createNativeQuery(
+                "select count(*) from financial_journal_entries where refund_id = ?1")
+                .setParameter(1,id).getSingleResult()).longValue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false,true})
+    void laterDebitBeforeDeskConfirmationKeepsCancellationUnderReview(boolean proofUploaded) {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var issued = verifiedBankBegin(id,admin);
+        reportUncertain(r,admin);
+        var stop = r.getPayoutEvidence().cancellation().uncertainAt();
+        var open = new ManualRefundFallbackOpenRequest();
+        open.setReason("Đang kiểm tra đúng lần chi trên sao kê");
+        if (proofUploaded) {
+            open.setRefundVersion(r.getVersion());
+            paymentRefundService.openManualFallback(id,open,admin);
+            paymentRefundService.attachManualTransferProof(id,refundReceipt(admin).getId(),admin);
+        }
+        var afterStop = stop.truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(1);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(() -> Instant.now().isAfter(afterStop));
+        var debit = outgoingFor(r);
+        debit.setProviderOccurredAtUtc(afterStop);
+        assertTrue(debit.getProviderOccurredAtUtc().isAfter(stop));
+        assertNull(paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent()));
+        assertNull(r.getActualRefundAmount());
+        assertNull(r.getCompletionProviderEvent());
+        assertEquals(proofUploaded, r.getProofAsset() != null);
+        assertEquals(0,postedRefunds(id));
+        var details = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertTrue(details.isPayoutReconciliationRequired());
+        assertNull(details.getRefundQrCodeUrl());
+        assertNull(details.getTransferContent());
+        assertNull(details.getCancellationReceipt().deliveredTo());
+        assertNull(details.getEarlierTransferOnly());
+        open.setRefundVersion(r.getVersion());
+        assertThrows(AppException.class, () -> paymentRefundService.openManualFallback(id,open,admin));
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(id,r.getVersion(),admin,BANK_SCREEN));
+        assertThrows(AppException.class, () -> recovery.verifyNoPayout(r.getReservation().getId(),id,"Không tự xóa giao dịch","admin"));
+        // Even another receipt dated before the stop cannot clear this conflict.
+        var other = outgoingFor(r);
+        other.setProviderOccurredAtUtc(stop.minusNanos(1));
+        assertNull(paymentRefundService.recordSePayOutgoing(id,other,r.getAmount(),issued.getTransferContent()));
+        assertEquals(0,postedRefunds(id));
+    }
+
+    @Test
+    void earlierDebitArrivingDuringCancellationReviewPostsExactlyOnce() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var issued = verifiedBankBegin(id,admin);
+        var bankTime = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        reportUncertain(r,admin);
+        var debit = outgoingFor(r);
+        debit.setProviderOccurredAtUtc(bankTime);
+        assertFalse(bankTime.isAfter(r.getPayoutEvidence().cancellation().uncertainAt()));
+        assertNotNull(paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent()));
+        assertNotNull(paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent()));
+        assertFalse(r.isPayoutReconciliationRequired());
+        assertEquals(50_000L,r.getPaymentTransaction().getAmount());
+        assertEquals(50_000L,r.disbursedAmount());
+        assertEquals(RefundCompletionMethod.SEPAY_WEBHOOK,r.getCompletionMethod());
+        assertEquals(issued.getAccountHolderName(),paymentRefundService.getManualDetails(id).getCancellationReceipt().deliveredTo());
+        assertEquals(1,postedRefunds(id));
+    }
+
     @Test
     void conflictingDebitIsNotAnUncertainReportAndCannotBeOverridden() {
         var r=cancelledAdvance(false);
