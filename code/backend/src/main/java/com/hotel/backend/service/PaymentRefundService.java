@@ -630,6 +630,13 @@ public class PaymentRefundService {
         if (refund.isVoidedByRestoration()) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Khoản hoàn đã hết hiệu lực sau khi khôi phục đặt phòng");
         }
+        // A stay proposal only authorizes the source and recipient on that statement.
+        // After withdrawal the credit may have been consumed or reassigned.
+        if (refund.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION
+                && refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Đề nghị hoàn đã hủy. Hãy đối soát lại nguồn tiền trên phiếu hiện tại.");
+        }
         String cancelledReason = refund.getCancellationReason();
         RefundStatus reactivated = refund.getChannel() == RefundChannel.CASH_AT_COUNTER
                 ? RefundStatus.REQUESTED

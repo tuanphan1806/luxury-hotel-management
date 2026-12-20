@@ -876,3 +876,21 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   await qaData(await fee(0));
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
+
+test("Desk R03 cancelled checkout proposal cannot be revived after close", async ({request}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const pay = await c.pay(await c.read(), 0, "CASH", 1000000);
+  const v = await c.read();
+  const fields = {payerId:v.rooms[0].guests[0].id, paymentId:pay.transactionId, amount:100000, confirmed:true};
+  const claim = await c.send(v, 0, "REFUND", {...fields, channel:"CASH_AT_COUNTER"});
+  const path = "/api/payments/refund/" + claim.refundIds![0];
+  await qaData(await d.api.patch(path + "/cancel", {reason:"QA đổi quyết định trước chi"}));
+  await c.send(await c.read(), 0, "TRANSFER", {...fields, transferConsent:"FINAL_SETTLER"});
+  await c.pay(await c.read(), 1, "CASH", 800000);
+  await c.send(await c.read(), -1, "CLOSE");
+  expect((await d.api.patch(path + "/retry", {})).ok()).toBe(false);
+  expect((await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id)).toHaveLength(0);
+  expect(await d.api.read(d.path + "/invoice")).toMatchObject({netPaidAmount:1800000, balanceAmount:0});
+  await d.cleanRooms();
+});
