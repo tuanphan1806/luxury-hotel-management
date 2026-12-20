@@ -357,7 +357,7 @@ export default function StayCheckout(props: Props) {
         {row(t("Ngoài lệnh","Unmatched"),p.unmatched)}
         <p>{t("Chưa thu lại khoản đang đối soát. Kiểm tra giao dịch và hồ sơ hoàn.",
           "Do not collect again. Check the payment and refund status.")}</p>
-      </>
+      </>}
       {p.status==="PENDING" && !view.legacy && <button type="button" disabled={busy} className={button} onClick={()=>openQr(p.paymentId)}>
         {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
     </div>)}
