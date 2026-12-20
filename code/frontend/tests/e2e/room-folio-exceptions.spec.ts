@@ -2114,6 +2114,9 @@ test("NT4 expired bank proxy is locked and reportable until verified unpaid",asy
   await card(page,r).getByRole("button",{name:/Mở QR/}).click();
   const box=page.getByTestId("manual-refund-modal");
   await expect(box).toContainText(mandate.mandate);
+  let navigations=0, begins=0;
+  page.on("framenavigated",frame=>{if(frame===page.mainFrame())navigations++;});
+  page.on("request",req=>{if(req.url().endsWith("/begin"))begins++;});
   const opened=page.waitForResponse(resp=>resp.url().endsWith("/begin"));
   await box.getByRole("button",{name:"Bắt đầu chuyển khoản bằng QR"}).click();
   const issued=await (await opened).json();
@@ -2129,6 +2132,11 @@ test("NT4 expired bank proxy is locked and reportable until verified unpaid",asy
   const uncertain=box.getByRole("button",{name:"Đã gửi lệnh hoặc chưa chắc"});
   await expect(uncertain).toBeVisible();
   await pictures(page,box,"expired");
+  expect(locked.refundId).toBe(issued.refundId);
+  expect(navigations).toBe(0);
+  expect(begins).toBe(1);
+  console.log("ORIGINAL",r.bookingId,issued.refundVersion,locked.refundVersion,Date.now()-until,
+    "ms after expiry, navigations",navigations,"begins",begins,"can report",locked.mayReportUnknown);
   const report=page.waitForResponse(resp=>resp.url().endsWith("/return-to-qr"));
   await uncertain.click();
   expect((await report).ok()).toBe(true);
