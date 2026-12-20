@@ -160,6 +160,45 @@ class PricingV2LifecycleServiceTest {
     }
 
     @Test
+    void handedOverGuestsAreStillIncludedInTheLiveHeadcount() {
+        var rate = commitment.getRateProfile();
+        rate.setIncludedGuests(2);
+        rate.getRoomType().setMaxGuests(3);
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                rate, commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 3, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_IN)
+                .settlementTerms(new StayTerms(Map.of(), List.of(), 0, "2026-08-01T23:30", null, List.of(),
+                        new StayTerms.Price(170000, 0, 0, 2, 0, 1))).build());
+        var line = service.applyGuestDistributionCorrection(reservation, reservation.getCheckOut(),
+                Map.of(reservationLine.getId(), 4)).lines().get(0);
+        assertEquals(4, line.lineGuestCount());
+        assertEquals(money("0"), line.finalExtraGuestCharge());
+    }
+
+    @Test
+    void handoverLocksOnlyOneRoomEvenWithoutADepartureSnapshot() {
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 2, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservation.setTotalAmount(money("340000"));
+
+        var leftAt = LocalDateTime.of(2026, 8, 1, 22, 30);
+        assertEquals(money("140000"), service.project(reservation, leftAt).actualRoomCharge());
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_IN)
+                .settlementTerms(new StayTerms(Map.of(), List.of(), 0, leftAt.toString(), null, List.of(),
+                        new StayTerms.Price(70000, 0, 0, 1, 0, 1))).build());
+        assertEquals(money("240000"), service.project(reservation, reservation.getCheckOut()).projectedTotalAmount());
+        assertEquals(money("260000"), service.project(reservation, reservation.getCheckOut().plusHours(1)).projectedTotalAmount());
+    }
+
+    @Test
     void releasedRoomCannotLendItsIncludedGuestAllowanceToARemainingRoom() {
         var rate = commitment.getRateProfile();
         rate.setIncludedGuests(2);
