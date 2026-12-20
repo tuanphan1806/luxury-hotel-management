@@ -15,7 +15,7 @@ final class StaySources {
     final Set<Long> blocked = new HashSet<>();
     final List<Source> sources = new ArrayList<>();
     final List<Claim> claims = new ArrayList<>();
-    long gross, returned, held, shared, waiting;
+    long gross, returned, held, shared, waiting, pendingAcceptedRefunds;
     boolean groupBlocked;
 
     record Source(String paymentId, String reference, Long slotId, String originalRoom, Long payerId,
@@ -65,6 +65,9 @@ final class StaySources {
                     if (outside) excessReturned += amount;
                 } else {
                     pending += amount;
+                    // Only a completed payout releases capacity. Outside receipts
+                    // were never accepted and do not consume it in the first place.
+                    if (!outside) pendingAcceptedRefunds += amount;
                     identified += amount;
                     if (common) groupBlocked = true;
                 }

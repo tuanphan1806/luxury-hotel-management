@@ -30,7 +30,7 @@ type View = {
   settlerSources?: string[]; finalSettler?: Person; disputed?: boolean;
   total: number; gross: number; net: number; refunded: number; due: number; surplus: number;
   difference: number; commonCost: number; applicable: number; issued: number;
-  groupSurplus: number; free: number; held: number; shared: number; waiting: number; remainingFee: number;
+  groupSurplus: number; free: number; held: number; shared: number; waiting: number; capacityUsed?: number; remainingFee: number;
   services: {id: number; name: string; quantity: number}[];
   blocked: boolean; legacy: boolean; refundable: Record<string,number>;
 };
@@ -471,7 +471,7 @@ export default function StayCheckout(props: Props) {
       {whole && <button className={primary} type="button" disabled={busy||!ready||!props.matched||review||!!error}
         onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}
     </div>
-    {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued+view.waiting}
+    {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.capacityUsed ?? (view.applicable+view.issued+view.waiting)}
       selectedCredit={bad ? 0 : amount} scopeLabel={current ? roomName(current) : t("Toàn đơn","Whole stay")}
       busy={busy} disableSubmit={!picked||stop||(tender.method==="SEPAY" && qrInUse)} onCancel={()=>setTender(undefined)}
       context={<>

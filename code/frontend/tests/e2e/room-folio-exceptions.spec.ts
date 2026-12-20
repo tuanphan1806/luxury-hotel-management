@@ -880,6 +880,35 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R24 an unpaid refund does not release capacity for independent cash", async ({request,page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const own = await c.pay(await c.read(), 0, "CASH", 1000000);
+  const before = await c.read();
+  const claim = await c.send(before, 0, "REFUND", {payerId:before.rooms[0].guests[0].id,
+    paymentId:own.transactionId, amount:100000, confirmed:true, channel:"CASH_AT_COUNTER"});
+  const v = await c.read();
+  expect(v).toMatchObject({net:1000000, rooms:[{blocked:true},{blocked:false}]});
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+  await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+  const sheet = page.getByTestId("checkout-modal");
+  await sheet.getByRole("tab", {name:"Theo căn"}).click();
+  await sheet.getByRole("button", {name:"Xem căn " + v.rooms[1].name}).click();
+  await sheet.getByRole("button", {name:"Thu tiền mặt", exact:true}).click();
+  const modal = page.getByTestId("whole-stay-tender");
+  const field = modal.getByLabel("Số tiền muốn thu");
+  await field.fill("9999000000");
+  const confirm = modal.getByRole("button", {name:/Xác nhận đã thu/});
+  expect.soft(await confirm.isDisabled()).toBe(true);
+  const response = await d.api.post(c.url, c.body(v, 1, "CASH", {payerId:v.rooms[1].guests[0].id, amount:9999000000}));
+  expect(response.status()).toBe(400);
+  await field.fill("9998999999");
+  await expect(confirm).toBeEnabled();
+  await c.pay(v, 1, "CASH", 9998999999);
+  await qaData(await d.api.patch("/api/payments/refund/" + claim.refundIds![0] + "/cancel", {reason:"QA chưa giao"}));
+  expect(await c.read()).toMatchObject({net:9999999999, blocked:false, rooms:[{surplus:100000},{paid:9998999999}]});
+});
+
 test("Desk R17 outstanding QR counts toward the whole-dong limit on independent cash", async ({request}) => {
   const d = await folioStay(request, "QA limit", 1, 2, 0, 900000);
   const c = counter(d);

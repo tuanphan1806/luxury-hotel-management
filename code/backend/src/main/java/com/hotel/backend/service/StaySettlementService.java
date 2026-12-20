@@ -64,7 +64,7 @@ public class StaySettlementService {
                        Map<String, Long> assigned, Map<String, Long> refundable, List<StayTerms.Transfer> transfers) {}
     public record View(String operator, long shiftId, String revision, long total, long commonCost, long issued,
                        long gross, long refunded, long net, long applicable, long difference,
-                       long due, long surplus, long groupSurplus, long shared, long free, long held, long waiting,
+                       long due, long surplus, long groupSurplus, long shared, long free, long held, long waiting, long capacityUsed,
                        boolean blocked, boolean legacy, List<Line> rooms, List<StaySources.Source> sources,
                        List<StaySources.Claim> claims, Map<String, Long> refundable, List<RoomFolio.ServiceLine> services,
                        long remainingFee, Set<String> settlerSources, Person finalSettler, boolean disputed) {}
@@ -203,6 +203,7 @@ public class StaySettlementService {
         var view = new View(user == null ? null : token(user), shiftId, version, total, common, issued,
                 money.gross, money.returned, money.gross - money.returned, applicable, balance.difference(), balance.due(),
                 balance.surplus(), balance.groupSurplus(), money.shared, free, money.held, money.waiting,
+                funding.netPaid() + money.pendingAcceptedRefunds + money.waiting,
                 legacy || money.groupBlocked || !money.blocked.isEmpty(), legacy, lines, money.sources, money.claims,
                 unused(money.free, Math.min(free, balance.groupSurplus())), options.services(), options.remainingFee() - fees,
                 rights.assigned(), verified == null ? null : new Person(verified.guestId(), verified.name()), rights.disputed(lines));
@@ -408,7 +409,7 @@ public class StaySettlementService {
     }
 
     private static long remainingCapacity(View view) {
-        return PaymentService.MAX_WHOLE_DONG - view.applicable() - view.issued() - view.waiting();
+        return PaymentService.MAX_WHOLE_DONG - view.capacityUsed();
     }
 
     /** Called under the webhook reservation lock, before changing the status of the pending payment. */
