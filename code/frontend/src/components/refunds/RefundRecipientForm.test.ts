@@ -1,6 +1,27 @@
-import { expect, it } from "vitest";
-import { savedRecipientFields } from "./RefundRecipientForm";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { expect, it, vi } from "vitest";
+import RefundRecipientForm, { savedRecipientFields } from "./RefundRecipientForm";
 import type { CustomerRefund } from "./RefundProgressCard";
+
+vi.mock("@/components/forms/BankAccountFields", () => ({ default: () => null }));
+vi.mock("@/components/i18n/LanguageProvider", () => ({
+  useLanguage: () => ({localize: (vi: string) => vi}),
+}));
+
+it("labels each destination separately for two equal refunds on one reservation", () => {
+  const refunds: CustomerRefund[] = ["A", "B"].map(refundId => ({
+    refundId, refundCode: "RF-" + refundId, amount: 100000,
+    channel: "MANUAL_BANK_TRANSFER", status: "AWAITING_CUSTOMER_INFO",
+  }));
+  const html = renderToStaticMarkup(createElement(RefundRecipientForm, {
+    reservationId: 1, route: "MANUAL_BANK_TRANSFER", refunds,
+  }));
+  const labels = Array.from(html.matchAll(/<form[^>]*aria-labelledby="([^"]+)"/g), m => m[1]);
+  expect(labels).toHaveLength(2);
+  expect(new Set(labels).size).toBe(2);
+  for (const id of labels) expect(html).toContain('id="' + id + '"');
+});
 
 it("clears the correction request only for the refund whose account the customer saved", () => {
   const first: CustomerRefund = {

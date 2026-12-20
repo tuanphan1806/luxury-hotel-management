@@ -63,7 +63,8 @@ export default function RefundRecipientForm(props: RefundRecipientFormProps) {
       <RecipientFields {...props} refundId={r.refundId} correctionRequested={r.waitingForRecipientCorrection}
         status={r.bankSummary ? "SUBMITTED" : r.recipientLocked ? "NOT_REQUIRED" : "REQUIRED"} bankSummary={r.bankSummary}/></div>
   )}</div>;
-  return <RecipientFields {...props} refundId={props.refundId || active?.[0]?.refundId}
+  const selected = props.refundId || active?.[0]?.refundId;
+  return <RecipientFields key={[props.reservationId, selected, props.noticeId].join(":")} {...props} refundId={selected}
     correctionRequested={props.correctionRequested ?? active?.[0]?.waitingForRecipientCorrection}/>;
 }
 
@@ -80,6 +81,7 @@ function RecipientFields({
   onSaved,
 }: RefundRecipientFormProps) {
   const { localize } = useLanguage();
+  const titleId = React.useId();
   const [bankCode, setBankCode] = useState("");
   const [bankName, setBankName] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
@@ -239,10 +241,10 @@ function RecipientFields({
 
   if (!isEditing && currentStatus !== "REQUIRED") {
     return (
-      <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4" aria-labelledby={`refund-recipient-${reservationId}`}>
+      <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4" aria-labelledby={titleId}>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h4 id={`refund-recipient-${reservationId}`} className="text-sm font-bold text-emerald-900">
+            <h4 id={titleId} className="text-sm font-bold text-emerald-900">
               {currentStatus === "VERIFIED"
                 ? localize("Thông tin nhận tiền đã được xác minh", "Refund recipient verified")
                 : localize("Đã gửi thông tin nhận tiền", "Refund recipient submitted")}
@@ -263,9 +265,9 @@ function RecipientFields({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="rounded-xl border border-amber-200 bg-amber-50/65 p-4 sm:p-5" aria-labelledby={`refund-recipient-${reservationId}`} noValidate>
+    <form onSubmit={handleSubmit} className="rounded-xl border border-amber-200 bg-amber-50/65 p-4 sm:p-5" aria-labelledby={titleId} noValidate>
       <div>
-        <h4 id={`refund-recipient-${reservationId}`} className="text-base font-bold text-[#0F2A43]">
+        <h4 id={titleId} className="text-base font-bold text-[#0F2A43]">
           {localize("Thông tin tài khoản nhận hoàn tiền", "Refund recipient bank account")}
         </h4>
         <p className="mt-1 text-sm leading-6 text-[#66727C]">
