@@ -6,6 +6,7 @@ import { apiClient, getApiErrorMessage } from "@/lib/api";
 import { formatVND } from "@/lib/checkout-reconciliation";
 
 export interface PayoutInfo {
+  cancellationReceipt?: import("@/lib/cancellation-payee").CancellationReceipt;
   refundId: string;
   refundVersion?: number;
   transactionId?: string;

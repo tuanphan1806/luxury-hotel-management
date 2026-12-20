@@ -6,6 +6,7 @@ import { useId } from "react";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 
 export type CustomerRefund = {
+  cancellationReceiptAvailable?: boolean;
   refundId?: string;
   refundCode?: string;
   refundVersion?: number;

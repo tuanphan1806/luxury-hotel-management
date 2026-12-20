@@ -2228,7 +2228,7 @@ for (const delivered of [false,true]) test("NT4 late debit following R15, delive
   expect(cashTrace(held)).toEqual({...before,debits:1,flagged:1});
 });
 
-async function cancelledReceipt(request:APIRequestContext) {
+async function cancelledReceipt(request:APIRequestContext,bank=false) {
   const a=await desk(request),customer=await desk(request,"customer1");
   const date=(n:number)=>new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Ho_Chi_Minh"}).format(Date.now()+n*86400000);
   const stay={checkIn:date(9)+"T14:00:00",checkOut:date(12)+"T10:00:00",guestCount:1};
@@ -2245,12 +2245,13 @@ async function cancelledReceipt(request:APIRequestContext) {
   await settleThroughSignedWebhook(request,paid,9304);
   await qaData(await a.patch("/api/reservations/confirm/"+booking.id,{}));
   await qaData(await a.patch("/api/reservations/cancel/"+booking.id+"/staff",{
-    cancellationReason:"QA hủy trước nhận phòng",refundPayment:true,refundChannel:"CASH_AT_COUNTER",
+    cancellationReason:"QA hủy trước nhận phòng",refundPayment:true,refundChannel:bank?"MANUAL_BANK_TRANSFER":"CASH_AT_COUNTER",
     cancellationPenaltyAmount:paid.expectedAmount-500000,penaltyReasonCode:"LATE_CANCELLATION",
     penaltyNote:"Điều khoản hủy theo chứng từ QA"}));
   const r=await getCash(a,booking.id);
-  expect(r).toMatchObject({amount:500000,transactionId:paid.transactionId,status:"REQUESTED",cancellationRefund:true});
-  return {a,r};
+  expect(r).toMatchObject({amount:500000,transactionId:paid.transactionId,
+    status:bank?"AWAITING_CUSTOMER_INFO":"REQUESTED",cancellationRefund:true});
+  return {a,r,customer};
 }
 
 // Fail only the selected QA transfer AFTER the row update. Never change a payment or a posted ledger entry.
@@ -2275,7 +2276,8 @@ async function failTakeover(r:Cash,admin:Desk) {
 }
 
 test("NT4 cancellation direct manager transfer survives interrupted handover",async({request,page:counterPage,browser,baseURL})=>{
-  const {a,r}=await cancelledReceipt(request);
+  const {a,r:unverified}=await cancelledReceipt(request);
+  const r=await verifyCancellation(a,unverified);
   const b=await ntStaff(request,a),staff=await ntStaff(request,a);
   for(const person of [staff,b]) await qaData(await fund(a,person.id,500000));
   const url="/dashboard/reservations";
@@ -2286,7 +2288,8 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   const begin=initialBox.getByRole("button",{name:"Bắt đầu giao tiền",exact:true});
   await expect(begin).toBeEnabled();
   await expect(initialBox).toContainText("500.000");
-  await expect(initialBox).toContainText("chứng từ gốc");
+  await expect(initialBox).toContainText(paidBy);
+  await expect(initialBox).toContainText("Đã đối chiếu biên nhận gốc");
   expect(cashTrace(r)).toMatchObject({holder:null,held:0,paid:0});
   await begin.focus();
   await pictures(counterPage,initialBox,"cancel-start");
@@ -2393,4 +2396,194 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
     status:"CLOSED",expectedCashAmount:500000,cashRefundAmount:0});
   expect(await admin.read("/api/reservations/"+r.bookingId)).toMatchObject({status:"CANCELLED"});
   await page.close();
+});
+
+// 4B.2.4A. Synthetic register entries belong to the current cancellation only.
+const paidBy = "Nguyễn Thị Bình";
+const delegateName = "Trần Văn Cường";
+const register = "Sổ ủy quyền 21/12 mục 3";
+
+async function verifyCancellation(a:Desk,r:Cash) {
+  const view=await status(a,r,randomUUID());
+  expect(view.verificationRequired).toBe(true);
+  const checked=await qaData<Cash>(await checkOwner(a,view,paidBy,paidBy,{basis:"ORIGINAL_RECEIPT"}));
+  expect(checked).toMatchObject({verificationRequired:false,verifiedReceiver:paidBy,amount:500000});
+  expect(cashTrace(checked)).toMatchObject({held:0,paid:0,holder:null,journal:0});
+  return checked;
+}
+
+async function depositLayouts(page:QaPage,box:QaModal,tag:string,action:QaModal) {
+  for (const [width,height] of [[1440,900],[768,850],[390,730]]) {
+    await page.setViewportSize({width,height});
+    await action.focus();
+    await action.scrollIntoViewIfNeeded();
+    const visible=await action.evaluate(b=>{
+      const rect=b.getBoundingClientRect();
+      const el=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+      return b.contains(el) && document.activeElement===b && rect.top>=0 && rect.bottom<=innerHeight;
+    });
+    const overflow=await box.evaluate(b=>b.scrollWidth-b.clientWidth);
+    console.log("LAYOUT",tag,width,height,JSON.stringify({visible,overflow}));
+    expect.soft(visible).toBe(true);
+    expect.soft(overflow).toBeLessThanOrEqual(1);
+    if (process.env.NT_DIR) {
+      const form=box.getByTestId("cancellation-recipient");
+      await form.scrollIntoViewIfNeeded();
+      await form.screenshot({path:process.env.NT_DIR+"/"+tag+"-"+width+".png",animations:"disabled"});
+      await action.scrollIntoViewIfNeeded();
+      await box.screenshot({path:process.env.NT_DIR+"/"+tag+"-box-"+width+".png",animations:"disabled",
+        mask:[box.locator("img,canvas"),box.getByText(/0123456789/)]});
+    }
+  }
+  await page.setViewportSize({width:1440,height:900});
+}
+
+test("4B.2.4A cash guard and unsubmitted fields stay on one receipt",async({request,page})=>{
+  const {a,r}=await cancelledReceipt(request);
+  const current=await status(a,r,randomUUID());
+  const screen=randomUUID();
+  await blocked(await start(a,current,screen,{source:"OFF_SHIFT"}),/xác minh người nhận/);
+  for(const who of ["An",paidBy]) await blocked(await checkOwner(a,current,who,who,{basis:who}),/chứng từ cọc/);
+  await blocked(await checkOwner(a,current,paidBy,delegateName,
+    {basis:"BANK_RECORD",receiverKey:"PROXY",mandate:"Chị Bình đã đồng ý"}),/thỏa thuận|xác nhận/);
+  expect(await a.read("/api/reservations/"+r.bookingId)).toMatchObject({status:"CANCELLED"});
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",{username:"admin",password:"123456"});
+  const nav=card(page,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true});
+  let writes=0;
+  page.on("request",q=>{if(q.url().includes(r.refundId)&&/\/(verify-payout|begin-cash|cash-complete)$/.test(q.url()))writes++;});
+  await nav.click();
+  const box=page.getByTestId("dashboard-confirm-modal");
+  const form=box.getByTestId("cancellation-recipient");
+  const begin=box.getByRole("button",{name:"Bắt đầu giao tiền",exact:true});
+  const payer=form.getByLabel("Người nộp tiền");
+  await expect(form).toContainText("Chờ xác minh người nhận");
+  await expect(form.locator("input,select")).toHaveCount(2);
+  await expect(payer).toHaveValue("");
+  await payer.fill("Nguyễn Thị Bình ".repeat(6).trim());
+  await expect(begin).toBeDisabled();
+  await expect(form.getByRole("radio")).toHaveCount(0);
+  await form.getByLabel("Căn cứ xác minh").selectOption("BANK_RECORD");
+  await expect(form.getByRole("radio",{name:"Chính người nộp"})).toBeChecked();
+  await form.getByRole("radio",{name:"Người nhận thay"}).check();
+  await expect(form.getByRole("textbox")).toHaveCount(2);
+  await form.getByLabel("Họ tên người nhận thay").fill("Người nhận thử");
+  await form.getByLabel("Căn cứ nhận thay").fill("Tôi đồng ý");
+  await expect(begin).toBeDisabled();
+  await depositLayouts(page,box,"missing",box.getByRole("button",{name:"Đóng",exact:true}));
+  await form.getByRole("radio",{name:"Chính người nộp"}).check();
+  await form.getByRole("radio",{name:"Người nhận thay"}).check();
+  await expect(form.getByLabel("Họ tên người nhận thay")).toHaveValue("");
+  await box.getByRole("button",{name:"Đóng",exact:true}).click();
+  await page.reload();
+  await nav.click();
+  await expect(payer).toHaveValue("");
+  await expect(begin).toBeDisabled();
+  expect(writes).toBe(0);
+  expect(cashTrace(r)).toMatchObject({v:current.refundVersion,holder:null,held:0,paid:0,journal:0});
+  console.log("WAIT_PAYEE",r.bookingId,500000,writes);
+});
+
+test("4B.2.4A delegate cash confirmed once then reloaded from history",async({request,page})=>{
+  const {a,r}=await cancelledReceipt(request);
+  const checked=await verifyCancellation(a,r);
+  const record=await a.read<{reservationCode:string}>("/api/reservations/"+r.bookingId);
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",{username:"admin",password:"123456"});
+  await card(page,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true}).click();
+  const box=page.getByTestId("dashboard-confirm-modal");
+  const form=box.getByTestId("cancellation-recipient");
+  await expect(form.getByRole("radio",{name:"Chính người nộp"})).toBeChecked();
+  await expect(form.getByRole("textbox")).toHaveCount(0);
+  await expect(box).toContainText("Quản lý chi ngoài ca");
+  await form.getByRole("radio",{name:"Người nhận thay"}).check();
+  await expect(form.getByRole("textbox")).toHaveCount(2);
+  const begin=box.getByRole("button",{name:"Bắt đầu giao tiền",exact:true});
+  await expect(begin).toBeDisabled();
+  await form.getByLabel("Họ tên người nhận thay").fill(delegateName);
+  await form.getByLabel("Căn cứ nhận thay").fill(register);
+  await expect(begin).toBeEnabled();
+  await depositLayouts(page,box,"proxy",begin);
+  let begins=0,finishes=0;
+  page.on("request",q=>{
+    if(q.url().endsWith("/begin-cash"))begins++;
+    if(q.url().endsWith("/cash-complete"))finishes++;
+  });
+  const started=page.waitForResponse(x=>x.url().endsWith("/begin-cash"));
+  await begin.dblclick();
+  const event=await started;
+  expect(event.status()).toBe(200);
+  const held=await event.json();
+  expect(held.cancellationReceipt).toMatchObject({receiver:delegateName,payer:paidBy,holder:paidBy,proxy:true,version:checked.refundVersion});
+  expect(held.cancellationReceipt.deliveredTo).toBeFalsy();
+  expect(cashTrace(r)).toMatchObject({held:0,source:"OFF_SHIFT",paid:0,journal:0});
+  await expect(box).toContainText("Được phép giao tiền");
+  const finish=box.getByRole("button",{name:"Xác nhận đã giao tiền",exact:true});
+  const confirmed=page.waitForResponse(x=>x.url().endsWith("/cash-complete"));
+  await finish.focus();
+  await finish.press("Enter");
+  expect((await confirmed).status()).toBe(200);
+  expect(cashTrace(r)).toMatchObject({paid:500000,journal:1,drawerOut:0});
+  expect([begins,finishes]).toEqual([1,1]);
+  await expect(box).toBeHidden();
+  await page.goto("/dashboard/reservations?reservationCode="+record.reservationCode);
+  const link=page.getByRole("button",{name:/Hồ sơ hoàn tiền.*500/}).first();
+  await link.click();
+  await expect(form).toContainText("Người thực nhận · "+delegateName);
+  await expect(form).toContainText("Người có quyền nhận · "+paidBy);
+  await expect(form).toContainText("Người giao tiền");
+  await expect(begin).toHaveCount(0);
+  await depositLayouts(page,box,"history",box.getByRole("button",{name:"Đóng",exact:true}));
+  console.log("CASH_PROXY",r.bookingId,begins,finishes);
+});
+
+test("4B.2.4A QR with missing sender details, receipt and delayed duplicate debit",async({request,page})=>{
+  const {a,r,customer}=await cancelledReceipt(request,true);
+  expect(r.status).toBe("AWAITING_CUSTOMER_INFO");
+  await qaData(await customer.put("/api/payments/refunds/"+r.refundId+"/recipient",accountFor(paidBy)));
+  const selected=await details(a,r);
+  await blocked(await bankStart(a,selected),/xác minh người nhận/);
+  expect(selected.refundQrCodeUrl).toBeFalsy();
+  expect(selected.transferContent).toBeFalsy();
+  expect(cashTrace(r)).toMatchObject({held:0,paid:0,journal:0});
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",{username:"admin",password:"123456"});
+  await card(page,r).getByRole("button",{name:/Mở QR/}).click();
+  const box=page.getByTestId("manual-refund-modal");
+  const form=box.getByTestId("cancellation-recipient");
+  const begin=box.getByRole("button",{name:"Bắt đầu chuyển khoản bằng QR",exact:true});
+  await expect(form).toContainText("Chờ xác minh người nhận");
+  await expect(begin).toBeDisabled();
+  await expect(box.getByAltText("QR chuyển khoản hoàn tiền")).toHaveCount(0);
+  await form.getByLabel("Người nộp tiền").fill("An");
+  await form.getByLabel("Căn cứ xác minh").selectOption("BANK_RECORD");
+  await expect(form).toContainText("Khác chủ tài khoản");
+  await expect(begin).toBeDisabled();
+  await form.getByLabel("Người nộp tiền").fill(paidBy);
+  await expect(begin).toBeEnabled();
+  await depositLayouts(page,box,"qr",begin);
+  const opened=page.waitForResponse(x=>x.url().endsWith("/begin"));
+  await begin.focus();
+  await begin.press("Enter");
+  const event=await opened;
+  expect(event.status()).toBe(200);
+  const issued=await event.json();
+  expect(issued.cancellationReceipt).toMatchObject({payer:paidBy,holder:paidBy,proxy:false});
+  expect(issued.accountNumber==="0123456789").toBe(true);
+  expect(issued.transferContent).toContain("TK");
+  expect(issued.refundQrCodeUrl?.includes("acc=0123456789")).toBe(true);
+  await expect(box.getByAltText("QR chuyển khoản hoàn tiền")).toHaveCount(1);
+  expect(cashTrace(r)).toMatchObject({paid:0,journal:0});
+  await page.reload();
+  const debit={id:Date.now()+893,gateway:"TPBank",transactionDate:sePayTransactionDate(),
+    accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:issued.transferContent,transferType:"out",
+    transferAmount:500000,accumulated:0,referenceCode:"QA-CANCEL-"+Date.now()};
+  await deliverSignedWebhook(request,debit);
+  expect(cashTrace(r)).toMatchObject({paid:500000,journal:1,drawerOut:0});
+  await deliverSignedWebhook(request,debit);
+  expect(cashTrace(r)).toMatchObject({paid:500000,journal:1,drawerOut:0});
+  const actual=await details(await desk(request),r);
+  expect(actual).toMatchObject({status:"SUCCEEDED",completionMethod:"SEPAY_WEBHOOK",
+    cancellationReceipt:{deliveredTo:paidBy,paid:true,result:"SEPAY_WEBHOOK"}});
+  console.log("QR_PAID",r.bookingId,actual.amount,"matched once");
 });
