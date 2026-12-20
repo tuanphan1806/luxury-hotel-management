@@ -554,4 +554,27 @@ class PaymentRefundServiceTest {
         assertNull(r.getActualRefundAmount());
         verify(financialJournalService,org.mockito.Mockito.never()).postRefund(any());
     }
+
+    @Test
+    void managerMustNotSeeTakeoverWhenDebitArrivesDuringClaim() {
+        var actor = User.builder().type(UserType.ADMIN).username("manager").build();
+        actor.setId(9L);
+        var stay = Reservation.builder().status(com.hotel.backend.constant.ReservationStatus.CHECKED_IN).build();
+        stay.setId(23L);
+        var r = PaymentRefund.builder().id("reissue").refundCode("RF0000000000000002")
+                .reservation(stay).status(RefundStatus.REQUESTED).channel(RefundChannel.CASH_AT_COUNTER)
+                .amount(1L).requestedAmount(1L).version(4L).cashClaimShiftId(12L).cashClaimUserId(7L)
+                .cashSource("DRAWER").payoutStartedAt(java.time.Instant.now()).build();
+        when(refundRepository.findByIdForUpdate(r.getId())).thenReturn(Optional.of(r));
+        when(drawers.lockCashOperator(actor)).thenReturn(actor);
+        when(drawers.cashPosition(actor, r, null)).thenReturn(new CashierShiftService.Position(null, null, false));
+        var screen = java.util.UUID.randomUUID().toString();
+        assertEquals(true, refundService.cashStatus(r.getId(), screen, actor).isCashReleaseAllowed());
+        when(bankEvents.hasOutgoingRefundEvidence(r.getRefundCode())).thenReturn(true);
+        var stopped = refundService.cashStatus(r.getId(), screen, actor);
+        assertEquals(false, stopped.isCashReleaseAllowed());
+        assertEquals(false, stopped.isMayHandOver());
+        assertEquals(7L, r.getCashClaimUserId());
+        assertEquals(12L, r.getCashClaimShiftId());
+    }
 }

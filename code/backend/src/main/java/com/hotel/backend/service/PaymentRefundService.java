@@ -1421,7 +1421,8 @@ public class PaymentRefundService {
         if (refund.requiresCashClaim() && refund.getPayoutStartedAt() != null) {
             if (refund.getCashReportedAt() != null && refund.getStatus() == RefundStatus.REQUESTED) response.setPayoutReconciliationRequired(true);
             response.setCashClaimedBy(refund.getPayoutStartedBy());
-            response.setCashReleaseAllowed(canReleaseCash(refund) && eligible && refund.getCashClaimShiftId() != null);
+            response.setCashReleaseAllowed(canReleaseCash(refund) && eligible
+                    && refund.getCashClaimShiftId() != null && !hasOutgoingEvidence(refund));
             response.setMine(false);
             var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
             if (auth == null || !(auth.getPrincipal() instanceof User actor)
