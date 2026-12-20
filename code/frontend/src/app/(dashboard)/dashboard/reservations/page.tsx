@@ -2231,6 +2231,24 @@ export default function ReservationsManagement() {
     }
   };
 
+  const checkoutReview = finalPayment && <>
+    {finalPayment.checkoutPayoutNeedsReview && (
+      <p className="mb-3 font-bold">{localize(
+        "Chi phí đã thay đổi khi đang hoàn tiền. Không chi thêm. Hãy xác minh kết quả khoản đang xử lý.",
+        "Charges changed during the payout. Check its outcome before paying again.")}</p>
+    )}
+    {finalPayment.outdatedCheckoutRefundId && (
+      <div className="mb-3">
+        <p className="font-bold">{localize("Chi phí đã thay đổi. Không chi theo đề nghị cũ.",
+          "Charges changed. Do not pay the previous amount.")}</p>
+        <button type="button" disabled={isActionLoading} onClick={withdrawOutdatedProposal}
+          className="mt-2 min-h-11 rounded-lg border border-amber-700 bg-white px-3 text-sm font-bold">
+          {localize("Hủy đề nghị chưa chi và tính lại", "Withdraw unpaid request and recalculate")}
+        </button>
+      </div>
+    )}
+  </>;
+
   const handleCheckoutRefund = () => {
     if (!selectedReservation || !finalPayment || (finalPayment.refundableAmount || 0) <= 0) return;
     setRefundChannel("MANUAL_BANK_TRANSFER");
@@ -4010,7 +4028,9 @@ export default function ReservationsManagement() {
                   completed={()=>{closeReservationModal();void loadReservations();showToast(localize("Đã trả phòng","Checked out"),"success");}}
                   claim={id=>{
                     const refund=pendingRefunds.find(r=>r.refundId===id && r.bookingId===selectedReservation.id);
-                    return refund ? renderRefundItem(refund,false) : null;
+                    if (id===finalPayment.outdatedCheckoutRefundId) return checkoutReview;
+                    return <>{finalPayment.checkoutPayoutNeedsReview && checkoutReview}
+                      {refund ? renderRefundItem(refund,false) : null}</>;
                   }}/>
               </div> : <>
             <div className={`mx-6 mt-5 rounded-xl border p-4 ${finalPayment.reconciliationStatus === "MATCHED" ? "border-emerald-200 bg-emerald-50" : "border-amber-300 bg-amber-50"}`}>
@@ -4067,21 +4087,7 @@ export default function ReservationsManagement() {
               <div className="space-y-4">
                 {finalPayment.refundPending ? (
                   <div className="rounded-xl border border-amber-300 bg-amber-50 p-5 text-amber-950">
-                    {finalPayment.checkoutPayoutNeedsReview && (
-                      <p className="mb-3 font-bold">{localize(
-                        "Chi phí đã thay đổi khi đang hoàn tiền. Không chi thêm. Hãy xác minh kết quả khoản đang xử lý.",
-                        "Charges changed during the payout. Check its outcome before paying again.")}</p>
-                    )}
-                    {finalPayment.outdatedCheckoutRefundId && (
-                      <div className="mb-3">
-                        <p className="font-bold">{localize("Chi phí đã thay đổi. Không chi theo đề nghị cũ.",
-                          "Charges changed. Do not pay the previous amount.")}</p>
-                        <button type="button" disabled={isActionLoading} onClick={withdrawOutdatedProposal}
-                          className="mt-2 min-h-11 rounded-lg border border-amber-700 bg-white px-3 text-sm font-bold">
-                          {localize("Hủy đề nghị chưa chi và tính lại", "Withdraw unpaid request and recalculate")}
-                        </button>
-                      </div>
-                    )}
+                    {checkoutReview}
                     {finalPayment.qrMismatch && <p className="mb-2 text-sm font-bold">{localize(
                       "Chờ đối soát · Tiền đã nhận chưa khớp lệnh QR.", "Reconciliation pending · The receipt does not match the QR order.")}</p>}
                     {finalPayment.qrMismatch && finalPayment.paidAmount > finalPayment.totalAmount && (

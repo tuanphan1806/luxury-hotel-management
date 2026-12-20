@@ -101,6 +101,16 @@ public class StaySettlementService {
     }
 
     private State state(Reservation r, User user) {
+        return state(r, user, null);
+    }
+
+    // Rebuild the source allocation as if just this proposal had not reserved its amount.
+    // All other holds, previous payouts and issued invoices still apply.
+    View beforeProposal(PaymentRefund proposal) {
+        return state(proposal.getReservation(), null, proposal.getId()).view();
+    }
+
+    private State state(Reservation r, User user, String excludedProposal) {
         if (r.getStatus() != ReservationStatus.CHECKED_IN) throw stale();
         Long id = r.getId();
         var all = slots.findAllByReservationId(id).stream().sorted(Comparator.comparing(ReservationRoom::getId)).toList();
@@ -143,9 +153,11 @@ public class StaySettlementService {
             roomTotal += cost;
         }
         if (fees > options.remainingFee()) throw invalid("Phụ phí đã được phân bổ. Hãy kiểm tra lại.");
-        var funding = folios.funding(id, issued);
-        var ledger = refunds.checkoutFunds(id);
-        var money = new StaySources(funding, all, claims.findByReservationId(id), costs, ledger);
+        var obligations = claims.findByReservationId(id).stream()
+                .filter(row -> excludedProposal == null || !excludedProposal.equals(row.getId())).toList();
+        var funding = folios.funding(id, issued, obligations);
+        var ledger = refunds.checkoutFunds(id, obligations);
+        var money = new StaySources(funding, all, obligations, costs, ledger);
         long free = StayFunds.sum(money.free);
         long total = prices.projected().longValueExact() - issued;
         long common = prices.projected().longValueExact() - roomTotal;

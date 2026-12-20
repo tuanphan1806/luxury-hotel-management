@@ -877,6 +877,26 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R06 fee consumes the earlier shared receipt before another person's surplus", async ({request}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const v = await c.read();
+  const payerId = v.rooms[1].guests[0].id;
+  const group = await c.send(v, -1, "CASH", {payerId, amount:1300000});
+  const own = await c.pay(await c.read(), 0, "CASH", 1000000);
+  await c.send(await c.read(), 0, "TRANSFER", {payerId:v.rooms[0].guests[0].id, paymentId:own.transactionId, amount:100000, confirmed:true, transferConsent:"FINAL_SETTLER"});
+  await c.send(await c.read(), 0, "SEPARATE");
+  const claim = await c.send(await c.read(), -1, "REFUND", {paymentId:group.transactionId, payerId, amount:400000, confirmed:true, channel:"CASH_AT_COUNTER"});
+  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee", {additionalFee:50000,reasonCode:"QA_EXTRA_FEE",reason:"QA phí chung"}));
+  const id = claim.refundIds![0];
+  const pending = (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).find(r => r.refundId === id)!;
+  expect(await d.api.read(d.path + "/checkout-reconciliation")).toMatchObject({outdatedCheckoutRefundId:id});
+  const start = await d.api.post("/api/reservation-operations/refunds/" + id + "/begin-cash", {version:pending.refundVersion});
+  expect(start.status()).toBe(409);
+  await qaData(await d.api.patch("/api/payments/refunds/" + id + "/cancel", {reason:"QA phí thay đổi", recheckCheckout:true}));
+  expect(await c.read()).toMatchObject({surplus:450000, refundable:{[group.transactionId!]:350000, [own.transactionId!]:100000}});
+});
+
 test("Desk R02 independent room can pay while a short QR is disputed", async ({request}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);

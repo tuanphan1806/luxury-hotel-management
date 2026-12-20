@@ -880,15 +880,19 @@ public class PaymentRefundService {
         if (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
             // The first request can be funded entirely by pre-existing walk-in receipts.
             // It has a stay source key even if no room terms or stay tenders exist yet.
-            var view = settlements.read(id, null);
+            var view = settlements.beforeProposal(refund);
+            String receipt = refund.getPaymentTransaction().getId();
+            long proposed = refund.getAmount();
             if (refund.getSourceKey().startsWith("stay-group:")) {
                 boolean assigned = view.settlerSources().contains(refund.getPaymentTransaction().getId());
-                return view.due() > 0 || assigned != StayRefundRights.assigned(refund)
+                return view.refundable().getOrDefault(receipt, 0L) != proposed
+                        || assigned != StayRefundRights.assigned(refund)
                         || assigned && !StayRefundRights.matches(refund, view);
             }
             var tender = refund.getPaymentTransaction().getStayTender();
             return tender == null || view.rooms().stream().noneMatch(room ->
-                    room.slotId().equals(tender.slotId()) && room.paid() >= room.cost());
+                    room.slotId().equals(tender.slotId()) && "OPEN".equals(room.status())
+                            && room.refundable().getOrDefault(receipt, 0L) == proposed);
         }
         return getNetPaidAmount(id) < checkoutProjection.getObject().getProjectedCheckoutTotal(id);
     }
@@ -912,10 +916,11 @@ public class PaymentRefundService {
     public CheckoutReview checkoutReview(Long reservationId) {
         var active = refundRepository.findByReservationId(reservationId).stream()
                 .filter(this::checkoutProposal).toList();
-        if (active.isEmpty()) return new CheckoutReview(null, false);
+        var outdated = active.stream().filter(this::checkoutAmountChanged).findFirst();
+        if (outdated.isEmpty()) return new CheckoutReview(null, false);
         // Leave the entire batch in place until any started payout has been reconciled.
         if (active.stream().anyMatch(row -> !canWithdrawProposal(row))) return new CheckoutReview(null, true);
-        return new CheckoutReview(active.get(0).getId(), false);
+        return new CheckoutReview(outdated.get().getId(), false);
     }
 
     private void requireCurrentCheckoutAmount(PaymentRefund refund) {
@@ -1738,8 +1743,11 @@ public class PaymentRefundService {
     /** Snapshot of the same payment and refund rows for quoting and validating a collection. */
     @Transactional(readOnly = true)
     public CheckoutFunds checkoutFunds(Long reservationId) {
+        return checkoutFunds(reservationId, refundRepository.findByReservationId(reservationId));
+    }
+
+    CheckoutFunds checkoutFunds(Long reservationId, List<PaymentRefund> refunds) {
         var payments = transactionRepository.findByReservationId(reservationId);
-        var refunds = refundRepository.findByReservationId(reservationId);
         Long pending = payments.stream()
                 .filter(p -> p.getCollectionIntent() != null && p.getStatus() == PaymentStatus.PENDING && p.hasLiveExpiry())
                 .map(PaymentTransaction::effectiveExpectedAmount).findFirst().orElse(null);

@@ -26,10 +26,14 @@ public class RoomFolioPayments {
     record Funding(long netPaid, long netSeparate, List<PaymentTransaction> payments, Map<String, Long> available, String revision) {}
 
     Funding funding(Long reservationId, long issuedAmount) {
+        return funding(reservationId, issuedAmount, refundRows.findByReservationId(reservationId));
+    }
+
+    Funding funding(Long reservationId, long issuedAmount, List<PaymentRefund> obligations) {
         var rows = transactions.findByReservationId(reservationId).stream()
                 .sorted(Comparator.comparing(PaymentTransaction::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
                         .thenComparing(PaymentTransaction::getId)).toList();
-        var obligations = refundRows.findByReservationId(reservationId);
+
         var refundsByPayment = obligations.stream()
                 .filter(r -> r.getPaymentTransaction() != null)
                 .collect(Collectors.groupingBy(r -> r.getPaymentTransaction().getId()));

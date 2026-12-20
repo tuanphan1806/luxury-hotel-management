@@ -3197,7 +3197,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             blockers.add("Còn " + uncoveredRefundAmount + " VND nghĩa vụ hoàn chưa được tạo lại");
         }
         boolean matched = blockers.isEmpty();
-        var review = deltaAmount < 0 && reservedRefundAmount > 0
+        var review = reservedRefundAmount > 0
                 ? paymentRefundService.checkoutReview(reservation.getId()) : null;
         return CheckoutReconciliationResponse.builder()
                 .outdatedCheckoutRefundId(review == null ? null : review.proposalId())
