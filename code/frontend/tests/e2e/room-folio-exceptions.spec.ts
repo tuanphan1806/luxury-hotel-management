@@ -143,10 +143,7 @@ for (const separate of [false, true]) test("refunded folio keeps its net allocat
   const refunds = await d.api.read<{bookingId: number; refundId: string; refundVersion: number; amount: number}[]>("/api/payments/refunds/pending");
   const refund = refunds.find(r => r.bookingId === d.stay.id)!;
   expect(refund.amount).toBe(50000);
-  const claim = await qaData<{refundVersion: number}>(await d.api.post(
-    "/api/reservation-operations/refunds/" + refund.refundId + "/begin-cash", {version:refund.refundVersion}));
-  await qaData(await d.api.patch("/api/payments/refund/" + refund.refundId + "/cash-complete",
-    {confirmed:true, version:claim.refundVersion}));
+  await payClaim(request,d,50000,refund.refundId);
   if (!separate) await qaData(await d.api.post(d.folios, {slotIds:b,command:{...d.command(await qaData<Quote>(await d.api.post(d.folios+"/quote", {slotIds:b, billingMode:"GROUP",selection:{services:[],additionalFee:0,expectedRooms:d.expectedRooms}}))), expectedTotal:100000,billingMode:"GROUP"}}));
   await setFee(100000);
   if (separate) {
@@ -728,19 +725,32 @@ async function payClaim(request:APIRequestContext,d:Awaited<ReturnType<typeof fo
   const found=(await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r=>
     r.bookingId===d.stay.id && (!claimId||r.refundId===claimId));
   expect(found).toHaveLength(1);
-  const claim=found[0];
+  const claim=found[0] as Cash;
   expect(claim.amount).toBe(amount);
   if(claim.refundChannel==="CASH_AT_COUNTER"){
-    const started=await qaData<{refundVersion:number}>(await d.api.post(
-      "/api/reservation-operations/refunds/"+claim.refundId+"/begin-cash",{version:claim.refundVersion}));
-    await qaData(await d.api.patch("/api/payments/refund/"+claim.refundId+"/cash-complete",
-      {confirmed:true,version:started.refundVersion}));
+    const screen=randomUUID();
+    let current=claim;
+    if(claim.verificationRequired){
+      expect(claim.receiptPayer).toBeTruthy();
+      current=await qaData<Cash>(await checkOwner(d.api,claim,claim.receiptPayer,claim.receiptPayer));
+    }
+    const started=await qaData<Cash>(await start(d.api,current,screen));
+    expect(started.mayHandOver).toBe(true);
+    await qaData(await pay(d.api,started,screen));
   } else {
     expect(claim.refundChannel).toBe("MANUAL_BANK_TRANSFER");
-    await qaData(await d.api.put("/api/payments/refunds/"+claim.refundId+"/recipient",
-      {bankCode:"TPB",bankName:"TPBank",accountNumber:"0123456789",accountHolderName:"QA HOTEL"}));
+    const receiver="QA HOTEL";
+    const linked=await setAccount(d.api,claim,receiver);
+    let memo="HOAN "+claim.refundCode;
+    if(linked.verificationRequired){
+      const approved=await qaData<Cash>(await checkOwner(d.api,linked,receiver,receiver,{account:accountFor(receiver)}));
+      const details=await qaData<Manual>(await bankStart(d.api,approved));
+      expect(details.verifiedReceiver).toBe(receiver);
+      expect(details.refundQrCodeUrl).toBeTruthy();
+      memo=details.transferContent;
+    }
     await deliverSignedWebhook(request,{id:Date.now()+837,gateway:"TPBank",transactionDate:sePayTransactionDate(),
-      accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:"HOAN "+claim.refundCode,transferType:"out",
+      accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:memo,transferType:"out",
       transferAmount:amount,accumulated:0,referenceCode:"QA-BAA-"+randomUUID()});
   }
 }
@@ -1032,8 +1042,13 @@ test("Desk R15 replacing one dong on a legacy group does not include accepted ov
   await qaData(await fee(0));
   const view = await read();
   expect(view.uncoveredRefundAmount).toBe(1);
-  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund",
-    {refundChannel:"CASH_AT_COUNTER", expectedRefundAmount:1, paymentRevision:view.paymentRevision, reservationVersion:view.reservationVersion}));
+  const restore = (consent:boolean) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund",
+    {refundChannel:"CASH_AT_COUNTER", expectedRefundAmount:1, paymentRevision:view.paymentRevision,
+      reservationVersion:view.reservationVersion, ...(consent ? {channelChangeConfirmed:true} : {})});
+  await blocked(await restore(false),/khách đồng ý/);
+  expect(await pending()).toHaveLength(0);
+  await qaData(await restore(true));
+  expect((await pending())[0].refundId).toBe(claim.refundId);
   expect((await pending()).map(r => r.amount)).toEqual([1]);
 });
 
@@ -1053,15 +1068,20 @@ test("Desk R12 identify the verified recipient on the cash handover itself", asy
   const user = await createShiftStaff(request, d.api.token);
   const staff = await desk(request, user.username, user.password);
   const end = await openStaffShift(request, d.api.token, staff.token);
+  await qaData(await fund(d.api,end.shiftId,100000));
+  await ntLocal(page);
   try {
     await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
     await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
-    await page.getByTestId("checkout-modal").getByRole("button", {name:"Nhận xử lý hoàn tiền"}).click();
+    await page.getByTestId("checkout-modal").getByRole("button", {name:"Hoàn tiền mặt",exact:true}).click();
     const dialog = page.locator("#dashboard-confirm-title").locator("../..");
     await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Được phép giao tiền");
     await expect(dialog).toContainText(recipient.name);
     await expect(dialog).toContainText("#" + recipient.id);
-    await dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true}).click();
+    await expect(dialog).toContainText("Người quyết toán cuối cùng");
+    await pictures(page,dialog,"ht01b");
+    await dialog.getByRole("button", {name:"Xác nhận đã giao tiền", exact:true}).click();
     await expect.poll(async () => (await c.read()).blocked).toBe(false);
     expect(await c.read()).toMatchObject({net:1800000, due:0, surplus:0});
     expect((await d.options()).occupied).toHaveLength(1);
@@ -1138,7 +1158,7 @@ test("Desk R06 fee consumes the earlier shared receipt before another person's s
   const id = claim.refundIds![0];
   const pending = (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).find(r => r.refundId === id)!;
   expect(await d.api.read(d.path + "/checkout-reconciliation")).toMatchObject({outdatedCheckoutRefundId:id});
-  const start = await d.api.post("/api/reservation-operations/refunds/" + id + "/begin-cash", {version:pending.refundVersion});
+  const start = await d.api.post("/api/reservation-operations/refunds/" + id + "/begin-cash", {version:pending.refundVersion,screen:randomUUID()});
   expect(start.status()).toBe(409);
   await qaData(await d.api.patch("/api/payments/refunds/" + id + "/cancel", {reason:"QA phí thay đổi", recheckCheckout:true}));
   expect(await c.read()).toMatchObject({surplus:450000, refundable:{[group.transactionId!]:350000, [own.transactionId!]:100000}});
@@ -1262,17 +1282,20 @@ test("Desk R32 identify the original payer on a private cash handover", async ({
   const user = await createShiftStaff(request, d.api.token);
   const staff = await desk(request, user.username, user.password);
   const end = await openStaffShift(request, d.api.token, staff.token);
+  await qaData(await fund(d.api,end.shiftId,100000));
+  await ntLocal(page);
   await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
   await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
   const checkout = page.getByTestId("checkout-modal");
-  await checkout.getByRole("button", {name:"Nhận xử lý hoàn tiền"}).click();
+  await checkout.getByRole("button", {name:"Hoàn tiền mặt",exact:true}).click();
   const dialog = page.getByTestId("dashboard-confirm-modal").getByRole("dialog");
+  await expect(dialog).toContainText("Được phép giao tiền");
   await expect(dialog).toContainText("Người nộp gốc");
   await expect(dialog).toContainText(payer.name);
   await expect(dialog).toContainText("#" + payer.id);
   await expect(dialog).not.toContainText("Người nhận đã xác minh");
-  const confirm = dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true});
-  const back = dialog.getByRole("button", {name:"Quay lại", exact:true});
+  const confirm = dialog.getByRole("button", {name:"Xác nhận đã giao tiền", exact:true});
+  const back = dialog.getByRole("button", {name:"Đóng", exact:true});
   await expect(dialog.getByRole("heading")).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(confirm).toBeFocused();
@@ -1311,6 +1334,7 @@ test("Desk R32 identify the original payer on a private cash handover", async ({
   await page.setViewportSize({width:390,height:844});
   await checkout.getByRole("button", {name:"Tiếp tục xử lý", exact:true}).click();
   await expect(dialog).toContainText(payer.name);
+  await dialog.getByRole("button",{name:/Đã kiểm tra chưa giao/}).click();
   await confirm.click();
   await expect.poll(async () => (await c.read()).blocked).toBe(false);
   expect(await c.read()).toMatchObject({net:900000, due:900000, surplus:0});
@@ -1379,4 +1403,677 @@ test("R37 second partial cash payment has a receipt-specific message",async({req
   expect((await d.options()).occupied).toHaveLength(2);
   await expect(notice).toContainText("Căn "+room.name+" · Đã thu tiền mặt 427.531");
   await end((await desk(request,user.username,user.password)).token);
+});
+
+// NT4 tests use an isolated local database and synthetic receipts.
+type Desk = Awaited<ReturnType<typeof desk>>;
+type Cash = BankClaim & {
+  status:string; cashDrawer?:number; cashSource?:string; receiptPayer:string; receiptPayerKey:string;
+  verificationRequired:boolean; mayHandOver:boolean; screenOwner:boolean; cashClaimedBy?:string;
+  availableCash?:number; cashAfter?:number; verifiedReceiver?:string; transactionId:string; actualRefundAmount?:number;
+  payoutStartedAt?:string; validUntil?:string; mine?:boolean; cashBlock?:string; sourceChoice?:boolean;
+};
+const pending = "/api/payments/refunds/pending";
+const shifts = "/api/accounting/cashier-shifts/";
+const op = (r:Cash) => "/api/reservation-operations/refunds/"+r.refundId+"/";
+const rf = (r:Cash) => "/api/payments/refund/"+r.refundId+"/";
+async function getCash(a:Desk,id:number) {
+  const rows=(await a.read<Cash[]>(pending)).filter(r=>r.bookingId===id);
+  expect(rows).toHaveLength(1);
+  return rows[0];
+}
+function status(a:Desk,r:Cash,screen:string) {
+  return a.post(op(r)+"cash-status",{version:r.refundVersion,screen}).then(b=>qaData<Cash>(b));
+}
+async function start(a:Desk,r:Cash,screen:string,fields:object={}) {
+  const current=await status(a,r,screen);
+  return a.post(op(r)+"begin-cash",{version:r.refundVersion,screen,expectedDrawer:current.cashDrawer,...fields});
+}
+function pay(a:Desk,r:Cash,screen:string) {
+  return a.patch(rf(r)+"cash-complete",{version:r.refundVersion,screen,confirmed:true});
+}
+async function ntStaff(ctx:APIRequestContext, a:Desk) {
+  const user=await createShiftStaff(ctx,a.token);
+  const api=await desk(ctx,user.username,user.password);
+  const close=await openStaffShift(ctx,a.token,api.token);
+  return {user,api,close,id:close.shiftId};
+}
+function fund(a:Desk,id:number,amount:number,key=randomUUID()) {
+  return a.post(shifts+id+"/cash-in",{amount,reason:"QA safe transfer",externalHandoverConfirmed:true,fundingReference:key});
+}
+const drawer=(a:Desk,id:number)=>a.read<{expectedCashAmount:number;cashIncomeAmount:number;cashRefundAmount:number;status:string}>(shifts+id);
+async function ntCash(ctx:APIRequestContext, amount=100000) {
+  const d=await folioStay(ctx,"QA original",1,2,0,900000);
+  const c=counter(d);
+  const v=await c.read();const payerId=v.rooms[0].guests[0].id;
+  const paid=await c.pay(v,0,"CASH",900000+amount);
+  await c.send(await c.read(),0,"REFUND",{payerId,paymentId:paid.transactionId,amount,confirmed:true,channel:"CASH_AT_COUNTER"});
+  const r=await getCash(d.api,d.stay.id);
+  expect(r.amount).toBe(amount);
+  console.log("CASE",d.stay.id,amount);
+  return {r,d,a:d.api};
+}
+const accountFor=(name:string)=>({bankCode:"TPB",bankName:"TPBank",accountNumber:"0123456789",accountHolderName:name});
+function checkOwner(a:Desk,r:Cash,payer:string,receiver:string,extra:object={}) {
+  return a.post(op(r)+"verify-payout",{version:r.refundVersion,paymentId:r.transactionId,amount:r.amount,channel:r.refundChannel,
+    payer,receiver,payerKey:r.receiptPayerKey,receiverKey:r.receiptPayerKey,verified:true,basis:"QA-RECEIPT-"+r.bookingId,
+    ...extra});
+}
+async function blocked(response:import("@playwright/test").APIResponse,match:RegExp) {
+  const body=await response.text();
+  expect([400,403,409],body.substring(0,240)).toContain(response.status());
+  expect(body).toMatch(match);
+  console.log("DENIED",response.status(),String(match));
+}
+function snapshot(tag:string,r:Cash){
+  console.log(tag,JSON.stringify([r.bookingId,r.amount,r.status,r.refundVersion,r.cashSource,r.cashDrawer,!!r.cashClaimedBy,
+      r.mayHandOver,r.availableCash,r.cashAfter,r.screenOwner,r.actualRefundAmount]));
+}
+test("NT4 Bounded shortage to manager",async({request})=>{
+  const {a,r}=await ntCash(request);
+  const {api,close,id}=await ntStaff(request,a); const screen=randomUUID();
+  await blocked(await start(api,r,screen),/100.000/);
+  await qaData(await fund(a,id,99999));
+  await blocked(await start(api,r,screen),/thiếu 1/);
+  const after=await status(api,r,screen); snapshot("SHORT",after);
+  expect(after.availableCash).toBe(99999);
+  expect(after.cashClaimedBy).toBeFalsy();expect(after.mayHandOver).toBe(false);
+  expect((await drawer(a,id)).cashRefundAmount).toBe(0);
+  await close();
+  await blocked(await start(api,r,screen),/ca thu ngân|mở ca/i);
+  const screen2=randomUUID();
+  const claim=await qaData<Cash>(await start(a,r,screen2));snapshot("DIRECT",claim);
+  expect(claim).toMatchObject({cashSource:"OFF_SHIFT",mayHandOver:true});
+  const paid=await qaData<Cash>(await pay(a,claim,screen2));
+  expect(paid).toMatchObject({status:"SUCCEEDED",actualRefundAmount:100000,cashSource:"OFF_SHIFT"});
+  expect(await drawer(a,id)).toMatchObject({cashRefundAmount:0,status:"CLOSED",expectedCashAmount:99999});
+  snapshot("PAID",paid);
+});
+
+type NtStaff = Awaited<ReturnType<typeof ntStaff>>;
+const endShift = (s:NtStaff)=>s.api.post("/api/work-schedules/assignments/"+s.close.assignmentId+"/check-out",{note:"QA end"});
+async function timed(label:string,fn:()=>Promise<import("@playwright/test").APIResponse>) {
+  const t=Date.now();
+  console.log("BEGIN",t,label);
+  const res=await fn();
+  console.log("END",Date.now(),label,res.status());
+  return res;
+}
+const stopped={confirmedUnpaid:true,reason:"QA physical handover stopped and payee confirmed unpaid"};
+async function awaitPermit(a:Desk,r:Cash,screen:string) {
+  await expect.poll(async()=>(await status(a,r,screen)).mayHandOver,{timeout:6500}).toBe(true);
+  return status(a,r,screen);
+}
+test("NT4 simultaneous drawer and atomic transfer",async({request})=>{
+  const first=await ntCash(request);
+  const {a,r}=await ntCash(request);
+  const s=await ntStaff(request,a),other=await ntStaff(request,a);
+  for(const each of [s,other])await qaData(await fund(a,each.id,100000));
+  const screens=[randomUUID(),randomUUID()];
+  const rows=[first.r,r];
+  const attempts=await Promise.all(rows.map((row,i)=>timed("race "+row.bookingId,()=>start(s.api,row,screens[i]))));
+  expect(attempts.filter(x=>x.ok())).toHaveLength(1);
+  const i=attempts.findIndex(x=>x.ok());
+  const held=await qaData<Cash>(attempts[i]);
+  snapshot("HELD",held);
+  expect(held).toMatchObject({mayHandOver:true,availableCash:100000,cashAfter:0,cashDrawer:s.id});
+  await blocked(attempts[1-i],/thiếu 100.000/);
+  const spare=await status(s.api,rows[1-i],screens[1-i]);
+  expect(spare.availableCash).toBe(0);expect(spare.cashClaimedBy).toBeFalsy();
+  const next=randomUUID();
+  const tab=await status(s.api,held,next);
+  snapshot("TAB",tab);expect(tab.mayHandOver).toBe(false);
+  await blocked(await start(s.api,tab,next),/màn hình/);
+  await blocked(await pay(s.api,held,next),/màn hình/);
+  await blocked(await endShift(s),/hoàn tiền/);
+  expect((await drawer(a,s.id)).status).toBe("OPEN");
+  const take=(extra:object)=>a.post(op(held)+"release-cash",{version:held.refundVersion,screen:next,...extra});
+  await blocked(await take({}),/xác minh/);
+  await blocked(await take({...stopped,source:"DRAWER"}),/ca/i);
+  const unchanged=await status(s.api,held,screens[i]);
+  expect(unchanged).toMatchObject({refundVersion:held.refundVersion,mayHandOver:true,cashDrawer:s.id,cashAfter:0});
+  const [ok,no]=await Promise.all([timed("takeover",()=>take(stopped)),timed("other",()=>start(other.api,held,randomUUID()))]);
+  expect(ok.ok()).toBe(true);await blocked(no,/thay đổi|phụ trách/);
+  // Treat the successful response body as lost. Query the result first.
+  const now=await status(a,held,next);snapshot("TAKE",now);
+  expect(now).toMatchObject({mine:true,cashSource:"OFF_SHIFT",mayHandOver:false,refundVersion:held.refundVersion+1});
+  expect((await status(s.api,held,screens[i])).mayHandOver).toBe(false);
+  expect((await status(s.api,spare,screens[1-i])).availableCash).toBe(100000);
+  await s.close();
+  await blocked(await pay(s.api,held,screens[i]),/thay đổi/);
+  const ready=await awaitPermit(a,now,next);
+  expect((await status(other.api,held,randomUUID())).mayHandOver).toBe(false);
+  const done=await qaData<Cash>(await pay(a,ready,next));snapshot("DONE",done);
+  expect(done.status).toBe("SUCCEEDED");
+  const held2=await qaData<Cash>(await start(other.api,spare,screens[1-i]));
+  expect(held2.mayHandOver).toBe(true);
+  const paid2=await qaData<Cash>(await pay(other.api,held2,screens[1-i]));snapshot("EXACT",paid2);
+  expect(paid2.actualRefundAmount).toBe(100000);
+  await other.close();
+  expect((await drawer(a,other.id)).expectedCashAmount).toBe(0);
+});
+
+
+test("NT4 WALK receipt, revoked mandate and next shift",async({request})=>{
+  const d=await folioStay(request,"QA AN",2,2,400000,900000);
+  legacyTerms(d.stay.id,2,150000,0,0,0);
+  const a=d.api,c=counter(d),v=await c.read() as FullView;
+  expect(v).toMatchObject({surplus:120000,gross:400000});
+  await c.send(v,-1,"REFUND",{paymentId:v.sources[0].paymentId,amount:120000,confirmed:true,channel:"CASH_AT_COUNTER"});
+  const r=await getCash(a,d.stay.id);
+  snapshot("WALK",r);
+  expect(r).toMatchObject({receiptPayer:"QA AN",amount:120000,verificationRequired:true});
+  const staff=await ntStaff(request,a);
+  await qaData(await fund(a,staff.id,120000));
+  const screen=randomUUID();
+  for(const api of [staff.api,a]){
+    await blocked(await checkOwner(api,r,"QA AN","Khách QA 2"),/không khớp/);
+    await blocked(await start(api,r,screen),/xác minh người nhận/);
+    expect((await status(api,r,screen)).cashClaimedBy).toBeFalsy();
+  }
+  expect((await drawer(a,staff.id)).expectedCashAmount).toBe(120000);
+  const proxy=await qaData<Cash>(await checkOwner(a,r,"QA AN","Khách QA 2",{receiverKey:"PROXY",mandate:"QA mandate A to B "+r.bookingId}));
+  expect(proxy.verifiedReceiver).toBe("Khách QA 2");
+  const held=await qaData<Cash>(await start(staff.api,proxy,screen));snapshot("PROXY",held);
+  expect(held.mayHandOver).toBe(true);
+  const revoked=await qaData<Cash>(await checkOwner(a,held,"QA AN","Khách QA 2",{revoke:true,reason:"QA payer withdrew mandate"}));
+  const dead=await status(staff.api,revoked,screen); snapshot("REVOKED",dead);
+  expect(dead).toMatchObject({mine:true,mayHandOver:false,verificationRequired:true,availableCash:120000,cashAfter:0});
+  await blocked(await pay(staff.api,held,screen),/thay đổi/);
+  await blocked(await endShift(staff),/hoàn tiền/);
+  await blocked(await checkOwner(a,revoked,"QA AN","QA AN"),/chưa nhận/);
+  const back=await qaData<Cash>(await checkOwner(a,revoked,"QA AN","QA AN",{verifiedUnpaid:true,reason:stopped.reason}));
+  const next=randomUUID();
+  const paused=await qaData<Cash>(await start(staff.api,back,next,stopped));
+  const ready=await awaitPermit(staff.api,paused,next);
+  expect(ready).toMatchObject({verifiedReceiver:"QA AN",cashAfter:0,availableCash:120000});
+  const done=await qaData<Cash>(await pay(staff.api,ready,next));snapshot("A",done);
+  expect(done).toMatchObject({actualRefundAmount:120000,verifiedReceiver:"QA AN"});
+  await staff.close();
+  expect(await c.read()).toMatchObject({net:280000,surplus:0,blocked:false});
+  const second=await ntStaff(request,a);
+  const old=await status(second.api,r,randomUUID());
+  expect(old.status).toBe("SUCCEEDED");expect(old.mayHandOver).toBe(false);
+  await qaData(await second.api.patch("/api/reservations/check-out/"+r.bookingId,{}));
+  expect(await a.read<Invoice>(d.path+"/invoice")).toMatchObject({totalAmount:280000,netPaidAmount:280000,balanceAmount:0});
+  await second.close();
+  await d.cleanRooms();
+});
+
+
+type Manual=Cash & {recipientId:string;recipientVersion:number;accountHolderName:string;accountNumber:string;
+  proofAssetId?:number; transferContent:string;refundQrCodeUrl?:string;awaitingStaffConfirmation:boolean};
+const bankStart=(a:Desk,r:Cash,screen=randomUUID())=>a.post(op(r)+"begin",{version:r.refundVersion,screen});
+const details=(a:Desk,r:Cash)=>a.read<Manual>(rf(r)+"manual-details");
+async function setAccount(a:Desk,r:Cash,name:string,number="0123456789"){
+  await qaData(await a.put("/api/payments/refunds/"+r.refundId+"/recipient",{...accountFor(name),accountNumber:number}));
+  return (await a.read<Cash[]>(pending)).find(row=>row.refundId===r.refundId)!;
+}
+async function confirmedDebit(a:Desk,r:Cash,receiver:string){
+  const row=await details(a,r);
+  expect(row).toMatchObject({verifiedReceiver:receiver,status:"SUCCEEDED",amount:1,completionMethod:"SEPAY_WEBHOOK"});
+  expect(row.refundQrCodeUrl).toBeFalsy();
+  expect((await a.read<Cash[]>(pending)).find(p=>p.refundId===r.refundId)).toBeFalsy();
+  console.log("QR receipt",r.bookingId,row.refundVersion,receiver,row.status);
+}
+async function transferOne(request:APIRequestContext,a:Desk,r:Cash,receiver:string){
+  const screen=randomUUID();
+  const row=await qaData<Manual>(await bankStart(a,r,screen));
+  expect((await details(a,r)).refundQrCodeUrl).toBeFalsy();
+  await blocked(await bankStart(a,row),/nơi khác/);
+  expect(row.refundQrCodeUrl).toBeTruthy();expect(row.transferContent).toContain("TK");
+  expect(row.accountHolderName).toBe(receiver);
+  expect(row.accountNumber==="0123456789").toBe(true);
+  expect(row.verifiedReceiver).toBe(receiver);
+  console.log("QR verified",r.bookingId,row.refundVersion,receiver,1);
+  const out={id:Date.now()+864,gateway:"TPBank",transactionDate:sePayTransactionDate(),
+    accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:row.transferContent,transferType:"out",
+    transferAmount:1,accumulated:0,referenceCode:"NT4"+Date.now()};
+  await deliverSignedWebhook(request,out);
+  await confirmedDebit(a,r,receiver);
+}
+test("NT4 QR exact B instead of A and C",async({request})=>{
+  const d=await folioStay(request,"QA A",1,2,0,1000000);
+  const a=d.api;
+  const x=await a.read<{paymentRevision:string}>(d.path+"/checkout-reconciliation");
+  const qr=await qaData<BankPayment>(await a.post("/api/payments/create",{bookingId:d.stay.id,purpose:"FINAL_PAYMENT",expectedAmount:2000000,paymentRevision:x.paymentRevision}));
+  await settleThroughSignedWebhook(request,qr,7901,2000001);
+  let r=await getCash(a,d.stay.id);snapshot("EXCESS",r);
+  expect(r).toMatchObject({amount:1,transactionId:qr.transactionId,verificationRequired:true});
+  for(const wrong of ["QA A","QA C"]){
+    r=await setAccount(a,r,wrong);
+    expect((await details(a,r)).refundQrCodeUrl).toBeFalsy();
+    await blocked(await checkOwner(a,r,"QA B",wrong,{account:accountFor(wrong)}),/không khớp/);
+    await blocked(await bankStart(a,r),/xác minh người nhận/);
+    expect((await getCash(a,r.bookingId)).payoutStartedAt).toBeFalsy();
+  }
+  r=await setAccount(a,r,"QA B");
+  await blocked(await checkOwner(a,r,"QA B","QA B",{account:{...accountFor("QA B"),accountNumber:"123456789"}}),/không khớp/);
+  const verified=await qaData<Cash>(await checkOwner(a,r,"QA B","QA B",{account:accountFor("QA B")}));
+  expect(verified.verifiedReceiver).toBe("QA B");
+  const changed=await setAccount(a,verified,"QA A");
+  await blocked(await bankStart(a,verified),/xác minh|thay đổi/);
+  expect(changed.verificationRequired).toBe(true);
+  r=await setAccount(a,changed,"QA B");
+  const valid=await qaData<Cash>(await checkOwner(a,r,"QA B","QA B",{account:accountFor("QA B")}));
+  await transferOne(request,a,valid,"QA B");
+  expect(await d.closeAndClean()).toMatchObject({totalAmount:2000000,netPaidAmount:2000000});
+});
+
+
+test("NT4 manager selects outside or own open drawer",async({request})=>{
+  const first=await ntCash(request),{a,r}=await ntCash(request);
+  const s=await ntStaff(request,a);
+  const viewed=await status(s.api,first.r,randomUUID());
+  expect(viewed.cashClaimedBy).toBeFalsy();
+  const {id}=await qaData<{id:number}>(await a.post(shifts.slice(0,-1),{note:"QA actual own shift"}));
+  await qaData(await fund(a,id,500000));
+  for (const [index,row] of [first.r,r].entries()){
+    const target=index?"DRAWER":"OFF_SHIFT";
+    const screen=randomUUID();
+    const choice=await status(a,row,screen);
+    expect(choice.sourceChoice).toBe(true);
+    if(!index)await blocked(await start(a,row,screen),/nguồn/);
+    const received=await qaData<Cash>(await start(a,row,screen,{source:target,expectedDrawer:index?id:null}));
+    snapshot(target,received);
+    expect(received.mayHandOver).toBe(true);
+    const reload=await status(a,received,screen);
+    expect(reload.cashSource).toBe(target);
+    expect(reload.cashDrawer??null).toBe(index?id:null);
+    if(!index)await s.close();
+    const done=await qaData<Cash>(await pay(a,received,screen));
+    expect(done.cashSource).toBe(target);
+    expect((await drawer(a,id))).toMatchObject({cashRefundAmount:index?100000:0,expectedCashAmount:index?400000:500000});
+  }
+  await qaData(await a.post(shifts+id+"/close",{note:"QA manager end"}));
+  expect((await drawer(a,id)).status).toBe("CLOSED");
+});
+
+test("NT4 linked shift intersects funding and payment",async({request})=>{
+  // Extra clean rooms are created by the isolated fixture, never a change to an existing stay.
+  for(const [withFund,withClose] of [[true,false],[false,true],[true,true]]){
+    const {a,r}=await ntCash(request);
+    const s=await ntStaff(request,a);
+    const ref=randomUUID();
+    await qaData(await fund(a,s.id,500000,ref));
+    expect((await status(s.api,r,randomUUID())).cashClaimedBy).toBeFalsy();
+    if(!withFund) {
+      await qaData(await fund(a,s.id,500000,ref));
+      expect((await drawer(a,s.id)).expectedCashAmount).toBe(500000);
+    }
+    const screen=randomUUID();
+    const held=await qaData<Cash>(await start(s.api,r,screen));snapshot("RACE",held);
+    expect(held).toMatchObject({cashAfter:400000,mayHandOver:true});
+    const [paid,income,close]=await Promise.all([
+      timed("paid",()=>pay(s.api,held,screen)),
+      withFund ? timed("fund",()=>fund(a,s.id,30000)) : null,
+      withClose ? timed("close",()=>endShift(s)) : null,
+    ]);
+    const result=await qaData<Cash>(paid);
+    expect(result.actualRefundAmount).toBe(100000);
+    if(close && !close.ok())await blocked(close,/hoàn tiền/);
+    if(income && !income.ok()){
+      expect(close?.ok()).toBe(true);await blocked(income,/ca/i);
+    }
+    const after=await drawer(a,s.id);
+    expect(after).toMatchObject({cashRefundAmount:100000,expectedCashAmount:400000+(income?.ok()?30000:0),status:close?.ok()?"CLOSED":"OPEN"});
+    if(!close?.ok())await s.close();
+    const reread=await status(s.api,r,screen);
+    expect(reread.status).toBe("SUCCEEDED");expect(reread.mayHandOver).toBe(false);
+  }
+  const a=await desk(request),s=await ntStaff(request,a);
+  const [income,close]=await Promise.all([timed("fund only",()=>fund(a,s.id,60000)),timed("close only",()=>endShift(s))]);
+  await qaData(close);
+  if(!income.ok())await blocked(income,/ca/i);
+  expect(await drawer(a,s.id)).toMatchObject({expectedCashAmount:income.ok()?60000:0,status:"CLOSED"});
+});
+
+type QaPage=import("@playwright/test").Page;
+type QaModal=import("@playwright/test").Locator;
+const card=(page:QaPage,r:Cash)=>page.locator('[data-refund-id="'+r.refundId+'"]').first();
+async function pictures(page:QaPage,box:QaModal,tag:string){
+  await expect(box).toBeVisible();
+  for(const [width,height] of [[1440,900],[768,850],[390,730],[768,450]]){
+    await page.setViewportSize({width,height});
+    await box.evaluate(b=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{b.scrollTop=0;resolve()}))));
+    const layout=await box.evaluate(b=>({
+      width:b.clientWidth,overflow:b.scrollWidth-b.clientWidth,
+      left:b.getBoundingClientRect().left, right:b.getBoundingClientRect().right-innerWidth,
+      height:b.clientHeight, focus:b.contains(document.activeElement)
+    }));
+    console.log(tag,width,height,JSON.stringify(layout));
+    expect.soft(layout.overflow).toBeLessThanOrEqual(1);
+    expect.soft(layout.left).toBeGreaterThanOrEqual(-1);expect.soft(layout.right).toBeLessThanOrEqual(1);
+    await box.screenshot({path:process.env.NT_DIR+"/"+tag+"-"+width+"-"+height+".png",animations:"disabled",
+      mask:[box.locator('img, input[name="payer"], input[name="basis"]'),box.getByText(/0123456789/)]});
+  }
+  await page.setViewportSize({width:1440,height:900});
+}
+async function ntLocal(page:QaPage) {
+  await page.context().route("**/*",route=>{
+    const u=new URL(route.request().url());
+    if(["localhost","127.0.0.1"].includes(u.hostname)||["data:","blob:"].includes(u.protocol))return route.continue();
+    return route.abort();
+  });
+}
+
+
+test("NT4 lost after delivery and interrupted shift",async({request})=>{
+  const {r,a}=await ntCash(request);
+  const s=await ntStaff(request,a);
+  await qaData(await fund(a,s.id,100000));
+  const page=randomUUID();
+  await blocked(await s.api.post(op(r)+"begin-cash",{version:r.refundVersion,screen:page,expectedDrawer:s.id-1}),/Ca thu ngân đã thay đổi/);
+  const held=await qaData<Cash>(await start(s.api,r,page));
+  expect(held.mayHandOver).toBe(true);
+  const when=new Date().toISOString();
+  const review=(api:Desk,row:Cash,action:string,fields:object={})=>api.post(op(row)+"review-cash",
+    {action,version:row.refundVersion,verified:true,evidence:"QA receipt held with recipient "+r.bookingId,...fields});
+  const report=await qaData<Cash>(await review(s.api,held,"REPORT"));
+  const frozen=await status(s.api,report,page);snapshot("UNKNOWN",frozen);
+  expect(frozen).toMatchObject({reportedCash:true,mayHandOver:false,mine:true,cashDrawer:s.id});
+  await blocked(await start(s.api,report,page,stopped),/Không giao/);
+  await blocked(await a.post(op(r)+"release-cash",{version:report.refundVersion,screen:randomUUID(),...stopped}),/Không giao/);
+  await blocked(await endShift(s),/hoàn tiền/);
+  await blocked(await review(s.api,report,"RECORD",{deliveredAt:"2020-01-01T00:00:00Z"}),/thời điểm/);
+  expect((await drawer(a,s.id)).cashRefundAmount).toBe(0);
+  const actual=await qaData<Cash>(await review(s.api,report,"RECORD",{deliveredAt:when}));snapshot("PRIOR",actual);
+  expect(actual).toMatchObject({actualRefundAmount:100000,status:"SUCCEEDED"});
+  expect((await drawer(a,s.id)).cashRefundAmount).toBe(100000);
+  await s.close();
+});
+
+test("NT4 counter 600 and 300 with stale tab and network",async({request,page})=>{
+  const h=await ntCash(request,400000);
+  const {a,r}=await ntCash(request,300000);
+  const s=await ntStaff(request,a);
+  const screen=randomUUID();
+  await qaData(await fund(a,s.id,1000000));
+  const held=await qaData<Cash>(await start(s.api,h.r,screen));snapshot("OTHER",held);
+  expect(held).toMatchObject({availableCash:1000000,cashAfter:600000});
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",s.user);
+  const box=page.getByTestId("dashboard-confirm-modal");
+  const action=card(page,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true});
+  let claims=0,posts=0;
+  page.on("request",req=>{
+    if(req.url().endsWith("/begin-cash"))claims++;
+    if(req.url().endsWith("/cash-complete"))posts++;
+  });
+  await action.dblclick();
+  await expect(box).toContainText("Được phép giao tiền");
+  expect(claims).toBe(1);
+  await expect(box).toContainText(/Quỹ khả dụng[^0-9]*600.000/);
+  await expect(box).toContainText(/Khả dụng sau hoàn[^0-9]*300.000/);
+  await pictures(page,box,"drawer");
+  const second=await page.context().newPage();
+  await second.goto("/dashboard/reservations");
+  await card(second,r).getByRole("button",{name:"Tiếp tục xử lý"}).click();
+  const tab=second.getByTestId("dashboard-confirm-modal");
+  await expect(tab).toContainText("màn hình");
+  await expect(tab).not.toContainText("Được phép giao tiền");
+  await expect(tab.getByRole("button",{name:"Xác nhận đã giao tiền"})).toHaveCount(0);
+  await pictures(second,tab,"second");
+  await second.goto("/dashboard/work-schedules");
+  await second.getByRole("button",{name:"Check-out cuối ca",exact:true}).click();
+  const end=second.getByRole("dialog").last();
+  await end.locator("textarea").fill("QA known handover outstanding");
+  await end.getByRole("button",{name:"Xác nhận check-out"}).click();
+  await expect(end.getByText("Xem khoản hoàn")).toHaveCount(2);
+  await expect(end).toContainText(/300.000/);await expect(end).toContainText(/400.000/);
+  await pictures(second,end,"end");
+  await end.locator('a[href$="'+r.refundId+'"]').click();
+  await expect(card(second,r)).toBeVisible();
+  await page.bringToFront();
+  await page.context().setOffline(true);
+  await expect(box).not.toContainText("Được phép giao tiền");
+  await page.context().setOffline(false);
+  await box.getByRole("button",{name:"Kiểm tra trạng thái"}).click();
+  await expect(box.getByRole("button",{name:/Đã kiểm tra chưa giao/})).toBeVisible();
+  await expect(box).not.toContainText("Được phép giao tiền");
+  await box.getByRole("button",{name:/Đã kiểm tra chưa giao/}).click();
+  await expect(box).toContainText("Được phép giao tiền");
+  await page.route("**/cash-complete",async route=>{
+    const response=await route.fetch();
+    expect(response.ok()).toBe(true);
+    await route.abort();
+  },{times:1});
+  const confirm=box.getByRole("button",{name:"Xác nhận đã giao tiền"});
+  await confirm.focus();await page.keyboard.press("Enter");
+  await expect(box).toContainText("Đã hoàn tất. Không giao lại.");
+  expect(posts).toBe(1);
+  const reread=await desk(request,s.user.username,s.user.password);
+  const after=await status(reread,r,randomUUID());snapshot("LOST",after);
+  expect(after.status).toBe("SUCCEEDED");
+  expect((await drawer(a,s.id)).expectedCashAmount).toBe(700000);
+  const rest=await status(reread,held,screen);
+  expect(rest).toMatchObject({availableCash:700000,cashAfter:300000,mine:true});
+  const takeover=randomUUID();
+  const rotated=await qaData<Cash>(await start(reread,rest,takeover,stopped));
+  const valid=await awaitPermit(reread,rotated,takeover);
+  expect((await status(reread,held,screen)).mayHandOver).toBe(false);
+  await qaData(await pay(reread,valid,takeover));
+  await s.close(reread.token);
+  expect((await drawer(a,s.id)).expectedCashAmount).toBe(300000);
+});
+
+async function walkProposal(request:APIRequestContext,name:string){
+  const d=await folioStay(request,name,2,2,400000,900000);
+  legacyTerms(d.stay.id,2,150000,0,0,0);
+  const c=counter(d);
+  const v=await c.read() as FullView;
+  expect(v).toMatchObject({surplus:120000,gross:400000});
+  await c.send(v,-1,"REFUND",{paymentId:v.sources[0].paymentId,amount:120000,confirmed:true,channel:"CASH_AT_COUNTER"});
+  const r=await getCash(d.api,d.stay.id);
+  expect(r).toMatchObject({amount:120000,receiptPayer:name,verificationRequired:true});
+  snapshot("WALK",r);
+  return {r,a:d.api,d};
+}
+test("NT4 verify on current cash form",async({request,page})=>{
+  const {r}=await walkProposal(request,"QA ORIGINAL A");
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",{username:"admin",password:"123456"});
+  await card(page,r).getByRole("button",{name:"Xác minh người nhận"}).click();
+  const box=page.getByTestId("dashboard-confirm-modal");
+  await expect(box).toContainText("QA ORIGINAL A");
+  await expect(box.locator("input[name=payer]")).toHaveCount(0);
+  await pictures(page,box,"check-a");
+  await box.locator('input[name=basis]').fill("QA613-walk original receipt A");
+  await box.locator('input[name=verified]').check();
+  await box.getByRole("button",{name:"Xác minh người nhận"}).click();
+  await expect(box).toContainText("QA ORIGINAL A");
+  const go=box.getByRole("button",{name:"Hoàn tiền mặt",exact:true});
+  await expect(go).toBeEnabled();
+  await go.focus();await page.keyboard.press("Enter");
+  await expect(box).toContainText("Được phép giao tiền");
+  await expect(box).toContainText("Quản lý chi ngoài ca");
+  await pictures(page,box,"outside");
+  const finish=box.getByRole("button",{name:"Xác nhận đã giao tiền"});
+  await finish.click();
+  await expect(box).not.toBeVisible();
+  const b=await desk(request);const done=await status(b,r,randomUUID());snapshot("DIRECT",done);
+  expect(done).toMatchObject({actualRefundAmount:120000,cashSource:"OFF_SHIFT",verifiedReceiver:"QA ORIGINAL A",status:"SUCCEEDED"});
+});
+
+test("NT4 reprice only when manager verifies not delivered",async({request})=>{
+  const {a,r,d}=await walkProposal(request,"QA PRICE");
+  const s=await ntStaff(request,a);
+  await qaData(await fund(a,s.id,120000));
+  const page=randomUUID();
+  const valid=await qaData<Cash>(await checkOwner(s.api,r,"QA PRICE","QA PRICE"));
+  const held=await qaData<Cash>(await start(s.api,valid,page));
+  expect(held.mayHandOver).toBe(true);
+  const checkout="/api/reservations/check-out/"+r.bookingId;
+  const fee=await a.patch(checkout+"/additional-fee",{additionalFee:120000,reasonCode:"QA_FEE",reason:"QA changed before delivery"});
+  await qaData(fee);
+  const now=await status(s.api,held,page); snapshot("OUTDATED",now);
+  expect(now.mayHandOver).toBe(false);
+  const manager=await status(a,held,randomUUID());
+  expect(manager).toMatchObject({mayRecalculate:true});
+  const review=(api:Desk,verified:boolean)=>api.post(op(r)+"review-cash",{version:held.refundVersion,
+    action:"REPRICE",evidence:"QA manager confirmed stopped and guest unpaid",verified});
+  await blocked(await review(s.api,true),/quản lý|quyền|forbidden|admin/i);
+  await blocked(await review(a,false),/đối chiếu/);
+  const cancel=await qaData<Cash>(await review(a,true));
+  expect(cancel.status).toBe("CANCELLED");
+  expect((await drawer(a,s.id)).expectedCashAmount).toBe(120000);
+  await s.close();
+  await qaData(await a.patch(checkout,{}));
+  expect(await a.read<Invoice>(d.path+"/invoice")).toMatchObject({totalAmount:400000,netPaidAmount:400000,balanceAmount:0});
+});
+
+test("NT4 authorized whole stay advance keeps applied money",async({request,page})=>{
+  const d=await folioStay(request,"QA A",1,2,0,450000);
+  const c=counter(d),a=d.api;
+  const receipt=await c.pay(await c.read(),-1,"SEPAY",1000000);
+  const qr=await a.read<BankPayment>("/api/payments/"+receipt.transactionId);
+  await settleThroughSignedWebhook(request,qr,9637,1000001);
+  const before=await c.read() as FullView;
+  expect(before).toMatchObject({blocked:true,gross:1000001,sources:[{accepted:1000000,unmatched:1}]});
+  const r=await getCash(a,d.stay.id);snapshot("QR-ADVANCE",r);
+  expect(r).toMatchObject({verificationRequired:true,amount:1});
+  const ready=await setAccount(a,r,"QA B");
+  const approved=await qaData<Cash>(await checkOwner(a,ready,"QA B","QA B",{account:accountFor("QA B")}));
+  const empty=await ntStaff(request,a);
+  expect((await drawer(a,empty.id)).expectedCashAmount).toBe(0);
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",empty.user);
+  await card(page,r).getByRole("button",{name:/Mở QR/}).click();
+  const box=page.getByTestId("manual-refund-modal");
+  await expect(box).toContainText("Người nhận đã xác minh · QA B");
+  await pictures(page,box,"payer-b");
+  const staff=await desk(request,empty.user.username,empty.user.password);
+  await transferOne(request,staff,approved,"QA B");
+  const after=await c.read();
+  expect(after).toMatchObject({blocked:false,net:1000000,surplus:100000});
+  expect((await drawer(a,empty.id)).expectedCashAmount).toBe(0);
+  await empty.close(staff.token);
+  console.log("ADVANCE",r.bookingId,1000001,1,1000000,100000);
+});
+
+test("NT4 two staffed desks and a change of source before cash",async({request})=>{
+  const {r,a}=await ntCash(request);
+  const first=await ntStaff(request,a),second=await ntStaff(request,a);
+  const desks=[first,second],pages=[randomUUID(),randomUUID()];
+  for(const user of desks)await qaData(await fund(a,user.id,100000));
+  const firstViews=await Promise.all(desks.map((s,i)=>status(s.api,r,pages[i])));
+  for(const row of firstViews){
+    expect(row.mayHandOver).toBe(false);expect(row.availableCash).toBe(100000);
+    expect(row.cashClaimedBy).toBeFalsy();
+  }
+  const tries=await Promise.all(desks.map((s,i)=>timed("desk"+i,()=>s.api.post(op(r)+"begin-cash",{
+    version:r.refundVersion,screen:pages[i],expectedDrawer:s.id,
+  }))));
+  const winner=tries.findIndex(x=>x.ok());
+  expect(tries.filter(x=>x.ok())).toHaveLength(1);
+  await blocked(tries[1-winner],/thay đổi|phụ trách/);
+  const before=await Promise.all(desks.map((s,i)=>status(s.api,r,pages[i])));
+  before.forEach((row,i)=>snapshot("DESK"+i,row));
+  expect(before.map(x=>x.mayHandOver)).toEqual([winner===0,winner===1]);
+  expect(before[0].cashDrawer).toBe(before[1].cashDrawer);
+  const {id}=await qaData<{id:number}>(await a.post(shifts.slice(0,-1),{note:"QA own drawer"}));
+  await qaData(await fund(a,id,100000));
+  const screen=randomUUID(),current=before[winner];
+  const taken=await qaData<Cash>(await a.post(op(r)+"release-cash",{
+    version:current.refundVersion,screen,source:"OFF_SHIFT",...stopped}));
+  expect(taken.cashSource).toBe("OFF_SHIFT");snapshot("OUTSIDE",taken);
+  for(const s of desks){
+    expect(await drawer(a,s.id)).toMatchObject({expectedCashAmount:100000,cashRefundAmount:0});
+    await s.close();
+  }
+  await blocked(await start(a,taken,screen,{source:"DRAWER",expectedDrawer:id}),/chưa chi/);
+  const changed=await qaData<Cash>(await start(a,taken,screen,{source:"DRAWER",expectedDrawer:id,...stopped}));
+  expect(changed).toMatchObject({cashDrawer:id,cashSource:"DRAWER",mayHandOver:false});
+  await blocked(await pay(a,taken,screen),/thay đổi/);
+  const ready=await awaitPermit(a,changed,screen);
+  const done=await qaData<Cash>(await pay(a,ready,screen));snapshot("OWN",done);
+  expect(done).toMatchObject({cashDrawer:id,cashSource:"DRAWER",actualRefundAmount:100000});
+  expect(await drawer(a,id)).toMatchObject({cashRefundAmount:100000,expectedCashAmount:0});
+  await qaData(await a.post(shifts+id+"/close",{note:"QA own drawer closed"}));
+});
+
+test("NT4 dropped claims, replaced session and uncertain manager response",async({request,page,browser,baseURL})=>{
+  const {a,r}=await ntCash(request);
+  const s=await ntStaff(request,a);
+  await ntLocal(page);
+  await openDesk(page,"/dashboard/reservations",s.user);
+  const box=page.getByTestId("dashboard-confirm-modal");
+  const open=card(page,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true});
+  const inspect=box.getByRole("button",{name:"Kiểm tra trạng thái"});
+  await open.click();
+  await expect(box).toContainText(/thiếu 100.000/);
+  await expect(box.getByRole("button",{name:/Xác nhận đã giao/})).toHaveCount(0);
+  await pictures(page,box,"short");
+  await box.getByRole("button",{name:"Đóng",exact:true}).click();
+  await qaData(await fund(a,s.id,100000));
+  let received=0;
+  await page.route("**/begin-cash",route=>route.abort(),{times:1});
+  await open.click();
+  await expect(box.getByRole("alert")).toBeVisible();
+  await expect(box).not.toContainText("Được phép giao tiền");
+  const before=await status(a,r,randomUUID());snapshot("DROP_BEFORE",before);
+  expect(before.cashClaimedBy).toBeFalsy();
+  expect(before.refundVersion).toBe(r.refundVersion);
+  expect(await drawer(a,s.id)).toMatchObject({cashRefundAmount:0,expectedCashAmount:100000});
+  await inspect.click();
+  await expect(box.getByRole("alert")).toHaveCount(0);
+  await page.route("**/begin-cash",async route=>{
+    const resp=await route.fetch();
+    expect(resp.ok()).toBe(true);received++;
+    await route.abort();
+  },{times:1});
+  await box.getByRole("button",{name:"Hoàn tiền mặt",exact:true}).click();
+  await expect(box.getByRole("alert")).toBeVisible();
+  await expect(box).not.toContainText("Được phép giao tiền");
+  const held=await status(a,r,randomUUID());snapshot("DROP_AFTER",held);
+  expect(held.cashClaimedBy).toBeTruthy();
+  expect(held.cashDrawer).toBe(s.id);
+  expect(await drawer(a,s.id)).toMatchObject({cashRefundAmount:0,expectedCashAmount:100000});
+  expect(received).toBe(1);
+  await inspect.click();
+  await box.getByRole("button",{name:/Đã kiểm tra chưa giao/}).click();
+  await expect(box).toContainText("Được phép giao tiền");
+  const denied=page.waitForResponse(res=>res.url().endsWith("/cash-status")&&[401,403].includes(res.status()),{timeout:9000});
+  const fresh=await desk(request,s.user.username,s.user.password);
+  console.log("OLD_SESSION",(await denied).status());
+  await expect(page.getByText(/Được phép giao tiền/)).toHaveCount(0);
+  const elsewhere=await status(fresh,r,randomUUID());
+  expect(elsewhere).toMatchObject({mayHandOver:false,cashDrawer:s.id,mine:true});
+  const {id}=await qaData<{id:number}>(await a.post(shifts.slice(0,-1),{note:"QA manager drawer"}));
+  const other=await browser.newPage({baseURL});
+  await ntLocal(other);
+  await openDesk(other,"/dashboard/reservations",{username:"admin",password:"123456"});
+  await card(other,r).getByRole("button",{name:"Xem khoản hoàn"}).click();
+  const m=other.getByTestId("dashboard-confirm-modal");
+  const take=m.getByRole("button",{name:"Tiếp nhận và hoàn tiền"});
+  await expect(take).toBeDisabled();
+  await m.getByLabel("Chọn nguồn chi").selectOption("OFF_SHIFT");
+  await m.getByLabel("Căn cứ đã dừng").fill("QA both counters stopped, no handover, cash verified");
+  await m.getByLabel(/Đã dừng ở nơi cũ/).check();
+  await expect(take).toBeEnabled();
+  await pictures(other,m,"source");
+  await other.route("**/release-cash",async route=>{
+    const resp=await route.fetch();
+    expect(resp.ok()).toBe(true);received++;
+    await route.abort();
+  },{times:1});
+  await take.click();
+  await expect.poll(()=>received).toBe(2);
+  await expect(m).not.toContainText("Được phép giao tiền");
+  const transferred=await status(fresh,r,randomUUID());snapshot("DROP_TRANSFER",transferred);
+  expect(transferred).toMatchObject({cashSource:"OFF_SHIFT",mayHandOver:false,mine:false});
+  expect(await drawer(fresh,s.id)).toMatchObject({cashRefundAmount:0,expectedCashAmount:100000});
+  await s.close(fresh.token);
+  await m.getByRole("button",{name:"Kiểm tra trạng thái"}).click();
+  await m.getByRole("button",{name:/Đã kiểm tra chưa giao/}).click();
+  await expect(m).toContainText("Được phép giao tiền");
+  await expect(m).toContainText("Không ảnh hưởng quỹ lễ tân");
+  await m.getByRole("button",{name:"Xác nhận đã giao tiền"}).click();
+  await expect(m).not.toBeVisible();
+  await other.close();
+  const last=await desk(request);
+  const done=await status(last,r,randomUUID());snapshot("RECOVERED",done);
+  expect(done).toMatchObject({status:"SUCCEEDED",cashSource:"OFF_SHIFT",actualRefundAmount:100000});
+  expect(await drawer(last,id)).toMatchObject({cashRefundAmount:0,expectedCashAmount:0});
+  await qaData(await last.post(shifts+id+"/close",{note:"QA closed"}));
 });

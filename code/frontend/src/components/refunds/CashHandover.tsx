@@ -254,7 +254,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       }}>
       <summary className="cursor-pointer py-2 font-bold">{t("Đối soát lần giao trước","Review prior delivery")}</summary>
       <p>{t("Không giao thêm tiền. Kiểm tra người nhận, thời điểm giao và quỹ thực chi.","Do not pay again. Check the recipient, delivery time and drawer.")}</p>
-      <form className="grid gap-2 pb-3" onSubmit={e=>void reviewCash(e)}>
+      {reconciling && <form className="grid gap-2 pb-3" onSubmit={e=>void reviewCash(e)}>
         <label>{t("Kết quả cần ghi","Result")}
           <select className={secondary+" w-full bg-white"} name="action" required defaultValue="">
             <option value="">{t("Chọn kết quả","Select result")}</option>
@@ -270,7 +270,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
           <textarea name="evidence" className="min-h-14 w-full rounded border" minLength={5} maxLength={255} required/></label>
         <label><input type="checkbox" name="verified" required/> {t("Đã dừng giao và đối chiếu đúng kết quả đã chọn.","Handovers stopped, selected result verified.")}</label>
         <button disabled={busy} className={primary}>{t("Ghi kết quả đối soát","Save review")}</button>
-      </form>
+      </form>}
     </details>}
     <footer className="flex flex-wrap justify-end gap-2 border-t pt-3">
       <button className={secondary} disabled={busy} onClick={dismiss}>{t("Đóng","Close")}</button>
