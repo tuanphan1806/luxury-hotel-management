@@ -880,6 +880,27 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R15 replacing one dong on a legacy group does not include accepted overpayment", async ({request}) => {
+  const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
+  const fee = (additionalFee:number) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
+    {additionalFee, reasonCode:"QA_FEE", reason:"QA phụ phí cũ"});
+  await qaData(await fee(100000));
+  const read = () => d.api.read<{paymentRevision:string; reservationVersion:number; uncoveredRefundAmount:number}>(d.path + "/checkout-reconciliation");
+  const qr = await qaData<BankPayment>(await d.api.post("/api/payments/create", {
+    bookingId:d.stay.id, purpose:"FINAL_PAYMENT", expectedAmount:1900000, paymentRevision:(await read()).paymentRevision}));
+  await settleThroughSignedWebhook(request, qr, 1567, 1900001);
+  const pending = async () => (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
+  const claim = (await pending())[0];
+  expect(claim.amount).toBe(1);
+  await qaData(await d.api.patch("/api/payments/refunds/" + claim.refundId + "/cancel", {reason:"QA đổi phương thức"}));
+  await qaData(await fee(0));
+  const view = await read();
+  expect(view.uncoveredRefundAmount).toBe(1);
+  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund",
+    {refundChannel:"CASH_AT_COUNTER", expectedRefundAmount:1, paymentRevision:view.paymentRevision, reservationVersion:view.reservationVersion}));
+  expect((await pending()).map(r => r.amount)).toEqual([1]);
+});
+
 test("Desk R12 identify the verified recipient on the cash handover itself", async ({request, page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);

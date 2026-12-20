@@ -2600,7 +2600,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy chọn đúng nguồn và người nhận trong Đối soát & trả phòng.");
         }
         // Replacing an outside obligation never grants authority over private credit.
-        long refundableAmount = bySource ? 0L : Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
+        boolean replaceOnly = funds.uncovered() > 0 && (bySource
+                || reservationRoomRepository.findAllByReservationId(reservationId).size() > 1);
+        long refundableAmount = replaceOnly ? 0L : Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
         long uncoveredRequiredRefund = funds.uncovered();
         if (request.getExpectedRefundAmount() != null || request.getPaymentRevision() != null
                 || request.getReservationVersion() != null) {
