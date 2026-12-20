@@ -8,6 +8,8 @@ import lombok.Data;
 @Data
 public class ReservationRefundRequest {
     private RefundChannel refundChannel;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean channelChangeConfirmed;
 
     // Keep the original idempotency payload for older clients that send only the channel.
     @JsonInclude(JsonInclude.Include.NON_NULL)

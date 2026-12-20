@@ -429,4 +429,28 @@ class PaymentRefundServiceTest {
         assertNull(r.getCashClaimUserId());
         assertNull(r.getCashClaimShiftId());
     }
+
+    @Test
+    void cannotAttestDeliveryBeforeTakingResponsibility() {
+        var actor = User.builder().type(UserType.STAFF).username("desk").build();
+        actor.setId(7L);
+        var page = "nt4-test-unique-page-012345678901234";
+        String hash = org.springframework.test.util.ReflectionTestUtils.invokeMethod(PaymentRefundService.class, "pageDigest", page);
+        var r = PaymentRefund.builder().id("retroactive").amount(100000L).version(3L)
+                .channel(RefundChannel.CASH_AT_COUNTER).status(RefundStatus.REQUESTED)
+                .payoutStartedAt(java.time.Instant.now()).cashClaimUserId(7L).cashClaimShiftId(12L)
+                .cashScreenHash(hash).cashSource("DRAWER").build();
+        when(refundRepository.findByIdForUpdate("retroactive")).thenReturn(Optional.of(r));
+        when(drawers.lockCashOperator(actor)).thenReturn(actor);
+        org.mockito.Mockito.lenient().when(refundRepository.save(r)).thenReturn(r);
+        org.mockito.Mockito.lenient().when(drawers.requireFundedDrawer(actor,r)).thenReturn(12L);
+        var request = new com.hotel.backend.dto.request.CashRefundCompleteRequest();
+        request.setConfirmed(true);
+        request.setVersion(3L);
+        request.setScreen(page);
+        request.setRefundedAt(java.time.LocalDateTime.of(2020,1,1,0,0));
+        assertThrows(AppException.class, () -> refundService.completeCashAtCounter(r.getId(), request, actor));
+        assertNull(r.getActualRefundAmount());
+        verify(financialJournalService, org.mockito.Mockito.never()).postRefund(any());
+    }
 }

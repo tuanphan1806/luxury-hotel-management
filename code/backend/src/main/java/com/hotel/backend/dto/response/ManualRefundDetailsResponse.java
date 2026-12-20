@@ -24,6 +24,7 @@ public class ManualRefundDetailsResponse {
     private String receiptPayerKey;
     private boolean collectedByProxy;
     private String mandate;
+    private boolean otherScreen;
     private Long refundVersion;
     private Long reservationId;
     private String reservationCode;

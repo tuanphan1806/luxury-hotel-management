@@ -30,6 +30,7 @@ public class PaymentRefundResponse {
     private Long cashDrawer;
     private Long proposedDrawer;
     private boolean mayRecalculate;
+    private boolean canChangeSource;
     private Long availableCash;
     private Long cashAfter;
     private boolean sourceChoice;

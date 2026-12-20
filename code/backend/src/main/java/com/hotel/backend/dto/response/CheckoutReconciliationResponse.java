@@ -24,6 +24,7 @@ public class CheckoutReconciliationResponse {
     private Long acceptedAmount;
     private Long reservedRefundAmount;
     private Long uncoveredRefundAmount;
+    private List<com.hotel.backend.constant.RefundChannel> previousRefundChannels;
     private Long outstandingAmount;
     private Long privateSurplus;
     private Long deltaAmount;

@@ -75,7 +75,8 @@ final class StaySources {
                         StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientId").asLong() : null,
                         StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientName").asText() : null,
                         payment.getCashOrigin() != null ? payment.getCashOrigin().name()
-                                : claim.getPayoutEvidence() != null ? claim.getPayoutEvidence().payer() : null,
+                                : claim.getPayoutEvidence() != null && PayoutAuthority.valid(claim)
+                                    ? claim.getPayoutEvidence().payer() : null,
                         claim.getPayoutEvidence() != null && PayoutAuthority.valid(claim)
                                 ? claim.getPayoutEvidence().receiver() : null,
                         claim.requiresCashClaim() && claim.getCashClaimUserId() != null

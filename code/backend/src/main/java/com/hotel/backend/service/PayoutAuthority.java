@@ -61,6 +61,21 @@ final class PayoutAuthority {
                 && account.getStatus() != RefundRecipientStatus.SUPERSEDED;
     }
 
+    /** Provider receipts carry seconds. Compare against the same second as the start,
+     * but never extend validity past a revocation or an expiry. */
+    static boolean occurredUnderAuthority(PaymentRefund r, Instant occurrence) {
+        if (occurrence == null || r.getPayoutStartedAt() == null || occurrence.isAfter(Instant.now())) return false;
+        var start = r.getPayoutStartedAt();
+        if (r.getCashReadyAt() != null && r.getCashReadyAt().isAfter(start)) start = r.getCashReadyAt();
+        var e = r.getPayoutEvidence();
+        if (e != null && e.verifiedAt() != null && e.verifiedAt().isAfter(start)) start = e.verifiedAt();
+        if (occurrence.isBefore(start)) {
+            if (occurrence.getNano() != 0 || occurrence.getEpochSecond() != start.getEpochSecond()) return false;
+            occurrence = start;
+        }
+        return validAt(r, occurrence);
+    }
+
     static void require(PaymentRefund r) {
         if (!valid(r)) throw invalid("Chờ xác minh người nhận. Đối chiếu biên nhận gốc và quyền nhận trước khi giao.");
     }

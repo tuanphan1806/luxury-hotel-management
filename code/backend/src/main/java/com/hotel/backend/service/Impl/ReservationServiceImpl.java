@@ -2637,7 +2637,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     reservationId,
                     requireStaffRefundChannel(request.getRefundChannel()),
                     "Tạo lại nghĩa vụ hoàn checkout sau khi refund trước bị hủy",
-                    currentOperator());
+                    currentOperator(), Boolean.TRUE.equals(request.getChannelChangeConfirmed())
+                            && request.getPaymentRevision() != null && request.getReservationVersion() != null);
             uncoveredRequiredRefund = paymentRefundService
                     .getUncoveredRequiredRefundAmount(reservationId);
             if (uncoveredRequiredRefund > 0L) {
@@ -3235,6 +3236,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .acceptedAmount(acceptedAmount)
                 .reservedRefundAmount(reservedRefundAmount)
                 .uncoveredRefundAmount(uncoveredRefundAmount)
+                .previousRefundChannels(uncoveredRefundAmount > 0 ? paymentRefundService.previousChannels(reservation.getId()) : null)
                 .outstandingAmount(outstandingAmount)
                 .privateSurplus(scoped == null ? 0L : scoped.surplus() - scoped.groupSurplus())
                 .deltaAmount(deltaAmount)

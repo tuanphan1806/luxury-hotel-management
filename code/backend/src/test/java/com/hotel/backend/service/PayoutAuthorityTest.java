@@ -69,4 +69,30 @@ class PayoutAuthorityTest {
         p.setStayTender(new StayTender(1L,2L,"A",1L,2L,3L,Map.of(),Map.of()));
         assertFalse(PayoutAuthority.required(r));
     }
+
+    @Test void compareBankSecondsWithOriginalStartAndMandateWindow() {
+        var r = receipt();
+        var admin = User.builder().type(UserType.ADMIN).build();
+        admin.setId(3L);
+        var start = Instant.now();
+        var e = PayoutAuthority.verify(r,check("QA A","guest-1",null,null),admin,"guest-1","QA A",true,null);
+        r.setPayoutEvidence(e);
+        r.setPayoutStartedAt(e.verifiedAt());
+        assertFalse(PayoutAuthority.occurredUnderAuthority(r,start.minusSeconds(1)));
+        assertTrue(PayoutAuthority.occurredUnderAuthority(r,Instant.ofEpochSecond(e.verifiedAt().getEpochSecond())));
+        r.setPayoutEvidence(e.invalidate());
+        assertFalse(PayoutAuthority.occurredUnderAuthority(r,r.getPayoutEvidence().revokedAt()));
+    }
+
+    @Test void revocationDoesNotKeepTheDisputedPayerAsTheOnlyChoice() {
+        var r = receipt();
+        var admin = User.builder().type(UserType.ADMIN).build();
+        admin.setId(3L);
+        var e = PayoutAuthority.verify(r,check("QA A","guest-1",null,null),admin,"guest-1","QA A",true,null);
+        r.setPayoutEvidence(e);
+        org.junit.jupiter.api.Assertions.assertEquals("QA A",PaymentRefundService.documentedPayer(r));
+        r.setPayoutEvidence(e.invalidate());
+        org.junit.jupiter.api.Assertions.assertNull(PaymentRefundService.documentedPayer(r));
+        org.junit.jupiter.api.Assertions.assertEquals("QA A", r.getPaymentTransaction().getCashOrigin().name());
+    }
 }
