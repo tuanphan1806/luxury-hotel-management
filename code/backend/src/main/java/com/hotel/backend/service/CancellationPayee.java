@@ -100,7 +100,7 @@ final class CancellationPayee {
 
     static boolean recordingExistingTransfer(PaymentRefund r) {
         var evidence = r.getPayoutEvidence();
-        return applies(r) && !r.requiresCashClaim() && (r.isManualFallbackOpen() || r.isAwaitingStaffConfirmation())
+        return applies(r) && !r.requiresCashClaim() && (r.isAwaitingBankConfirmation() || r.isAwaitingStaffConfirmation())
                 && r.getBankPayoutUserId() != null && !r.isPayoutReconciliationRequired()
                 && evidence != null && !evidence.revoked() && evidence.expires() != null
                 && !evidence.expires().isAfter(java.time.Instant.now())
@@ -151,7 +151,8 @@ final class CancellationPayee {
         boolean paid = r.getStatus() == RefundStatus.SUCCEEDED;
         boolean recorded = bound(r,e);
         var c = recorded ? e.cancellation() : null;
-        boolean usable = recorded && (paid ? r.getActualRefundAmount() != null : keepsRight(r,e));
+        boolean usable = recorded && (paid ? r.getActualRefundAmount() != null
+                : keepsRight(r,e) || recordingExistingTransfer(r));
         boolean delegated = usable && !e.payerKey().equals(e.receiverKey()) && !agreement(e.mandate());
         var p = r.getPaymentTransaction();
         return new CancellationReceipt(r.getCancellationId(), recorded ? c.receipt() : p == null ? null : p.getTxnRef(),

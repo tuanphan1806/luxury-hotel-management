@@ -52,7 +52,7 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
     {c.mandate && (agreement || check.keepDelegate || c.paid) && <p>{t("Căn cứ","Authority")} · {c.mandate}</p>}
     {c.receiver && !c.paid && (held || !edit || agreement) && (!c.proxy || check.keepDelegate) && <p>{c.proxy ? t("Người nhận thay","Delegate") : t("Người nhận tiền","Recipient")} · <b>{c.receiver}</b></p>}
     {c.paid && <>
-      {c.deliveredTo && <p>{t("Người thực nhận","Paid to")} · <b>{c.deliveredTo}</b>{c.proxy && t(" (nhận thay)"," (delegate)")}</p>}
+      {c.deliveredTo && <p>{t("Người thực nhận","Paid to")} · <b>{c.deliveredTo}</b>{c.proxy && <> {t("(nhận thay)","(delegate)")}</>}</p>}
       {c.operator && <p>{bank ? t("Người mở lệnh QR","QR initiated by") : t("Người giao tiền","Paid by")} · #{c.operator} · {time(c.transferredAt)}</p>}
       <p>{c.drawer != null ? t("Quỹ ca","Drawer")+" #"+c.drawer : !bank && c.cashSource==="OFF_SHIFT" ? t("Quản lý ngoài ca","Manager outside shift") : ""}
         {c.result==="SEPAY_WEBHOOK" && t("Ngân hàng báo nợ tự động","Automatic debit confirmation")}</p>

@@ -1520,6 +1520,8 @@ public class PaymentRefundService {
                     && pageDigest(screen).equals(refund.getCashScreenHash()));
         var details = ManualRefundDetailsResponse.builder()
                 .cancellationReceipt(CancellationPayee.view(refund))
+                .earlierTransferOnly(!entitled && !reconcile && CancellationPayee.recordingExistingTransfer(refund)
+                        ? Boolean.TRUE : null)
                 .verificationRequired(!entitled && !refund.isRecipientLocked())
                 .verifiedReceiver(entitled && ev != null ? ev.receiver() : null)
                 .verifiedReceiverKey(entitled && ev != null ? ev.receiverKey() : null)
@@ -1954,7 +1956,11 @@ public class PaymentRefundService {
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
-        PayoutAuthority.require(refund);
+        // A receipt may surface after expiry. Opening the evidence form grants no transfer permit.
+        boolean historical = CancellationPayee.recordingExistingTransfer(refund);
+        if (!historical) PayoutAuthority.require(refund);
+        if (historical && !Objects.equals(request.getRefundVersion(),refund.getVersion()))
+            throw changed("Kiểm tra lại phiên bản lệnh chuyển trước khi đối soát biên lai.");
         if (PayoutAuthority.required(refund) && (refund.getPayoutStartedAt() == null || requiresBankReconciliation(refund)))
             throw PayoutAuthority.invalid("Kiểm tra lệnh chi đã xác minh trước khi mở dự phòng.");
         if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,

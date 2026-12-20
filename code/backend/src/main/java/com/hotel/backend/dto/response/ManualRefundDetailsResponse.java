@@ -16,6 +16,8 @@ public class ManualRefundDetailsResponse {
 
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private CancellationReceipt cancellationReceipt;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean earlierTransferOnly;
     private String refundId;
     private String transactionId;
     private Instant validUntil;

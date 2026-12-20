@@ -420,6 +420,7 @@ const refundStatusLabels: Record<PendingRefund["status"], [string, string]> = {
 };
 
 interface ManualRefundDetails extends PayoutInfo {
+  earlierTransferOnly?: boolean;
   refundId: string;
   refundVersion: number;
   reservationId: number;
@@ -4549,6 +4550,10 @@ export default function ReservationsManagement() {
                 <>
                   <section className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4" aria-labelledby="manual-recipient-title">
                     <h3 id="manual-recipient-title" className="text-sm font-bold text-[#0F2A43]">{localize("Tài khoản khách nhận tiền", "Customer recipient account")}</h3>
+                    {manualRefundDetails.earlierTransferOnly && <p role="status" className="my-2 text-sm font-bold text-amber-950">
+                      {localize("Căn cứ đã hết hạn. Chỉ đối soát lệnh cũ theo biên lai ghi đúng giờ chuyển. Không chuyển thêm tiền.",
+                        "Authority expired. Reconcile the earlier transfer using its receipt and time. Do not transfer again.")}
+                    </p>}
                     {recipientCheck && !manualRefundDetails.waitingForRecipientCorrection &&
                       <CancellationRecipient key={operatorScope+"-"+manualRefundDetails.refundId+"-"+manualRefundDetails.refundVersion}
                         item={manualRefundDetails} check={recipientCheck} manager={isAdmin} bank
@@ -4682,7 +4687,8 @@ export default function ReservationsManagement() {
                     </section>
                   )}
                   {isAdmin && awaitingBank && !fallbackOpen && !manualRefundDetails.waitingForRecipientCorrection &&
-                    (!recipientCheck || (!!manualRefundDetails.payoutStartedAt && !manualRefundDetails.payoutReconciliationRequired)) &&
+                    (!recipientCheck || (!!manualRefundDetails.payoutStartedAt &&
+                      (!manualRefundDetails.payoutReconciliationRequired || manualRefundDetails.earlierTransferOnly))) &&
                     !manualRefundDetails.recipientCorrectionUnderReview && (
                     <details className="rounded-xl border border-amber-200 px-4 py-3 text-sm text-amber-950">
                       <summary className="cursor-pointer font-semibold">{localize("Xử lý sự cố đối chiếu (quản trị viên)", "Reconciliation issue (administrator)")}</summary>

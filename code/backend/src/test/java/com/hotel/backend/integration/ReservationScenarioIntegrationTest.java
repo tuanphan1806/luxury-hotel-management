@@ -2009,6 +2009,58 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),admin,BANK_SCREEN));
     }
 
+    @Test
+    void bankProofFoundOnlyAfterExpiryCanRecordButCannotReopenAPayout() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var holder = paymentRefundService.getManualDetails(id).getAccountHolderName();
+        var v = depositCheck(r,PAYER,holder,"Sổ liên hệ 21/12 mục 17","BANK_RECORD",false);
+        var expires = Instant.now().plusSeconds(2);
+        var authority = new com.hotel.backend.dto.request.VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),
+                v.payerKey(),v.payer(),v.receiver(),v.receiverKey(),v.basis(),v.mandate(),expires,true,false,v.account(),false,null);
+        var qr = paymentRefundService.beginBankPayout(id,r.getVersion(),admin,BANK_SCREEN,authority);
+        assertNotNull(qr.getRefundQrCodeUrl());
+        var bankTime = LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        assertTrue(Instant.now().isBefore(expires));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(()->Instant.now().isAfter(expires));
+        var view = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertNull(view.getRefundQrCodeUrl());
+        assertEquals(Boolean.TRUE,view.getEarlierTransferOnly());
+        assertEquals(holder,view.getCancellationReceipt().receiver());
+        assertNull(view.getTransferContent());
+        assertTrue(view.isPayoutReconciliationRequired());
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(id,r.getVersion(),admin,BANK_SCREEN));
+        var open = new ManualRefundFallbackOpenRequest();
+        open.setReason("Đã đối chiếu biên lai chuyển thành công trước khi hết hạn và đúng tài khoản");
+        open.setRefundVersion(r.getVersion()-1);
+        assertThrows(AppException.class,()->paymentRefundService.openManualFallback(id,open,admin));
+        open.setRefundVersion(r.getVersion());
+        paymentRefundService.openManualFallback(id,open,admin);
+        var proof = refundReceipt(admin);
+        paymentRefundService.attachManualTransferProof(id,proof.getId(),admin);
+        var ready = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertNull(ready.getRefundQrCodeUrl());
+        assertNull(ready.getTransferContent());
+        assertNull(ready.getCancellationReceipt().deliveredTo());
+        var completion = new ManualRefundCompleteRequest();
+        completion.setRefundVersion(ready.getRefundVersion());
+        completion.setRecipientId(qr.getRecipientId());
+        completion.setRecipientVersion(qr.getRecipientVersion());
+        completion.setProofAssetId(proof.getId());
+        completion.setFallbackReason(open.getReason());
+        completion.setTransferredAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
+        assertThrows(AppException.class,()->paymentRefundService.completeManualTransfer(id,completion,admin));
+        assertNull(r.getActualRefundAmount());
+        completion.setTransferredAt(bankTime);
+        paymentRefundService.completeManualTransfer(id,completion,admin);
+        var paid = paymentRefundService.getManualDetails(id);
+        assertEquals(holder,paid.getCancellationReceipt().deliveredTo());
+        assertEquals(r.getAmount(),r.getActualRefundAmount());
+        assertEquals(RefundCompletionMethod.MANUAL_FALLBACK,paid.getCancellationReceipt().result());
+        assertNull(paid.getRefundQrCodeUrl());
+    }
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())
