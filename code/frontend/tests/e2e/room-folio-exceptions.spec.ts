@@ -1377,7 +1377,6 @@ test("R37 second partial cash payment has a receipt-specific message",async({req
   await expect(sheet.getByText(/Còn thiếu 22.469/).first()).toBeVisible();
   expect(await c.read()).toMatchObject({net:877531,rooms:[{paid:877531,due:22469},{}]});
   expect((await d.options()).occupied).toHaveLength(2);
+  await expect(notice).toContainText("Căn "+room.name+" · Đã thu tiền mặt 427.531");
   await end((await desk(request,user.username,user.password)).token);
-  expect.soft(await notice.innerText()).toContain("427.531");
-  await expect(notice).toContainText("Căn "+room.name);
 });

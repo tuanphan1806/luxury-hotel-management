@@ -160,9 +160,9 @@ export default function StayCheckout(props: Props) {
           setError(t("Kiểm tra biên nhận trong lịch sử trước khi thu tiếp.","Check the receipt in history before collecting again."));
           return;
         }
-        const target=receipt.slotId ? t("Căn ","Room ")+receipt.originalRoom : t("Toàn đơn","Whole stay");
-        setNotice(target+" · "+t("Đã thu tiền mặt ","Cash received ")+money(receipt.received)
-          +t(". Khách vẫn đang ở.",". Stay remains open."));
+        const target=receipt.slotId ? t("Căn","Room")+" "+receipt.originalRoom : t("Toàn đơn","Whole stay");
+        setNotice(target+" · "+t("Đã thu tiền mặt","Cash received")+" "+money(receipt.received)
+          +". "+t("Khách vẫn đang ở.","Stay remains open."));
         return;
       }
       setNotice(kind==="TRANSFER"?t("Đã chuyển vào tiền chung.","Transferred to the group.")
