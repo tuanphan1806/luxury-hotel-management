@@ -2077,6 +2077,59 @@ class ReservationScenarioIntegrationTest {
         assertNull(paid.getRefundQrCodeUrl());
     }
 
+    @Test
+    void bankStatementConfirmsOriginalAccountAndExpiredUnpaidInstructionCanBeReverified() {
+        // Independent synthetic payer statement, not the hotel's collection account in a webhook.
+        record Statement(String transaction, long received, String payer, String bank, String account) {}
+        var r = cancelledAdvance(false);
+        var payment = r.getPaymentTransaction();
+        var statement = new Statement(payment.getTxnRef(), depositAmount(r.getReservation()),
+                "CUSTOMER TEST","NCB","012345678901");
+        var manager = userRepository.save(admin());
+        String id = r.getId();
+        var info = paymentRefundService.getManualDetails(id);
+        assertEquals(statement.transaction(),info.getCancellationReceipt().reference());
+        assertEquals(statement.received(),payment.getAmount());
+        assertEquals(statement.bank(),info.getBankCode());
+        assertEquals(statement.payer(),info.getAccountHolderName());
+        assertEquals(statement.account(),info.getAccountNumber());
+        var check = depositCheck(r,statement.payer(),null,null,"BANK_RECORD",false);
+        var expires = Instant.now().plusSeconds(2);
+        var limited = new com.hotel.backend.dto.request.VerifyPayoutRequest(check.version(),check.paymentId(),
+                check.amount(),check.channel(),check.payerKey(),check.payer(),check.receiver(),check.receiverKey(),
+                check.basis(),null,expires,true,false,check.account(),false,null);
+        var first = paymentRefundService.beginBankPayout(id,r.getVersion(),manager,BANK_SCREEN,limited);
+        assertTrue(first.getRefundQrCodeUrl().contains("acc="+statement.account()));
+        var fallback = new ManualRefundFallbackOpenRequest();
+        fallback.setRefundVersion(first.getRefundVersion());
+        fallback.setReason("Đối chiếu lệnh đầu với ngân hàng");
+        var opened = paymentRefundService.openManualFallback(id,fallback,manager);
+        var back = new com.hotel.backend.dto.request.RefundQrReturnRequest();
+        back.setRefundVersion(opened.getRefundVersion());
+        back.setTransferState(com.hotel.backend.dto.request.RefundQrReturnRequest.TransferState.SENT_OR_UNKNOWN);
+        paymentRefundService.returnToQr(id,back,manager);
+        assertNull(paymentRefundService.getManualDetails(id,BANK_SCREEN).getRefundQrCodeUrl());
+        assertThrows(AppException.class,()-> recovery.resumeVerifiedPayout(r.getReservation().getId(),id,"Chưa rõ kết quả"));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(()->Instant.now().isAfter(expires));
+        recovery.verifyNoPayout(r.getReservation().getId(),id,"Đối chiếu sổ, ngân hàng xác nhận chưa phát lệnh","admin");
+        recovery.resumeVerifiedPayout(r.getReservation().getId(),id,"Kết thúc đối soát, khách chưa nhận");
+        reloadPersistenceContext();
+        var resumed = paymentRefundRepository.findById(id).orElseThrow();
+        var waiting = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertTrue(waiting.isVerificationRequired());
+        assertNull(waiting.getRefundQrCodeUrl());
+        assertNull(resumed.getBankPayoutUserId());
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(id,limited,manager));
+        var renewed = paymentRefundService.verifyPayout(id,depositCheck(resumed,statement.payer(),null,null,"BANK_RECORD",false),manager);
+        assertEquals(statement.payer(),renewed.getCancellationReceipt().holder());
+        assertFalse(renewed.isVerificationRequired());
+        assertNull(renewed.getPayoutStartedAt());
+        assertNull(resumed.getActualRefundAmount());
+        assertNull(paymentRefundService.getManualDetails(id,BANK_SCREEN).getRefundQrCodeUrl());
+        assertNotEquals(first.getRefundVersion(),renewed.getRefundVersion());
+        assertEquals(1,paymentRefundRepository.findByReservationId(resumed.getReservation().getId()).size());
+    }
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())
