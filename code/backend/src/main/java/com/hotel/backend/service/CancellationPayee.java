@@ -102,13 +102,21 @@ final class CancellationPayee {
         }
     }
 
+    private static String canonicalRegister(String key) {
+        // Stored keys already omit the localized entry label. Preserve date, optional year and entry number.
+        if (key.startsWith("agreement ")) return "thỏa thuận " + key.substring("agreement ".length());
+        if (key.startsWith("authority register ")) return "sổ ủy quyền " + key.substring("authority register ".length());
+        if (key.startsWith("contact register ")) return "sổ liên hệ " + key.substring("contact register ".length());
+        return key;
+    }
+
     private static String registerKey(String ref) {
         // "1/2" and "01/02" are the same entry in the paper register.
         var words = ref.toLowerCase(java.util.Locale.ROOT).split(" ");
         var date = words[words.length-3].split("/");
-        return String.join(" ", java.util.Arrays.copyOf(words, words.length-3)) + " " +
+        return canonicalRegister(String.join(" ", java.util.Arrays.copyOf(words, words.length-3)) + " " +
                 Integer.parseInt(date[0]) + "/" + Integer.parseInt(date[1]) +
-                (date.length == 3 ? "/" + date[2] : "") + " " + words[words.length-1];
+                (date.length == 3 ? "/" + date[2] : "") + " " + words[words.length-1]);
     }
 
     // A report by the operator can be reconciled by receipt. A bank conflict cannot.
@@ -135,7 +143,7 @@ final class CancellationPayee {
         var prior = r.getPayoutEvidence();
         var retired = new java.util.HashSet<String>();
         if (bound(r,prior)) {
-            retired.addAll(prior.cancellation().retiredMandates());
+            prior.cancellation().retiredMandates().stream().map(CancellationPayee::canonicalRegister).forEach(retired::add);
             if (!blank(prior.mandate()) && (!keepsRight(r,prior) || !proxy
                     || !registerKey(prior.mandate()).equals(registerKey(v.mandate()))))
                 retired.add(registerKey(prior.mandate()));

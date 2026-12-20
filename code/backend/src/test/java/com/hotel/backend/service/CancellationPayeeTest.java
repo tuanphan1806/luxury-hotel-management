@@ -147,4 +147,35 @@ class CancellationPayeeTest {
         assertEquals("Cường",CancellationPayee.view(r).holder());
         assertThrows(AppException.class, () -> PayoutAuthority.verify(r,proxy,manager,key,proxy.payer(),true,null));
     }
+
+    @Test
+    void registerTranslationsCannotChangeRoleOrRestoreRetiredAuthority() throws Exception {
+        var actor = User.builder().type(UserType.ADMIN).build();
+        actor.setId(7L);
+        for (var titles : new String[][]{{"Thỏa thuận","Agreement"},{"Sổ ủy quyền","Authority register"},
+                {"Sổ liên hệ","Contact register"}}) {
+            var r = sample("language");
+            var key = CancellationPayee.key(r);
+            boolean agreement = titles[1].equals("Agreement");
+            String role = agreement ? "DELEGATE" : "PROXY";
+            var original = agreementRequest(r,role,titles[1]+" 1/2 entry 4");
+            var proof = PayoutAuthority.verify(r,original,actor,key,original.payer(),true,null);
+            r.setPayoutEvidence(proof);
+            var vietnamese = titles[0]+" 01/02 mục 4";
+            if (agreement)
+                assertThrows(AppException.class, () -> PayoutAuthority.verify(r,agreementRequest(r,"HOLDER",vietnamese),
+                        actor,key,original.payer(),true,null));
+            r.setPayoutEvidence(proof.invalidate());
+            var same = agreementRequest(r,role,vietnamese);
+            assertThrows(AppException.class, () -> PayoutAuthority.verify(r,same,actor,key,original.payer(),true,null));
+            var different = agreementRequest(r,role,titles[0]+" 01/02 mục 5");
+            var next = PayoutAuthority.verify(r,different,actor,key,original.payer(),true,null);
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+            var legacy = mapper.valueToTree(next);
+            ((com.fasterxml.jackson.databind.node.ObjectNode)legacy.get("cancellation"))
+                    .putArray("retiredMandates").add(titles[1].toLowerCase(java.util.Locale.ROOT)+" 1/2 4");
+            r.setPayoutEvidence(mapper.treeToValue(legacy,PayoutEvidence.class));
+            assertThrows(AppException.class, () -> PayoutAuthority.verify(r,same,actor,key,original.payer(),true,null));
+        }
+    }
 }
