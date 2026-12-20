@@ -468,6 +468,33 @@ public class CashierShiftService {
         return shift == null ? null : shift.getId();
     }
 
+    // Only a real open drawer can fund a new handover. Lock it before summing
+    // both posted movements and live claims. A claim is its own reservation.
+    @Transactional
+    public long requireFundedDrawer(User actor, PaymentRefund refund) {
+        CashierShift drawer = refundDrawer(requireOperator(actor));
+        if (drawer == null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED,
+                "Hãy mở ca có quỹ tiền mặt trước khi giao tiền.");
+        if (refund.getPayoutStartedAt() != null && (!drawer.getId().equals(refund.getCashClaimShiftId())
+                || !actor.getId().equals(refund.getCashClaimUserId()))) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca hoặc người giao tiền đã thay đổi.");
+        }
+        requireAvailable(drawer, BigDecimal.valueOf(refund.getAmount()),
+                refund.getPayoutStartedAt() == null ? "" : refund.getId(), "Cần hoàn");
+        return drawer.getId();
+    }
+
+    private void requireAvailable(CashierShift drawer, BigDecimal amount, String ownClaim, String action) {
+        var owner = drawer.getOpenedBy();
+        long held = shiftRepository.reservedForHandover(owner.getId(), drawer.getId(), owner.getUsername(), ownClaim);
+        var available = expectedCash(drawer.getId()).subtract(BigDecimal.valueOf(held));
+        if (amount.compareTo(available) <= 0) return;
+        var vnd = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("vi-VN"));
+        throw new AppException(ErrorCode.INVALID_REQUEST, action + " " + vnd.format(amount)
+                + " ₫. Quỹ hiện có " + vnd.format(available) + " ₫, còn thiếu "
+                + vnd.format(amount.subtract(available)) + " ₫. Vui lòng bổ sung quỹ trước khi giao tiền.");
+    }
+
     private boolean hasCashHandover(CashierShift shift) {
         return shiftRepository.reservedForHandover(shift.getOpenedBy().getId(), shift.getId(),
                 shift.getOpenedBy().getUsername(), "") > 0;
@@ -545,14 +572,35 @@ public class CashierShiftService {
         User actor = requireOperator(currentUser);
         CashierShift shift = shiftRepository.findByIdForUpdate(shiftId)
                 .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
-        ensureOwner(actor, shift);
-        ensureOpen(shift);
+        boolean funding = direction == CashMovementDirection.IN;
         String sourceId = shiftId + ":" + idempotencyKey.trim();
+        String reason = request.getReason().trim();
+        if (funding) {
+            // This action documents a physical transfer from the external safe,
+            // never from another tracked drawer. Receipt identity survives retries.
+            if (actor.getType() != UserType.ADMIN) throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
+            if (!request.isExternalHandoverConfirmed() || !hasText(request.getFundingReference())
+                    || reason.length() < 5 || reason.length() > 300)
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Đối chiếu chứng từ cấp quỹ và ghi lý do bàn giao.");
+            String ref = request.getFundingReference().trim().toUpperCase(java.util.Locale.ROOT);
+            sourceId = "safe:" + ref;
+            reason = "Két ngoài quầy · " + ref + " · nhận #" + shift.getOpenedBy().getId() + " · " + reason;
+        } else {
+            ensureOwner(actor, shift);
+        }
+        ensureOpen(shift);
         CashMovement existing = movementRepository
                 .findBySourceTypeAndSourceIdAndMovementType(
                         CashMovementSourceType.MANUAL, sourceId, type)
                 .orElse(null);
-        if (existing != null) return toResponse(existing);
+        if (existing != null) {
+            if (!existing.getCashierShift().getId().equals(shiftId)
+                    || !actor.getId().equals(existing.getCreatedBy().getId())
+                    || existing.getAmount().compareTo(request.getAmount()) != 0 || !reason.equals(existing.getReason()))
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Chứng từ đã ghi cho giao dịch khác.");
+            return toResponse(existing);
+        }
+        if (!funding) requireAvailable(shift, request.getAmount(), "", "Cần chi");
 
         CashMovement movement = appendMovement(
                 shift,
@@ -565,7 +613,7 @@ public class CashierShiftService {
                 null,
                 null,
                 actor,
-                request.getReason().trim());
+                reason);
         auditMovement(actor, movement, direction == CashMovementDirection.IN
                 ? "Thu tiền khác" : "Chi tiền khác");
         return toResponse(movement);

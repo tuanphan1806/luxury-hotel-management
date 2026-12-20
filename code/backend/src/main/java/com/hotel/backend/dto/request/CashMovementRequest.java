@@ -20,4 +20,8 @@ public class CashMovementRequest {
     @NotBlank(message = "Lý do thu/chi không được để trống")
     @Size(min = 5, max = 500, message = "Lý do phải từ 5 đến 500 ký tự")
     private String reason;
+
+    @Size(max = 80)
+    private String fundingReference;
+    private boolean externalHandoverConfirmed;
 }

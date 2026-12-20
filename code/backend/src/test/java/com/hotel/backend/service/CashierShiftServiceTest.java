@@ -508,4 +508,48 @@ class CashierShiftServiceTest {
                 .currency("VND")
                 .build();
     }
+
+    @Test
+    void withdrawalCannotSpendMoneyHeldForHandover() {
+        when(shiftRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(openShift()));
+        org.mockito.Mockito.lenient().when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000));
+        org.mockito.Mockito.lenient().when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(100000L);
+        var request = new CashMovementRequest();
+        request.setAmount(BigDecimal.valueOf(1));
+        request.setReason("Chi thử sau khi giữ");
+        org.mockito.Mockito.lenient().when(movementRepository.saveAndFlush(any(CashMovement.class)))
+                .thenAnswer(i -> { CashMovement m = i.getArgument(0); org.springframework.test.util.ReflectionTestUtils.setField(m,"id",81L); return m; });
+        var error = assertThrows(AppException.class, () -> service.addCashOut(11L, request, "spend", staff));
+        org.junit.jupiter.api.Assertions.assertTrue(error.getMessage().contains("còn thiếu"));
+        verify(movementRepository, never()).saveAndFlush(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"99999,0,false", "100000,0,true", "100000,100000,false"})
+    void checkCashBeforeHandover(long posted, long held, boolean allowed) {
+        var refund = PaymentRefund.builder().id("r").amount(100000L).build();
+        when(shiftRepository.findActiveByUserIdForUpdate(eq(7L), any())).thenReturn(Optional.of(openShift()));
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(posted));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(held);
+        if (allowed) assertEquals(11L, service.requireFundedDrawer(staff, refund));
+        else assertThrows(AppException.class, () -> service.requireFundedDrawer(staff, refund));
+    }
+
+    @Test
+    void sameDrawerExcludesOnlyItsCurrentClaim() {
+        var refund = PaymentRefund.builder().id("r").amount(100000L).cashClaimUserId(7L).cashClaimShiftId(11L)
+                .payoutStartedAt(NOW).build();
+        when(shiftRepository.findActiveByUserIdForUpdate(eq(7L),any())).thenReturn(Optional.of(openShift()));
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000L));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","r")).thenReturn(0L);
+        assertEquals(11L, service.requireFundedDrawer(staff, refund));
+        verify(shiftRepository).reservedForHandover(7L,11L,"cashier","r");
+    }
+
+    @Test
+    void administratorCannotAuthorizeHandoverOutsideDrawer() {
+        var admin = User.builder().username("admin").type(UserType.ADMIN).build();
+        admin.setId(8L);
+        assertThrows(AppException.class, () -> service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
+    }
 }

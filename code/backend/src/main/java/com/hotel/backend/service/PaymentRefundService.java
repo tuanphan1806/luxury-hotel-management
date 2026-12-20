@@ -1001,7 +1001,7 @@ public class PaymentRefundService {
         } else {
             if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Khoản hoàn đã thay đổi");
         }
-        Long shiftId = cashierShiftService.requireCashRefundDrawer(user);
+        Long shiftId = cashierShiftService.requireFundedDrawer(user, refund);
         if (refund.getPayoutStartedAt() != null && !Objects.equals(refund.getCashClaimShiftId(), shiftId))
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca giao tiền đã thay đổi. Hãy kiểm tra lại khoản hoàn.");
         if (refund.getPayoutStartedAt() == null) {
@@ -1299,7 +1299,7 @@ public class PaymentRefundService {
         if (!currentUser.getId().equals(refund.getCashClaimUserId())) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Nhân viên khác đang phụ trách khoản hoàn này.");
         }
-        if (!Objects.equals(cashierShiftService.requireCashRefundDrawer(currentUser), refund.getCashClaimShiftId())) {
+        if (!Objects.equals(cashierShiftService.requireFundedDrawer(currentUser, refund), refund.getCashClaimShiftId())) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca giao tiền đã thay đổi. Hãy đối chiếu trước khi tiếp tục.");
         }
         checkRefundCapacity(refund);
