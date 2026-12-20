@@ -2345,6 +2345,11 @@ class ReservationScenarioIntegrationTest {
         unrelated.setProviderOccurredAtUtc(r.getPayoutStartedAt().minusSeconds(60));
         assertNull(paymentRefundService.recordSePayOutgoing(id,unrelated,r.getAmount(),first.getTransferContent()));
         assertNull(r.getCompletionProviderEvent());
+        var secondDebit = r.getManualTransferredAtUtc().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(1);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(()->Instant.now().isAfter(secondDebit));
+        unrelated.setProviderOccurredAtUtc(secondDebit);
+        assertNull(paymentRefundService.recordSePayOutgoing(id,unrelated,r.getAmount(),first.getTransferContent()));
+        assertNull(r.getCompletionProviderEvent());
         assertEquals(RefundCompletionMethod.MANUAL_FALLBACK,r.getCompletionMethod());
         assertEquals(proof.getId(),r.getProofAsset().getId());
         assertEquals(r.getAmount(),r.disbursedAmount());

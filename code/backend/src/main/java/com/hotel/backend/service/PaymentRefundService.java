@@ -1910,8 +1910,9 @@ public class PaymentRefundService {
                 && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
                 && java.util.Objects.equals(refund.getActualRefundAmount(), transferredAmount);
         if (paidAtDesk && CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null
-                && !PayoutAuthority.occurredUnderAuthority(refund,event.getProviderOccurredAtUtc()))
-            return null; // keep the receipt, send the inconsistent event to review
+                && (!PayoutAuthority.occurredUnderAuthority(refund,event.getProviderOccurredAtUtc())
+                    || refund.getManualTransferredAtUtc().getEpochSecond() != event.getProviderOccurredAtUtc().getEpochSecond()))
+            return null; // A delayed notification must match the transfer time on the receipt, to provider precision.
         // The provider event remains in the reconciliation queue, never assume that
         // an outgoing amount alone proves who received an unverified refund.
         if (!paidAtDesk && PayoutAuthority.required(refund)
