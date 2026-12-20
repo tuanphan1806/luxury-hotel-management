@@ -316,6 +316,7 @@ interface ReservationAuditItem {
 interface PendingRefund {
   payoutReconciliationRequired?: boolean;
   cashClaimedBy?: string;
+  refundDetail?: { role?: string; recipientId?: number; recipientName?: string };
   cashReleaseAllowed?: boolean;
   refundVersion?: number;
   refundId: string;
@@ -2987,6 +2988,9 @@ export default function ReservationsManagement() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="mb-2 break-words text-sm font-bold text-[#0F2A43]">{refundReference(refund)}</p>
+            {refund.refundDetail?.role === "FINAL_SETTLER" && <p className="mb-2 break-words text-sm font-bold text-[#0F2A43]">
+              {localize("Người nhận đã xác minh", "Verified recipient")} · {refund.refundDetail.recipientName} · #{refund.refundDetail.recipientId}
+            </p>}
             {refund.cashClaimedBy && <p className="mb-2 break-words text-sm text-[#0F2A43]">
               {localize("Người phụ trách giao tiền", "Cash handover assigned to")} · {refund.cashClaimedBy}
             </p>}

@@ -26,7 +26,8 @@ type Source = {
 };
 type View = {
   operator: string; revision: string; shiftId: number; rooms: Line[]; sources: Source[];
-  claims: { id: string; paymentId: string; payerId?: number; slotId?: number; amount: number; status: string; channel: string }[];
+  claims: { id: string; paymentId: string; payerId?: number; recipientId?: number; recipientName?: string; slotId?: number; amount: number; status: string; channel: string }[];
+  settlerSources?: string[]; finalSettler?: Person; disputed?: boolean;
   total: number; gross: number; net: number; refunded: number; due: number; surplus: number;
   difference: number; commonCost: number; applicable: number; issued: number;
   groupSurplus: number; free: number; held: number; shared: number; waiting: number; remainingFee: number;
@@ -60,7 +61,7 @@ export default function StayCheckout(props: Props) {
   const [notice,setNotice] = useState("");
   const [review,setReview] = useState(false);
   const [saving,setSaving] = useState(false);
-  const [decision,setDecision] = useState<{id:string;type:"CASH"|"BANK"|"TRANSFER"}>();
+  const [decision,setDecision] = useState<{id:string;revision:string;type:"CASH"|"BANK"|"TRANSFER"}>();
   const writing = useRef(false);
   const serial = useRef(0);
   const noticeRef = useRef<HTMLParagraphElement>(null);
@@ -92,7 +93,7 @@ export default function StayCheckout(props: Props) {
         const next = await load();
         if(!next || canceled) return;
         const nextRevision = next.rooms.find(r=>r.slotId===(scope || purpose))?.revision ?? next.revision;
-        if(relevant && relevant!==nextRevision && (tender || depart || credit!==undefined || decision)) {
+        if(decision && decision.revision!==next.revision || relevant && relevant!==nextRevision && (tender || depart || credit!==undefined || decision)) {
           setReview(true);
           setDecision(undefined);
         }
@@ -205,33 +206,62 @@ export default function StayCheckout(props: Props) {
   const collect=due<=0?<details className="mt-3"><summary className="min-h-10 cursor-pointer font-bold underline">{t("Thu thêm","Collect more")}</summary>{actions}</details>:actions;
   const rights=(line?:Line)=>{
     const eligible=line?.refundable??view.refundable;
+    const firstAssigned=!line && Object.keys(eligible).find(id=>view.settlerSources?.includes(id));
     return Object.entries(eligible).map(([key,value])=>{
       const source=view.sources.find(s=>s.paymentId===key);
       if(!source) return null;
-      const move=decision?.id===key && decision.type==="TRANSFER";
+      const assigned=!line && view.settlerSources?.includes(key);
+      const recipient=assigned?view.finalSettler:undefined;
+      const waiting=assigned && (!recipient || view.disputed);
+      const selected=decision?.id===key && decision.revision===view.revision?decision:undefined;
+      const move=selected?.type==="TRANSFER";
       const total=Object.entries(eligible).filter(([k])=>view.sources.find(s=>s.paymentId===k)?.payerId===source.payerId)
         .reduce((sum,[,n])=>sum+n,0);
       const disabled=busy||review||!!error||(line?.blocked??view.blocked);
       return <div key={key} className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3">
         <strong>{line?roomName(line):t("Tiền chung","Shared credit")} · {who(source.payerId)}</strong>
         <p className="break-all text-xs">{source.reference} · {source.method}</p>
-        {row(t("Hoàn lại cho khách","Return to payer"),value)}
+        {assigned && <p>{t("Phần chưa dùng từ căn","Unused credit from room")} {source.originalRoom}</p>}
+        {row(t("Hoàn lại cho khách","Return to guest"),value)}
+        {waiting ? <div className="mt-2 space-y-2">
+          <p role="status">{t("Chờ xác minh người thanh toán cuối cùng. Chưa chi khoản này.","Verify the final settler before paying this amount.")}</p>
+          {view.disputed ? <p>{t("Hồ sơ không khớp. Hãy báo quản trị viên để đối soát.","Conflicting information. Request a review.")}</p>
+            : key===firstAssigned && <form key={view.revision} onSubmit={e=>{
+              e.preventDefault();
+              const recipientId=Number(new FormData(e.currentTarget).get("recipient"));
+              if(recipientId) void write("VERIFY_SETTLER",undefined,{recipientId,confirmed:true});
+            }}>
+              <label className="block font-semibold">{t("Người quyết toán toàn đơn","Final settler for this booking")}
+                <select className={field} name="recipient" required defaultValue="" disabled={disabled}>
+                  <option value="" disabled>{t("Chọn sau khi xác minh","Choose after verification")}</option>
+                  {view.rooms.flatMap(r=>r.guests.map(g=><option key={g.id} value={g.id}>{g.name} · {roomName(r)} · #{g.id}</option>))}
+                </select>
+              </label>
+              <p className="my-2 text-sm">{t("Người này nhận phần chưa dùng của các khoản đã được khách đồng ý chuyển quyền trong đơn.","This guest receives the unused amounts assigned by consent on this booking.")}</p>
+              <button type="submit" disabled={disabled} className={primary}>{t("Xác nhận người quyết toán","Confirm final settler")}</button>
+            </form>}
+        </div> : <>
+        {recipient && <p className="font-bold">{t("Người nhận đã xác minh","Verified recipient")} · {recipient.name} · #{recipient.id}</p>}
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"CASH"})}>{t("Hoàn tiền mặt","Cash refund")}</button>
-          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"BANK"})}>{t("Hoàn QR","Bank refund")}</button>
-          {line && <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,type:"TRANSFER"})}>{t("Chuyển vào tiền chung","Transfer to group")}</button>}
+          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"CASH"})}>{t("Hoàn tiền mặt","Cash refund")}</button>
+          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"BANK"})}>{t("Hoàn QR","Bank refund")}</button>
+          {line && <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"TRANSFER"})}>{t("Chuyển vào tiền chung","Transfer to group")}</button>}
         </div>
-        {decision?.id===key && <div className="mt-3 space-y-2 border-t border-amber-300 pt-3">
+        {selected && <div className="mt-3 space-y-2 border-t border-amber-300 pt-3">
           {row(t("Toàn đơn còn thu","Group still due"),Math.max(0,view.due-(move?total:0)))}
           {row(t("Tổng dư còn xử lý sau bước này","Credit after this step"),move?view.surplus-Math.min(total,view.due):view.surplus-value)}
-          {move && <p>{t("Giữ quyền nhận lại theo người nộp ban đầu. Chỉ xác nhận khi khách đã đồng ý.","The payer keeps refund rights. Confirm only with their consent.")}</p>}
+          {move && <p>{t(`Chỉ xác nhận khi khách đồng ý chuyển ${money(total)} từ căn ${line?.name} vào tiền chung của đoàn và để người thanh toán cuối cùng nhận lại phần chưa dùng.`,
+            `Confirm only if the guest agrees to share ${money(total)} from room ${line?.name} with the group and let the final settler receive the unused balance.`)}</p>}
+          {!move && recipient && <p>{t("Người nhận","Recipient")} · {recipient.name} · {money(value)} · {selected.type==="CASH"?t("Tiền mặt","Cash"):"QR"}</p>}
           <button type="button" className={primary} disabled={disabled} onClick={()=>void write(move?"TRANSFER":"REFUND",line,{
             paymentId:key,payerId:source.payerId,amount:move?total:value,confirmed:true,
-            channel:move?undefined:decision.type==="CASH"?"CASH_AT_COUNTER":"MANUAL_BANK_TRANSFER"})}>
+            transferConsent:move?"FINAL_SETTLER":undefined,recipientId:recipient?.id,
+            channel:move?undefined:selected.type==="CASH"?"CASH_AT_COUNTER":"MANUAL_BANK_TRANSFER"})}>
             {move?(t("Khách đồng ý chuyển","Consent received, transfer")+" ")+money(total)+(" "+t("vào tiền chung","to group"))
-              :(t("Tạo hồ sơ hoàn","Open refund")+" ")+money(value)+(decision.type==="CASH"?(" "+t("tiền mặt","cash")):" QR")}</button>
+              :(t("Tạo hồ sơ hoàn","Open refund")+" ")+money(value)+(selected.type==="CASH"?(" "+t("tiền mặt","cash")):" QR")}</button>
           <button type="button" className={button} onClick={()=>setDecision(undefined)}>{t("Hủy","Cancel")}</button>
         </div>}
+        </>}
       </div>;
     });
   };
@@ -303,9 +333,12 @@ export default function StayCheckout(props: Props) {
         {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
     </div>)}
     {view.claims.filter(c=>whole || scope===-1 || c.slotId===scope).map(c=><div key={c.id} className="rounded-xl border border-slate-200 p-3">
-      <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {who(c.payerId)}</b>
+      <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {c.recipientName??who(c.payerId)}</b>
+      {c.recipientId && <p>{t("Người nộp gốc","Original payer")} · {who(c.payerId)} · {t("Người nhận","Recipient")} #{c.recipientId}</p>}
       <p className="text-xs">{c.id} · {c.channel==="CASH_AT_COUNTER"?t("Tiền mặt","Cash"):"QR"}</p>
-      {c.status==="AWAITING_CUSTOMER_INFO" && <p>{t("Xác minh đúng người nhận. Khách bổ sung thông tin tại Đơn của tôi.","Verify the recipient. Guests can add bank details under My bookings.")}</p>}
+      {c.status==="AWAITING_CUSTOMER_INFO" && <p>{c.recipientName
+        ? t("Chỉ lưu tài khoản đúng tên người nhận đã xác minh cho khoản này.","Use only the verified recipient’s bank account for this refund.")
+        : t("Xác minh đúng người nhận. Khách bổ sung thông tin tại Đơn của tôi.","Verify the recipient. Guests can add bank details under My bookings.")}</p>}
       {c.status!=="SUCCEEDED" && props.claim(c.id)}
     </div>)}
     {whole && <div className="space-y-2">
@@ -388,6 +421,9 @@ export default function StayCheckout(props: Props) {
         {row(t("Đã áp dụng","Accepted"),p.accepted)}
         {row(t("Đã hoàn","Refunded"),p.refunded)}
         {row(t("Đã chuyển chung","Transferred to group"),p.transferred)}
+        {p.transferred>0 && <p>{view.settlerSources?.includes(p.paymentId)
+          ? t("Phần chưa dùng thuộc người thanh toán cuối cùng.","Unused credit belongs to the final settler.")
+          : t("Giữ quyền nhận lại theo người nộp ban đầu.","The original payer retains refund rights.")}</p>}
         {row(t("Chờ đối soát","Unmatched"),p.unmatched)}
       </div>)}
     </details>

@@ -572,9 +572,55 @@ test("BAA T07 private surplus cannot settle another room without consent",async(
   expect((await d.api.patch("/api/reservations/check-out/"+d.stay.id,{})).ok()).toBe(false);
   const consent={amount:200000,payerId:initial.rooms[0].guests[0].id};
   expect((await d.api.post(c.url,c.body(now,0,"TRANSFER",consent))).ok()).toBe(false);
-  await c.send(now,0,"TRANSFER",{...consent,confirmed:true});
+  const receipt=await d.api.read<{sources:{slotId:number;paymentId:string}[]}>(c.url);
+  const paymentId=receipt.sources.find(p=>p.slotId===now.rooms[0].slotId)!.paymentId;
+  await c.send(now,0,"TRANSFER",{...consent,paymentId,confirmed:true,transferConsent:"FINAL_SETTLER"});
   expect(await c.read()).toMatchObject({due:0,surplus:0,free:200000,gross:2000000,net:2000000});
   expect((await d.closeAndClean()).payments).toHaveLength(2);
+});
+
+for (const [mode,advance,remainder] of [
+  ["SEPARATE",1400000,100000], ["GROUP",1400000,100000], ["SEPARATE",940000,40000],
+] as const) test("HT01b consent "+mode+" "+advance,async({request})=>{
+  const d=await folioStay(request,"QA HT01b",1,2,0,900000);
+  const c=counter(d);
+  await qaData(await d.api.patch("/api/reservations/check-out/"+d.stay.id+"/additional-fee",
+    {additionalFee:100000,reasonCode:"QA_EXTRA_FEE",reason:"QA charge for second room"}));
+  await c.send(await c.read(),1,"ALLOCATE",{services:[],fee:100000});
+  const v=await c.read();
+  expect(v.rooms.map(r=>r.cost)).toEqual([900000,1000000]);
+  const payerId=v.rooms[0].guests[0].id, recipientId=v.rooms[1].guests[0].id;
+  const common=await c.send(v,-1,"CASH",{amount:advance,payerId:recipientId});
+  const privateReceipt=await c.pay(await c.read(),0,"CASH",1000000);
+  const before=await c.read();
+  const fields={amount:100000,payerId,paymentId:privateReceipt.transactionId,confirmed:true};
+  expect((await d.api.post(c.url,c.body(before,0,"TRANSFER",fields))).ok()).toBe(false);
+  expect(await c.read()).toMatchObject({shared:advance,revision:before.revision});
+  await c.send(before,0,"TRANSFER",{...fields,transferConsent:"FINAL_SETTLER"});
+  expect(await c.read()).toMatchObject({shared:advance+100000,gross:advance+1000000});
+  await c.send(await c.read(),0,mode);
+  const pending=await c.read();
+  const personal={...fields,amount:remainder,channel:"CASH_AT_COUNTER"};
+  expect((await d.api.post(c.url,c.body(pending,-1,"REFUND",personal))).ok()).toBe(false);
+  expect((await d.api.post(c.url,c.body(pending,-1,"CLOSE"))).ok()).toBe(false);
+  await c.send(pending,-1,"VERIFY_SETTLER",{recipientId,confirmed:true});
+  const verified=await c.read();
+  expect(verified).toMatchObject({finalSettler:{id:recipientId},due:0,refundable:{[fields.paymentId!]:remainder}});
+  expect((await d.api.post(c.url,c.body(verified,-1,"REFUND",{...personal,recipientId:payerId}))).ok()).toBe(false);
+  const refund=await c.send(verified,-1,"REFUND",{...personal,recipientId});
+  expect(await c.read()).toMatchObject({claims:[{payerId,recipientId,amount:remainder}]});
+  await payClaim(request,d,remainder,refund.refundIds![0]);
+  if(advance>1000000){
+    const own=await c.send(await c.read(),-1,"REFUND",{...personal,payerId:recipientId,
+      paymentId:common.transactionId,amount:400000});
+    await payClaim(request,d,400000,own.refundIds![0]);
+  }
+  expect(await c.read()).toMatchObject({net:1900000,due:0,surplus:0});
+  await c.send(await c.read(),-1,"CLOSE");
+  const split=mode==="SEPARATE"?900000:0;
+  expect(await d.api.read<Invoice>(d.path+"/invoice")).toMatchObject({totalAmount:1900000,
+    netPaidAmount:1900000,separatelySettledAmount:split,balanceAmount:0,completedRefundAmount:advance-900000});
+  await d.cleanRooms();
 });
 
 for (const cancel of [true,false]) test("BAA T04c protect confirmed credit during QR, cancel="+cancel,async({request})=>{
