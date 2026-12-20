@@ -3036,7 +3036,9 @@ export default function ReservationsManagement() {
                 ? unexpectedDebit ? localize("Mở Hồ sơ hủy để kiểm tra giao dịch ngân hàng.", "Open the cancellation record to review the transfer.") : waitingForCustomer
                   ? localize("Chờ khách bổ sung tài khoản nhận tiền", "Waiting for customer bank details")
                   : [refund.recipientBankName || refund.recipientBankCode, refund.recipientAccountMasked].filter(Boolean).join(" · ") || localize("Thông tin người nhận đã được bảo vệ", "Recipient details are protected")
-                : refund.message || localize("Chờ giao tiền mặt và xác nhận phiếu nhận.", "Awaiting cash handover and receipt confirmation.")}
+                : refund.message === "Chờ Staff/Admin giao tiền mặt và xác nhận đã giao tiền"
+                  ? localize("Chờ nhân viên giao tiền mặt và xác nhận đã giao.", "Waiting for staff to hand over the cash and confirm.")
+                  : refund.message || localize("Chờ giao tiền mặt và xác nhận phiếu nhận.", "Awaiting cash handover and receipt confirmation.")}
             </p>
           </div>
           <strong className="shrink-0 text-lg tabular-nums text-amber-800">{formatVND(refund.amount || 0)}</strong>

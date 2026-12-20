@@ -956,6 +956,14 @@ test("Desk R18 do not select a pending cash claim just because it belongs to thi
     await expect(button).toHaveCount(0);
     expect((await pending()).map(r=>r.amount).sort((a,b)=>a-b)).toEqual([1,100000]);
     expect(await page.locator("#dashboard-confirm-title").count()).toBe(0);
+    const sheet = page.getByTestId("checkout-modal");
+    await expect(sheet.getByText(/^Nguồn thu ·/)).toHaveCount(2);
+    await expect(sheet).not.toContainText("Staff/Admin");
+    const history = sheet.locator("details").filter({hasText:"Lịch sử và nguồn tiền"});
+    await history.locator("summary").click();
+    await expect(history).toContainText("Tiền mặt");
+    await expect(history).toContainText("Chuyển khoản");
+    await expect(history).not.toContainText(/· (SUCCESS|CASH|SEPAY|REFUND_PENDING) ·/);
   } finally {
     await end((await desk(request,user.username,user.password)).token);
   }
@@ -1167,6 +1175,7 @@ test("Desk R01 consent applies to the selected receipt only", async ({request, p
     await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
     await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
     const card = page.getByTestId("checkout-modal").getByText(/CASH/).first().locator("..");
+    await expect(card).toContainText("· Tiền mặt");
     await card.getByRole("button", {name:"Chuyển vào tiền chung"}).click();
     await expect(card.getByRole("button", {name:/Khách đồng ý chuyển/})).toContainText("100.000");
   } finally {
