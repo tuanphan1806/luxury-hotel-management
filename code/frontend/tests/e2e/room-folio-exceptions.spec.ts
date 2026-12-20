@@ -1574,6 +1574,17 @@ test("NT4 WALK receipt, revoked mandate and next shift",async({request})=>{
   expect((await drawer(a,staff.id)).expectedCashAmount).toBe(120000);
   const proxy=await qaData<Cash>(await checkOwner(a,r,"QA AN","Khách QA 2",{receiverKey:"PROXY",mandate:"QA mandate A to B "+r.bookingId}));
   expect(proxy.verifiedReceiver).toBe("Khách QA 2");
+  const at=await status(staff.api,proxy,screen);
+  expect(at.cashDrawer).toBe(staff.id);
+  const claim={version:proxy.refundVersion,screen};
+  for (const expectedDrawer of [undefined,0,staff.id+1]) {
+    await blocked(await staff.api.post(op(r)+"begin-cash",{...claim,expectedDrawer}),/Ca thu ngân đã thay đổi/);
+  }
+  expect((await staff.api.post(op(r)+"begin-cash",{version:claim.version,expectedDrawer:at.cashDrawer})).status()).toBe(400);
+  const untouched=await status(staff.api,proxy,screen);
+  expect(untouched.cashClaimedBy).toBeFalsy();
+  expect(untouched.refundVersion).toBe(proxy.refundVersion);
+  expect((await drawer(a,staff.id)).cashRefundAmount).toBe(0);
   const held=await qaData<Cash>(await start(staff.api,proxy,screen));snapshot("PROXY",held);
   expect(held.mayHandOver).toBe(true);
   const revoked=await qaData<Cash>(await checkOwner(a,held,"QA AN","Khách QA 2",{revoke:true,reason:"QA payer withdrew mandate"}));
@@ -1585,10 +1596,18 @@ test("NT4 WALK receipt, revoked mandate and next shift",async({request})=>{
   const back=await qaData<Cash>(await checkOwner(a,revoked,"QA AN","QA AN",{verifiedUnpaid:true,reason:stopped.reason}));
   const next=randomUUID();
   const paused=await qaData<Cash>(await start(staff.api,back,next,stopped));
+  snapshot("ROTATE",paused);
+  expect(paused).toMatchObject({cashDrawer:staff.id,screenOwner:true,mayHandOver:false});
+  expect((await status(staff.api,paused,screen)).screenOwner).toBe(false);
   const ready=await awaitPermit(staff.api,paused,next);
   expect(ready).toMatchObject({verifiedReceiver:"QA AN",cashAfter:0,availableCash:120000});
+  snapshot("READY",ready);
+  await blocked(await pay(staff.api,ready,screen),/màn hình|quyền|đối soát/i);
+  expect((await drawer(a,staff.id)).cashRefundAmount).toBe(0);
   const done=await qaData<Cash>(await pay(staff.api,ready,next));snapshot("A",done);
   expect(done).toMatchObject({actualRefundAmount:120000,verifiedReceiver:"QA AN"});
+  expect(await drawer(a,staff.id)).toMatchObject({cashRefundAmount:120000,expectedCashAmount:0});
+  console.log("WALK NET",r.bookingId,400000,120000,280000,staff.id);
   await staff.close();
   expect(await c.read()).toMatchObject({net:280000,surplus:0,blocked:false});
   const second=await ntStaff(request,a);
