@@ -25,6 +25,7 @@ public class CheckoutReconciliationResponse {
     private Long reservedRefundAmount;
     private Long uncoveredRefundAmount;
     private Long outstandingAmount;
+    private Long privateSurplus;
     private Long deltaAmount;
     private PricingAlgorithmVersion pricingVersion;
     private Long plannedRoomCharge;

@@ -197,6 +197,7 @@ interface FinalPayment {
   postCommitmentRoomIncrease?: number;
   paidAmount: number;
   remainingAmount: number;
+  privateSurplus?: number;
   lateCheckoutFee?: number;
   refundableAmount?: number;
   earlyCheckoutAdjustment?: number;
@@ -279,6 +280,7 @@ interface CheckoutReconciliationApi {
   reservedRefundAmount: number;
   uncoveredRefundAmount: number;
   outstandingAmount: number;
+  privateSurplus?: number;
   deltaAmount: number;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
   plannedRoomCharge?: number;
@@ -859,7 +861,7 @@ export default function ReservationsManagement() {
   const [isWalkInAddOnLoading, setIsWalkInAddOnLoading] = useState(false);
   const [walkInAddOnError, setWalkInAddOnError] = useState("");
   const [isRefundFeeOpen, setIsRefundFeeOpen] = useState(false);
-  const [privateSurplus, setPrivateSurplus] = useState(0);
+
   const [refundAdditionalFee, setRefundAdditionalFee] = useState("0");
   const [refundFeeReasonCode, setRefundFeeReasonCode] = useState("LATE_SERVICE_CHARGE");
   const [refundFeeReason, setRefundFeeReason] = useState("");
@@ -1945,6 +1947,7 @@ export default function ReservationsManagement() {
           reconciliation.postCommitmentRoomIncrease || 0,
         paidAmount: reconciliation.acceptedAmount,
         remainingAmount: reconciliation.outstandingAmount,
+        privateSurplus: reconciliation.privateSurplus,
         lateCheckoutFee: lateFee,
         earlyCheckoutAdjustment: earlyAdjustment,
         checkoutAdditionalFee: additionalFee,
@@ -2123,8 +2126,7 @@ export default function ReservationsManagement() {
     }
   };
 
-  const openCheckoutAdditionalFee = (privateCredit = 0) => {
-    setPrivateSurplus(privateCredit);
+  const openCheckoutAdditionalFee = () => {
     setRefundAdditionalFee(String(finalPayment?.checkoutAdditionalFee || 0));
     setRefundFeeReasonCode("LATE_SERVICE_CHARGE");
     setRefundFeeReason("");
@@ -4347,6 +4349,7 @@ export default function ReservationsManagement() {
               {(() => {
                 const nextTotal = finalPayment.totalAmount - (finalPayment.checkoutAdditionalFee || 0) + Number(refundAdditionalFee || 0);
                 const difference = finalPayment.paidAmount - nextTotal;
+                const privateSurplus = finalPayment.privateSurplus ?? 0;
                 const due = Math.max(0, privateSurplus - difference);
                 const surplus = Math.max(privateSurplus, difference);
                 return <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#F1F0EA] p-4">

@@ -880,6 +880,27 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R19 fee preview stays current when the other desk shares credit", async ({request,page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 1000000);
+  const c = counter(d);
+  const own = await c.pay(await c.read(), 0, "CASH", 1200000);
+  await c.pay(await c.read(), 1, "CASH", 800000);
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+  await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+  await page.getByTestId("checkout-modal").getByRole("button", {name:"Thêm phụ phí", exact:true}).click();
+  await page.locator('[aria-describedby="refund-fee-help"]').fill("50000");
+  const preview = page.getByText("Kết quả dự kiến", {exact:true}).locator("..");
+  const v = await c.read();
+  const updated = page.waitForResponse(r => r.url().endsWith("/checkout-reconciliation"));
+  await c.send(v, 0, "TRANSFER", {paymentId:own.transactionId, amount:200000, payerId:v.rooms[0].guests[0].id,
+    confirmed:true, transferConsent:"FINAL_SETTLER"});
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await updated;
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(preview).toContainText("Thu thêm 50.000");
+  expect(await preview.innerText()).not.toMatch(/200.000/);
+});
+
 test("Desk R18 do not select a pending cash claim just because it belongs to this booking", async ({request,page}) => {
   const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
   const c = counter(d);

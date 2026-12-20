@@ -36,7 +36,7 @@ type View = {
 };
 type Props = {
   id: number; start?: {slot:number; purpose?:number; depart?:"GROUP"|"SEPARATE"}; matched: boolean; busy: boolean; priceDetails: () => void;
-  editFee: (privateSurplus:number) => void; legacy: () => void; refresh: () => void;
+  editFee: () => void; legacy: () => void; refresh: () => void;
   completed: () => void; claim: (id: string) => ReactNode; escalate: () => void;
 };
 const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 py-2 text-sm font-bold hover:border-[#80632F] disabled:opacity-50";
@@ -315,7 +315,7 @@ export default function StayCheckout(props: Props) {
           defaultValue={current.services.find(x=>x.orderId===s.id)?.quantity??0}/></label>)}
       <label className="block">{t("Phụ phí từ đơn","Fee from the order")} · {(t("Tối đa","Up to")+" ")}{money(current.fee+view.remainingFee)}
         <input className={field} type="number" inputMode="numeric" min="0" max={current.fee+view.remainingFee} name="fee" defaultValue={current.fee}/></label>
-      <button type="button" className={button} onClick={()=>props.editFee(view.surplus-view.groupSurplus)}>{t("Thêm / sửa phụ phí","Add / edit fee")}</button>
+      <button type="button" className={button} onClick={props.editFee}>{t("Thêm / sửa phụ phí","Add / edit fee")}</button>
       <button className={button} type="submit" disabled={stop}>{t("Xác nhận phân bổ","Assign to room")}</button>
     </form>
   </details>;
@@ -459,7 +459,7 @@ export default function StayCheckout(props: Props) {
     <div className="flex flex-wrap gap-2 border-t pt-3">
       <button className={button} type="button" disabled={busy} onClick={()=>void retry()}>{t("Đối soát lại","Refresh")}</button>
       <button className={button} type="button" onClick={props.priceDetails}>{t("Xem cách tính","View calculation")}</button>
-      <button className={button} type="button" onClick={()=>props.editFee(view.surplus-view.groupSurplus)}>{t("Thêm phụ phí","Add fee")}</button>
+      <button className={button} type="button" onClick={props.editFee}>{t("Thêm phụ phí","Add fee")}</button>
       <button className={button} type="button" onClick={props.escalate}>{t("Báo quản trị viên","Request review")}</button>
       {whole && <button className={primary} type="button" disabled={busy||!ready||!props.matched||review||!!error}
         onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}

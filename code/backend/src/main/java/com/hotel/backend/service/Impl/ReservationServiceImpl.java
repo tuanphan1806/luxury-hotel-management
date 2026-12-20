@@ -3214,6 +3214,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .reservedRefundAmount(reservedRefundAmount)
                 .uncoveredRefundAmount(uncoveredRefundAmount)
                 .outstandingAmount(outstandingAmount)
+                .privateSurplus(scoped == null ? 0L : scoped.surplus() - scoped.groupSurplus())
                 .deltaAmount(deltaAmount)
                 .pricingVersion(projected.pricingVersion())
                 .plannedRoomCharge(projected.plannedRoomCharge())
