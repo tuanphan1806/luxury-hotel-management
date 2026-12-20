@@ -335,11 +335,13 @@ export default function StayCheckout(props: Props) {
       {view.blocked && <p>{t("Đang chờ thu, hoàn hoặc đối soát. Kiểm tra lịch sử trước khi tiếp tục.","Payment, refund or reconciliation pending. Check history.")}</p>}
       {whole && <>
         {row(t("Chi phí chưa lập hóa đơn","Unbilled charges"),view.total)}
-        {row(t("Tiền đã thu","Gross receipts"),view.gross)}
+        {row(t("Tiền đã thu","Accepted receipts"),view.sources.reduce((sum,p)=>sum+p.accepted,0))}
+        {view.sources.some(p=>p.received!==p.accepted) && row(t("Thực nhận trước hoàn","Received before refunds"),view.gross)}
         {row(t("Đã hoàn","Refunded"),view.refunded)}
         {row(t("Thu ròng thực tế","Net received"),view.net)}
         {row(t("Tiền được trừ lần này","Credit applied now"),Math.max(0,view.applicable-view.surplus))}
-        {row(t("Chênh lệch ròng","Net difference"),view.difference)}
+        {row(view.difference<0?t("Chênh lệch ròng · Thu dư","Net difference · Credit")
+          :t("Chênh lệch ròng","Net difference"),Math.abs(view.difference))}
       </>}
       {row(t("Chung còn có thể sử dụng","Shared credit available"),view.free)}
       {view.held>0 && row(t("Giữ tạm cho QR","Temporary QR hold"),view.held)}
@@ -351,7 +353,11 @@ export default function StayCheckout(props: Props) {
       {row(t("Thực nhận","Received"),p.received)}
       {row(t("Đã áp dụng","Accepted"),p.accepted)}
       {!!p.unmatched && matchedAmounts(p)}
-      {!!p.unmatched && row(t("Ngoài lệnh","Unmatched"),p.unmatched)}
+      {!!p.unmatched && <>
+        {row(t("Ngoài lệnh","Unmatched"),p.unmatched)}
+        <p>{t("Chưa thu lại khoản đang đối soát. Kiểm tra giao dịch và hồ sơ hoàn.",
+          "Do not collect again. Check the payment and refund status.")}</p>
+      </>
       {p.status==="PENDING" && !view.legacy && <button type="button" disabled={busy} className={button} onClick={()=>openQr(p.paymentId)}>
         {t("Mở lại QR hoặc kiểm tra để hủy","Reopen QR or review cancellation")}</button>}
     </div>)}
@@ -467,7 +473,7 @@ export default function StayCheckout(props: Props) {
         <label className="mt-2 block text-sm">{t("Người nộp theo hồ sơ","Payer on record")}
           <select className={field} value={picked??""} onChange={e=>setPayer(Number(e.target.value))}>
             <option value="">{t("Chọn người nộp","Select payer")}</option>
-            {people.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
+            {view.rooms.flatMap(r=>r.guests.map(g=><option key={g.id} value={g.id}>{g.name} · {roomName(r)} · #{g.id}</option>))}
           </select>
         </label>
         {creditField || (current && row(t("Tiền chung đang chọn","Selected credit"),amount))}

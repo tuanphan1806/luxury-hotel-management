@@ -807,6 +807,9 @@ for(const index of [0,-1]){
         const panel = sheet.locator("b").filter({ hasText: "Đã nhận tiền · Chờ đối soát" }).locator("..");
         const checkSplit = async () => {
           await expect(panel).toBeVisible();
+          const acceptedTotal = sheet.getByText("Tiền đã thu", {exact:true}).locator("..").locator("strong");
+          expect((await acceptedTotal.innerText()).replace(/\D/g, "")).toBe(String(accepted));
+          await expect(panel.getByText(/Chưa thu lại/)).toBeVisible();
           for (const [label, value] of [
             ["Thực nhận", incoming], ["Đã áp dụng", accepted], ["Cấn chi phí", 900000],
             ["Dư hợp lệ", code === "Q6" ? 100000 : 0], ["Ngoài lệnh", outside],
