@@ -69,7 +69,7 @@ public class StaySettlementService {
                        List<StaySources.Claim> claims, Map<String, Long> refundable, List<RoomFolio.ServiceLine> services,
                        long remainingFee, Set<String> settlerSources, Person finalSettler, boolean disputed) {}
     private record State(View view, StaySources money, StayRefundRights rights, List<ReservationRoom> all,
-                         Map<Long,RoomDepartureService.Charge> charges) {
+                         Map<Long,RoomDepartureService.Charge> charges, LocalDateTime valuedAt) {
         Line line(long id) {
             return view.rooms().stream().filter(l -> l.slotId() == id).findFirst().orElseThrow(StaySettlementService::stale);
         }
@@ -117,8 +117,9 @@ public class StaySettlementService {
         if (all.size() < 2) throw invalid("Đơn một căn dùng đối soát toàn đơn.");
         var active = all.stream().filter(s -> s.getStatus() == AssignStatus.CHECKED_IN).toList();
         var people = guests.findAllByReservationId(id).stream().sorted(Comparator.comparing(Guest::getId)).toList();
+        var valuedAt = r.getActualCheckOut() == null ? LocalDateTime.now() : r.getActualCheckOut();
         var prices = departures.tariff(r, active, people.stream().filter(g -> g.getCheckedOutAt() == null).toList(),
-                r.getActualCheckOut() == null ? LocalDateTime.now() : r.getActualCheckOut());
+                valuedAt);
         var charges = new HashMap<Long, RoomDepartureService.Charge>();
         for (var charge : prices.charges()) charges.put(charge.slot().getId(), charge);
         Map<Long,Long> costs = new HashMap<>(), services = new HashMap<>();
@@ -207,7 +208,7 @@ public class StaySettlementService {
                 legacy || money.groupBlocked || !money.blocked.isEmpty(), legacy, lines, money.sources, money.claims,
                 unused(money.free, Math.min(free, balance.groupSurplus())), options.services(), options.remainingFee() - fees,
                 rights.assigned(), verified == null ? null : new Person(verified.guestId(), verified.name()), rights.disputed(lines));
-        return new State(view, money, rights, all, charges);
+        return new State(view, money, rights, all, charges, valuedAt);
     }
 
     // Charges consume receipts in their existing order. Resolve the beneficiary only for the unused part.
@@ -336,7 +337,7 @@ public class StaySettlementService {
                         var fixed = new StayTerms.Price(price.room().longValueExact(), price.extra().longValueExact(),
                                 price.includedLate().longValueExact(), price.guests(), price.extras(), operator.getId());
                         slot.setSettlementTerms(new StayTerms(before, previous.services(), previous.fee(),
-                                LocalDateTime.now().toString(), null, previous.transfers(), fixed));
+                                state.valuedAt().toString(), null, previous.transfers(), fixed));
                     }
                     case TRANSFER -> {
                         if (!Boolean.TRUE.equals(c.confirmed()) || c.amount() == null || c.payerId() == null
