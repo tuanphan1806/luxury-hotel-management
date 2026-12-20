@@ -880,6 +880,20 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R09 on-time late notice keeps an independent room payment", async ({request}) => {
+  test.setTimeout(140_000);
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const r = await c.pay(await c.read(), 0, "SEPAY", 900000);
+  const qr = await d.api.read<BankPayment>("/api/payments/" + r.transactionId);
+  const paidAt = sePayTransactionDate();
+  await expect.poll(async () => (await d.api.read<{status:string}>("/api/payments/" + r.transactionId)).status,
+    {timeout:110_000, intervals:[3000]}).toBe("CANCELLED");
+  await c.pay(await c.read(), 1, "CASH", 900000);
+  await settleThroughSignedWebhook(request, qr, 671, 900000, paidAt);
+  expect(await c.read()).toMatchObject({due:0,blocked:false,rooms:[{paid:900000},{paid:900000}]});
+});
+
 test("Desk R11 do not carry a tender across a shift change", async ({request, page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const name = (await counter(d).read()).rooms[0].name;

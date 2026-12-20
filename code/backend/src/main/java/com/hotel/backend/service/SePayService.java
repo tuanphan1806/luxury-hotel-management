@@ -1340,9 +1340,20 @@ public class SePayService {
         Long reservationId = transaction.getReservation().getId();
         Long openFolio = folioCollections.findByReservationIdAndClosedAtIsNull(reservationId)
                 .map(com.hotel.backend.entity.RoomFolioCollection::getId).orElse(null);
-        return java.util.Objects.equals(openFolio, transaction.getRoomFolioCollectionId())
-                && !transactionRepository.hasOtherSettlementSince(reservationId, PaymentPurpose.FINAL_PAYMENT,
+        if (!java.util.Objects.equals(openFolio, transaction.getRoomFolioCollectionId())) return false;
+        var tender = transaction.getStayTender();
+        if (tender == null || tender.slotId() == null) {
+            return !transactionRepository.hasOtherSettlementSince(reservationId, PaymentPurpose.FINAL_PAYMENT,
                     transaction.getId(), transaction.getCreatedAt());
+        }
+        // Only another explicitly scoped room is independent. A whole-stay receipt or
+        // new attempt for this room supersedes the QR. acceptInstruction rechecks holds.
+        return transactionRepository.findByReservationId(reservationId).stream()
+                .filter(other -> other.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                        && !transaction.getId().equals(other.getId())
+                        && (other.getCreatedAt() == null || !other.getCreatedAt().isBefore(transaction.getCreatedAt())))
+                .noneMatch(other -> other.getStayTender() == null || other.getStayTender().slotId() == null
+                        || tender.slotId().equals(other.getStayTender().slotId()));
     }
 
     private boolean canAcceptSuccessfulPayment(
