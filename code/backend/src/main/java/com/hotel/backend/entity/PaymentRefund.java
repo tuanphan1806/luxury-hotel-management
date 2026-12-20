@@ -54,7 +54,10 @@ public class PaymentRefund {
 
     /** Only the cash desk may resolve an outstanding handover, even after cancellation. */
     public boolean hasCashResponsibility() {
-        return requiresCashClaim() && (cashClaimUserId != null || cashClaimShiftId != null || cashReportedAt != null);
+        // V47.1 could only identify a drawer by the historical login. No account was
+        // authorized in that case. Keep the existing admin verification path for it.
+        return requiresCashClaim() && (cashClaimUserId != null || cashReportedAt != null
+                || cashScreenHash != null || cashSource != null);
     }
 
     private Instant noPayoutVerifiedAt;

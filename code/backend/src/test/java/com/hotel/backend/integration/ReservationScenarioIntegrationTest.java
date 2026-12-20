@@ -1618,6 +1618,35 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
+    void legacyCancellationWithDrawerOnlyKeepsVerifiedRecoveryWithoutInferringOwner() {
+        // V47.1 identified an open drawer by the old login. It did not identify a cashier.
+        var refund = heldCancellation();
+        refund.setCashClaimUserId(null);
+        refund.setCashScreenHash(null);
+        refund.setCashSource(null);
+        reloadPersistenceContext();
+        var old = paymentRefundRepository.findById(refund.getId()).orElseThrow();
+        assertNotNull(old.getCashClaimShiftId());
+        assertNull(old.getCashClaimUserId());
+        var view = paymentRefundService.cashStatus(old.getId(), UUID.randomUUID().toString(), userRepository.save(admin()));
+        assertFalse(view.isCashReleaseAllowed());
+        assertFalse(view.isMayHandOver());
+        assertTrue(com.hotel.backend.dto.response.ReservationRefundResponse.from(old).isNeedsPayoutReview());
+        var booking = old.getReservation();
+        recovery.verifyNoPayout(booking.getId(), old.getId(), "Quầy và khách xác minh chưa giao, không còn lệnh", "admin");
+        assertEquals(RefundStatus.FAILED, old.getStatus());
+        assertNotNull(old.getNoPayoutVerifiedAt());
+        assertNull(old.getCashClaimShiftId());
+        recovery.resumeVerifiedPayout(booking.getId(), old.getId(), "Còn nghĩa vụ theo chứng từ");
+        assertEquals(RefundStatus.REQUESTED, old.getStatus());
+        assertNull(old.getCashClaimUserId());
+        assertNull(old.getPayoutStartedAt());
+        assertEquals(0, old.disbursedAmount());
+        assertEquals(ReservationStatus.CANCELLED, booking.getStatus());
+        assertEquals(1, paymentRefundRepository.findByReservationId(booking.getId()).size());
+    }
+
+    @Test
     void heldCancellationCannotBeDroppedByGenericVerification() {
         var refund = heldCancellation();
         var holder = refund.getCashClaimUserId();
