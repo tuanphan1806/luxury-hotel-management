@@ -1272,6 +1272,40 @@ test("Desk R32 identify the original payer on a private cash handover", async ({
   await expect(dialog).toContainText("#" + payer.id);
   await expect(dialog).not.toContainText("Người nhận đã xác minh");
   const confirm = dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true});
+  const back = dialog.getByRole("button", {name:"Quay lại", exact:true});
+  for (const [width, height] of [[1440,900],[768,900],[390,844],[390,320],[568,320],[320,360]]) {
+    await page.setViewportSize({width,height});
+    await dialog.evaluate(el => el.scrollTop = 0);
+    await expect(dialog.getByRole("heading")).toBeInViewport();
+    const layout = await dialog.evaluate(el => ({
+      scroll: el.scrollHeight > el.clientHeight,
+      overflow: getComputedStyle(el).overflowY,
+      extra: el.scrollWidth - el.clientWidth,
+    }));
+    expect(layout.extra).toBeLessThanOrEqual(1);
+    if (layout.scroll) {
+      expect(["auto", "scroll"]).toContain(layout.overflow);
+      await dialog.hover();
+      await page.mouse.wheel(0, 800);
+    }
+    await expect(back).toBeInViewport({ratio:0.95});
+    await expect(confirm).toBeInViewport({ratio:0.95});
+    await test.info().attach("R31-" + width + "x" + height, {
+      body: await dialog.screenshot({animations:"disabled"}), contentType:"image/png"
+    });
+  }
+  await back.focus();
+  await page.keyboard.press("Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(back).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(checkout).toBeVisible();
+  expect(await c.read()).toMatchObject({gross:1000000, net:1000000, blocked:true});
+  await page.setViewportSize({width:390,height:844});
+  await checkout.getByRole("button", {name:"Tiếp tục xử lý", exact:true}).click();
+  await expect(dialog).toContainText(payer.name);
   await confirm.click();
   await expect.poll(async () => (await c.read()).blocked).toBe(false);
   expect(await c.read()).toMatchObject({net:900000, due:900000, surplus:0});

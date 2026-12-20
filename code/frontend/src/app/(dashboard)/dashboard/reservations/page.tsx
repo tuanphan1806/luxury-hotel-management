@@ -3706,7 +3706,7 @@ export default function ReservationsManagement() {
         labelledBy="dashboard-confirm-title"
         describedBy="dashboard-confirm-description"
         busy={isActionLoading}
-        panelClassName="max-w-md"
+        panelClassName="max-w-md overflow-y-auto!"
         testId="dashboard-confirm-modal"
       >
         {confirmAction && (() => {
@@ -3730,7 +3730,7 @@ export default function ReservationsManagement() {
                   : { eyebrow: localize("Yêu cầu hủy", "Cancellation request"), title: localize("Hủy không hoàn tiền?", "Cancel without refund?"), description: localize(`Đơn ${reservation?.reservationCode} sẽ bị hủy và số tiền đã trả được ghi nhận theo chính sách không hoàn.`, `Reservation ${reservation?.reservationCode} will be cancelled without creating a refund.`), action: localize("Hủy không hoàn", "Cancel without refund"), tone: "bg-rose-700 hover:bg-rose-800" };
           return (
             <>
-              <header className="border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-5 py-4 sm:px-6"><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#80632F]">{copy.eyebrow}</p><h2 id="dashboard-confirm-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{copy.title}</h2></header>
+              <header className="border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-5 py-4 sm:px-6"><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#80632F]">{copy.eyebrow}</p><h2 id="dashboard-confirm-title" tabIndex={-1} data-modal-autofocus className="mt-1 text-xl font-bold text-[#0F2A43]">{copy.title}</h2></header>
               <div className="space-y-3 px-5 py-5 sm:px-6">
                 {refund && <p className="break-words text-sm font-semibold text-[#0F2A43]">{[refund.reservationCode, refund.refundCode || refund.refundId, formatVND(refund.amount)].filter(Boolean).join(" · ")}</p>}
                 <p id="dashboard-confirm-description" className="text-sm leading-6 text-[#66727C]">{copy.description}</p>
