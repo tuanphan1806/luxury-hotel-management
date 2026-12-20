@@ -1350,3 +1350,34 @@ test("R36 explain disputed transfer and remaining credit",async({request,page})=
   await expect(sheet.getByLabel("Sử dụng tiền đã thu")).toHaveCount(0);
   expect((await c.read()).gross).toBe(0);
 });
+
+test("R37 second partial cash payment has a receipt-specific message",async({request,page})=>{
+  const d=await folioStay(request,"QA Amount",1,2,0,900000);
+  const c=counter(d);
+  const first=await c.read();
+  const room=first.rooms[0];
+  await c.pay(first,0,"CASH",450000);
+  const user=await createShiftStaff(request,d.api.token);
+  const staff=await desk(request,user.username,user.password);
+  const end=await openStaffShift(request,d.api.token,staff.token);
+  await openDesk(page,"/dashboard/reservations?reservationCode="+d.stay.reservationCode,user);
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  const sheet=page.getByTestId("checkout-modal");
+  await sheet.getByRole("tab",{name:"Theo căn"}).click();
+  await sheet.getByRole("button",{name:"Xem căn "+room.name,exact:true}).click();
+  await sheet.getByRole("button",{name:"Thu tiền mặt",exact:true}).click();
+  const dialog=page.getByTestId("whole-stay-tender");
+  await dialog.getByLabel("Số tiền muốn thu").fill("427531");
+  await dialog.getByRole("button",{name:/Xác nhận đã thu 427.531/}).click();
+  await expect(dialog).toBeHidden();
+  const notice=sheet.locator('[role="status"]').filter({hasText:/Khách vẫn đang ở/}).first();
+  await expect(notice).toBeVisible();
+  expect(await sheet.evaluate(el=>el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(sheet.getByText(/Còn thiếu 22.469/).first()).toBeVisible();
+  expect(await c.read()).toMatchObject({net:877531,rooms:[{paid:877531,due:22469},{}]});
+  expect((await d.options()).occupied).toHaveLength(2);
+  await end((await desk(request,user.username,user.password)).token);
+  expect.soft(await notice.innerText()).toContain("427.531");
+  await expect(notice).toContainText("Căn "+room.name);
+});

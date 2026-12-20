@@ -149,12 +149,23 @@ export default function StayCheckout(props: Props) {
       if(kind==="SEPAY" && reply.data.transactionId){openQr(reply.data.transactionId); return;}
       // Keep this response authoritative while the tender dialog unmounts.
       // Changing tabs or closing a dialog must not invalidate a committed read.
-      await load();
+      const updated=await load();
       setTender(undefined); setDecision(undefined); setCredit(undefined); setReview(false);
       if(kind==="SEPARATE" || kind==="GROUP") select(-1);
       refresh();
-      setNotice(kind==="CASH"?t("Đã ghi nhận tiền mặt. Khách vẫn đang ở.","Cash recorded. Stay remains open.")
-        :kind==="TRANSFER"?t("Đã chuyển vào tiền chung.","Transferred to the group.")
+      if(kind==="CASH"){
+        const receipt=updated?.sources.find(p=>p.paymentId===reply.data.transactionId && p.method==="CASH");
+        if(!receipt || !receipt.received || receipt.slotId && !receipt.originalRoom){
+          setReview(true);
+          setError(t("Kiểm tra biên nhận trong lịch sử trước khi thu tiếp.","Check the receipt in history before collecting again."));
+          return;
+        }
+        const target=receipt.slotId ? t("Căn ","Room ")+receipt.originalRoom : t("Toàn đơn","Whole stay");
+        setNotice(target+" · "+t("Đã thu tiền mặt ","Cash received ")+money(receipt.received)
+          +t(". Khách vẫn đang ở.",". Stay remains open."));
+        return;
+      }
+      setNotice(kind==="TRANSFER"?t("Đã chuyển vào tiền chung.","Transferred to the group.")
         :kind==="REFUND"?t("Đã tạo hồ sơ hoàn, chưa xác nhận chi.","Refund opened. Payment not confirmed.")
         :t("Đã cập nhật phiếu.","Statement updated."));
     } catch(e) {
