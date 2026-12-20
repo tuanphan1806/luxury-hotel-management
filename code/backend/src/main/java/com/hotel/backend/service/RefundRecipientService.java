@@ -203,6 +203,7 @@ public class RefundRecipientService {
                     Map.of("recipientContactPaused", true), Map.of("recipientContactPaused", false),
                     Map.of("refundCode", refund.getRefundCode(), "reason", "Đã nhận thông tin tài khoản."), null, null);
         }
+        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().invalidate());
         refund.setRecipient(recipient);
         refund.setRecipientCorrectionRequestedAt(null);
         refund.setStatus(RefundStatus.REQUESTED);
@@ -259,6 +260,7 @@ public class RefundRecipientService {
     }
 
     boolean canEditRecipient(PaymentRefund refund) {
+        if (PayoutAuthority.required(refund) && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode())) return false;
         if (!EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) || refund.isRecipientLocked()) return false;
         boolean checkBankDebit = refund.isWaitingForRecipientCorrection()
                 || (refund.getCancellationId() != null && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO);

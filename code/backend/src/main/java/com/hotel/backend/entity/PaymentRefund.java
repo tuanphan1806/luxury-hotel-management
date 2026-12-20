@@ -193,6 +193,10 @@ public class PaymentRefund {
     @Column(name = "refund_detail_json", columnDefinition = "jsonb")
     private JsonNode refundDetailJson;
 
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "payout_evidence", columnDefinition = "jsonb")
+    private PayoutEvidence payoutEvidence;
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;

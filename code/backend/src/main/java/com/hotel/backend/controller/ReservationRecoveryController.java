@@ -148,4 +148,10 @@ public class ReservationRecoveryController {
             @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
         return refunds.beginCashPayout(refundId, body.version(), user);
     }
+
+    @PostMapping("/refunds/{refundId}/verify-payout")
+    public com.hotel.backend.dto.response.PaymentRefundResponse verifyPayout(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.VerifyPayoutRequest body, @AuthenticationPrincipal User user) {
+        return refunds.verifyPayout(refundId, body, user);
+    }
 }

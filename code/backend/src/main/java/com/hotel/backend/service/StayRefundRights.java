@@ -117,7 +117,7 @@ final class StayRefundRights {
         }
     }
 
-    private static String canonical(String name) {
+    static String canonical(String name) {
         if (name == null) return "";
         return Normalizer.normalize(name, Normalizer.Form.NFD).replaceAll("\\p{M}", "")
                 .toUpperCase(Locale.ROOT).replace('Đ', 'D').trim().replaceAll("\\s+", " ");

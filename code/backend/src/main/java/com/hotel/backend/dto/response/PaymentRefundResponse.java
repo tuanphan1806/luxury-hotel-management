@@ -17,6 +17,12 @@ import java.time.LocalDateTime;
 @Builder
 public class PaymentRefundResponse {
     private String refundId;
+    private boolean verificationRequired;
+    private String verifiedReceiver;
+    private String verifiedReceiverKey;
+    private String receiptPayer;
+    private String receiptPayerKey;
+    private boolean collectedByProxy;
     private Long refundVersion;
     private boolean cashStartRequired;
     private String cashClaimedBy;

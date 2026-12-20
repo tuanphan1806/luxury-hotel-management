@@ -15,6 +15,14 @@ public class ManualRefundDetailsResponse {
             Instant nextAttemptAt, Instant resendAvailableAt, boolean canResendNow, boolean acceptanceUncertain) {}
 
     private String refundId;
+    private String transactionId;
+    private Instant validUntil;
+    private boolean verificationRequired;
+    private String verifiedReceiver;
+    private String verifiedReceiverKey;
+    private String receiptPayer;
+    private String receiptPayerKey;
+    private boolean collectedByProxy;
     private Long refundVersion;
     private Long reservationId;
     private String reservationCode;

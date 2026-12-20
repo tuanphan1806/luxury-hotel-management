@@ -24,7 +24,7 @@ final class StaySources {
                   long expected, long received, long accepted, long refunded, long transferred,
                   long unmatched, long available, long temporary) {}
     record Claim(String id, String paymentId, Long slotId, Long payerId, long amount, String status, String channel,
-                 Long recipientId, String recipientName) {}
+                 Long recipientId, String recipientName, String payerName, String verifiedReceiver, String cashSource) {}
 
     StaySources(RoomFolioPayments.Funding funding, List<ReservationRoom> rooms, List<PaymentRefund> refunds,
                 Map<Long, Long> costs, PaymentRefundService.CheckoutFunds ledger) {
@@ -73,7 +73,13 @@ final class StaySources {
                 claims.add(new Claim(claim.getId(), id, common ? null : slot, payer, amount,
                         claim.getStatus().name(), String.valueOf(claim.getChannel()),
                         StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientId").asLong() : null,
-                        StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientName").asText() : null));
+                        StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientName").asText() : null,
+                        payment.getCashOrigin() != null ? payment.getCashOrigin().name()
+                                : claim.getPayoutEvidence() != null ? claim.getPayoutEvidence().payer() : null,
+                        claim.getPayoutEvidence() != null && PayoutAuthority.valid(claim)
+                                ? claim.getPayoutEvidence().receiver() : null,
+                        claim.requiresCashClaim() && claim.getCashClaimUserId() != null
+                                ? claim.getCashClaimShiftId() == null ? "OFF_SHIFT" : "DRAWER" : null));
                 if (claim.getStatus() == RefundStatus.SUCCEEDED) {
                     completed += amount;
                     if (outside) excessReturned += amount;

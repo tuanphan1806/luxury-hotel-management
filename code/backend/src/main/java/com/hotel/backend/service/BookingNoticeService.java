@@ -73,6 +73,7 @@ public class BookingNoticeService {
         boolean needsEvidence = refund.isPayoutReconciliationRequired() || (refund.getPayoutStartedAt() != null && !ledger.ownsPayout(refund));
         if (needsEvidence && (note == null || note.isBlank()))
             throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy ghi kết quả kiểm tra giao dịch tại ngân hàng.");
+        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().invalidate());
         refund.setRecipientCorrectionRequestedAt(Instant.now());
         refund.setPayoutStartedAt(null);
         refund.setBankPayoutUserId(null);

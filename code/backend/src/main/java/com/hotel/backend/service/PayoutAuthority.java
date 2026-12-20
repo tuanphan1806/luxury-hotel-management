@@ -1,0 +1,98 @@
+package com.hotel.backend.service;
+
+import com.hotel.backend.constant.*;
+import com.hotel.backend.entity.*;
+import com.hotel.backend.dto.request.VerifyPayoutRequest;
+import com.hotel.backend.exception.*;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Eligibility is defined by the receipt, never by a room number or a booking contact. */
+final class PayoutAuthority {
+    private PayoutAuthority() {}
+
+    static boolean ordinary(PaymentRefund r) {
+        var p = r.getPaymentTransaction();
+        if (p == null || StayRefundRights.assigned(r)) return false;
+        if (p.getProvider() == PaymentProvider.CASH && p.getPurpose() == PaymentPurpose.WALK_IN)
+            return true;
+        return p.getProvider() == PaymentProvider.SEPAY && p.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                && (p.getStayTender() == null || p.getStayTender().slotId() == null)
+                && p.getRoomFolioCollectionId() == null
+                && (r.getSourceType() == RefundSourceType.CHECKOUT_OVERPAYMENT
+                    || r.getSourceType() == RefundSourceType.UNACCEPTED_PAYMENT
+                    || value(p.getReceivedAmount()) > value(p.getExpectedAmount())
+                       && value(p.getExpectedAmount()) > 0 && r.getSourceType() != RefundSourceType.ACCEPTED_ALLOCATION);
+    }
+
+    private static long value(Long amount) { return amount == null ? 0 : amount; }
+    static boolean required(PaymentRefund r) { return r.getPayoutEvidence() != null || ordinary(r); }
+    static boolean blank(String value) { return value == null || value.isBlank(); }
+
+    static boolean valid(PaymentRefund r) {
+        if (!required(r)) return true;
+        if (r.getStatus() == RefundStatus.SUCCEEDED && r.getPayoutEvidence() != null)
+            return !r.getPayoutEvidence().revoked(); // evidence at handover, never a new permission
+        var e = r.getPayoutEvidence();
+        var p = r.getPaymentTransaction();
+        if (e == null || e.revoked() || p == null || p.getReservation() == null
+                || !Objects.equals(e.booking(), p.getReservation().getId())
+                || (r.getReservation() != null && !Objects.equals(r.getReservation().getId(), e.booking()))
+                || !Objects.equals(r.getId(),e.refund()) || !Objects.equals(p.getId(),e.payment())
+                || !Objects.equals(r.getAmount(),e.amount()) || !r.getChannel().name().equals(e.channel())
+                || blank(e.basis()) || blank(e.payerKey()) || blank(e.receiverKey()) || blank(e.receiver())
+                || e.verifier() == null || e.verifiedAt() == null
+                || (e.expires() != null && !Instant.now().isBefore(e.expires()))
+                || (!Objects.equals(e.payerKey(),e.receiverKey()) && blank(e.mandate()))) return false;
+        if (p.getCashOrigin() != null && !Objects.equals(p.getCashOrigin().key(),e.payerKey())) return false;
+        if (e.receiverKey().equals(e.payerKey()) && !matches(e.payer(), e.receiver())) return false;
+        if (p.getCashOrigin() != null && !matches(p.getCashOrigin().name(), e.payer())) return false;
+        if (r.requiresCashClaim()) return e.account() == null;
+        var account = r.getRecipient();
+        return account != null && account.getPaymentRefund() != null && !blank(e.account())
+                && r.getId().equals(account.getPaymentRefund().getId())
+                && e.account().equals(account.getId()) && r.getRecipientCorrectionRequestedAt() == null
+                && account.getStatus() != RefundRecipientStatus.SUPERSEDED;
+    }
+
+    static void require(PaymentRefund r) {
+        if (!valid(r)) throw invalid("Chờ xác minh người nhận. Đối chiếu biên nhận gốc và quyền nhận trước khi giao.");
+    }
+
+    static AppException invalid(String message) { return new AppException(ErrorCode.INVALID_REQUEST, message); }
+
+    static PayoutEvidence verify(PaymentRefund r, VerifyPayoutRequest v, User actor, String ownerKey, String owner,
+                                 boolean mayDelegate, RefundDataCipher cipher) {
+        var p = r.getPaymentTransaction();
+        if (!v.verified() || blank(v.basis()) || v.basis().strip().length() < 4 || blank(v.receiver()) || blank(owner) || blank(ownerKey))
+            throw invalid("Đối chiếu người nộp và chứng từ trước khi xác minh.");
+        if (!ownerKey.equals(v.payerKey()) || !matches(owner,v.payer()))
+            throw invalid("Người nộp không khớp nguồn tiền.");
+        boolean proxy = !ownerKey.equals(v.receiverKey());
+        if (proxy && (!mayDelegate || blank(v.mandate()) || actor.getType() != UserType.ADMIN
+                || !"PROXY".equals(v.receiverKey())))
+            throw invalid("Chưa có căn cứ nhận thay từ đúng người có quyền.");
+        if (!proxy && (!matches(owner,v.receiver()) || !blank(v.mandate())))
+            throw invalid("Người nhận không khớp người có quyền.");
+        if (v.expires() != null && !v.expires().isAfter(Instant.now())) throw invalid("Căn cứ nhận tiền đã hết hạn.");
+        String accountId = null;
+        if (!r.requiresCashClaim()) {
+            var a = r.getRecipient();
+            var requested = v.account();
+            if (a == null || requested == null || !matches(v.receiver(),requested.getAccountHolderName())
+                    || !matches(v.receiver(),cipher.decrypt(a.getAccountHolderCiphertext()))
+                    || !a.getBankCode().equals(VietQrBankCatalog.canonicalCode(requested.getBankCode()))
+                    || !cipher.decrypt(a.getAccountNumberCiphertext()).equals(requested.getAccountNumber()))
+                throw invalid("Tài khoản hoặc chủ tài khoản không khớp chứng từ đã đối chiếu.");
+            accountId = a.getId();
+        }
+        return new PayoutEvidence(r.getId(), p.getId(), p.getReservation().getId(), r.getAmount(), r.getChannel().name(),
+                ownerKey, owner.strip(), proxy ? "proxy-" + UUID.randomUUID() : ownerKey, v.receiver().strip(),
+                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false);
+    }
+
+    private static boolean matches(String a,String b) {
+        return !blank(a) && !blank(b) && StayRefundRights.canonical(a).equals(StayRefundRights.canonical(b));
+    }
+}
