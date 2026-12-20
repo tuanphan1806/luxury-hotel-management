@@ -2297,6 +2297,10 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   const original=started.request().postDataJSON();
   expect(original.expectedDrawer).toBe(staff.id);
   await expect(initialBox).toContainText("Được phép giao tiền");
+  // Finish observing A on this screen before a fresh login replaces its session.
+  await initialBox.getByRole("button",{name:"Đóng",exact:true}).click();
+  await expect(initialBox).not.toBeVisible();
+  await counterPage.close();
   const sender=await desk(request,staff.user.username,staff.user.password);
   const held=await status(sender,r,original.screen);
   expect(held).toMatchObject({mayHandOver:true,cashDrawer:staff.id,mine:true});
@@ -2306,7 +2310,6 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   await blocked(await a.post(generic+"verify-unpaid",{reason:stopped.reason}),/phiếu giao tiền/);
   await blocked(await a.post(generic+"resume",{reason:stopped.reason}),/xác minh/);
   expect(cashTrace(r)).toEqual(before);
-  await initialBox.getByRole("button",{name:"Đóng",exact:true}).click();
   const review=(person:Desk,row:Cash,action:string,evidence:string)=>person.post(op(r)+"review-cash",
     {version:row.refundVersion,action,verified:true,evidence});
   const unknown=await qaData<Cash>(await review(sender,held,"REPORT","QA interruption, delivery not established"));
