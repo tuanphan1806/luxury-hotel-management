@@ -633,7 +633,8 @@ public class PaymentRefundService {
         // A stay proposal only authorizes the source and recipient on that statement.
         // After withdrawal the credit may have been consumed or reassigned.
         if (refund.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION
-                && refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
+                && (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")
+                    || refund.getReservation() != null && refund.getReservation().getStatus() == ReservationStatus.CHECKED_OUT)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Đề nghị hoàn đã hủy. Hãy đối soát lại nguồn tiền trên phiếu hiện tại.");
         }

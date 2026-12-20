@@ -880,6 +880,22 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R16 a withdrawn legacy proposal stays cancelled when its credit is consumed", async ({request}) => {
+  const d = await folioStay(request, "QA old", 1, 2, 1800000, 900000);
+  legacyTerms(d.stay.id, 2, 150000, 0, 0, 0);
+  const checkout = "/api/reservations/check-out/" + d.stay.id;
+  await qaData(await d.api.patch(checkout + "/refund", {refundChannel:"CASH_AT_COUNTER"}));
+  const pending = async () => (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
+  const claim = (await pending())[0];
+  expect(claim.amount).toBeGreaterThan(0);
+  await qaData(await d.api.patch(checkout + "/additional-fee", {additionalFee:claim.amount, reasonCode:"QA_FEE", reason:"QA phí chung"}));
+  const path = "/api/payments/refunds/" + claim.refundId;
+  await qaData(await d.api.patch(path + "/cancel", {reason:"QA chưa chi", recheckCheckout:true}));
+  await qaData(await d.api.patch(checkout, {}));
+  expect((await d.api.patch("/api/payments/refund/" + claim.refundId + "/retry", {})).ok()).toBe(false);
+  expect(await pending()).toHaveLength(0);
+});
+
 test("Desk R15 replacing one dong on a legacy group does not include accepted overpayment", async ({request}) => {
   const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
   const fee = (additionalFee:number) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
