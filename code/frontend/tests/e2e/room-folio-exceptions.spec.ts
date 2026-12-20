@@ -877,6 +877,32 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R11 do not carry a tender across a shift change", async ({request, page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const name = (await counter(d).read()).rooms[0].name;
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
+  await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+  const sheet = page.getByTestId("checkout-modal");
+  await sheet.getByRole("tab", {name:"Theo căn"}).click();
+  await sheet.getByRole("button", {name:"Xem căn " + name}).click();
+  await sheet.getByRole("button", {name:"Thu tiền mặt", exact:true}).click();
+  const modal = page.getByTestId("whole-stay-tender");
+  await modal.getByLabel("Số tiền muốn thu").fill("400000");
+  // Simulate only the result of the read after shift handover. No money request.
+  await page.route("**/room-departures/settlement*", async route => {
+    if (route.request().method() !== "GET") return route.abort();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.data.shiftId++;
+    await route.fulfill({response,json});
+  });
+  const refreshed = page.waitForResponse(r => r.url().includes("room-departures/settlement"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await refreshed;
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(modal.getByRole("button", {name:/Xác nhận đã thu/})).toBeDisabled();
+});
+
 test("Desk R10 fee preview retains private rights and separates debt", async ({request,page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 1000000);
   const c = counter(d);

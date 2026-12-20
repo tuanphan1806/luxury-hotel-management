@@ -83,6 +83,10 @@ export default function StayCheckout(props: Props) {
     return v;
   },[url]);
   const revision = view?.revision;
+  const operator = view?.operator;
+  const shift = view?.shiftId;
+  const refreshRef = useRef(refresh);
+  useEffect(()=>{refreshRef.current=refresh;},[refresh]);
   const current = view?.rooms.find(r=>r.slotId===(scope || purpose));
   const relevant = current?.revision ?? revision;
   useEffect(()=>{
@@ -92,7 +96,20 @@ export default function StayCheckout(props: Props) {
       try {
         const next = await load();
         if(!next || canceled) return;
-        const nextRevision = next.rooms.find(r=>r.slotId===(scope || purpose))?.revision ?? next.revision;
+        const nextRoom = next.rooms.find(r=>r.slotId===(scope || purpose));
+        const nextRevision = nextRoom?.revision ?? next.revision;
+        if (revision && next.revision!==revision) refreshRef.current();
+        if (operator && (operator!==next.operator || shift!==next.shiftId)
+            || (scope>0 || purpose>0) && nextRoom?.status!=="OPEN") {
+          setReview(true);
+          setDecision(undefined); setCredit(undefined); setPayer(undefined); setDepart(undefined);
+          setError(t("Ca, nhân viên hoặc căn đã đổi. Đóng hộp thu và kiểm tra lại phiếu.",
+            "Shift, cashier or room changed. Close the payment dialog and review the statement."));
+          if (nextRoom?.status!=="OPEN") {
+            setScope(0); setPurpose(0); setTender(undefined);
+          }
+          return;
+        }
         if(decision && decision.revision!==next.revision || relevant && relevant!==nextRevision && (tender || depart || credit!==undefined || decision)) {
           setReview(true);
           setDecision(undefined);
@@ -105,7 +122,7 @@ export default function StayCheckout(props: Props) {
     const timer=window.setInterval(update,5000);
     window.addEventListener("focus",update);
     return ()=>{ canceled=true; window.clearInterval(timer); window.removeEventListener("focus",update); };
-  },[load,scope,purpose,relevant,tender,depart,credit,decision,t]);
+  },[load,scope,purpose,relevant,tender,depart,credit,decision,t,operator,shift,revision]);
   function select(slot:number, target=0) {
     setScope(slot); setPurpose(target); setTender(undefined); setPayer(undefined);
     setCredit(undefined); setDepart(undefined); setDecision(undefined);
@@ -148,6 +165,7 @@ export default function StayCheckout(props: Props) {
   }
   const busy=props.busy||saving;
   const retry=async()=>{
+    setTender(undefined); setDecision(undefined); setPayer(undefined); setCredit(undefined);
     try {await load();refresh();setError("");setReview(false);}
     catch(e){setError(getApiErrorMessage(e,t("Không thể làm mới phiếu.","Cannot refresh statement.")));}
   };
@@ -231,7 +249,7 @@ export default function StayCheckout(props: Props) {
         {waiting ? <div className="mt-2 space-y-2">
           <p role="status">{t("Chờ xác minh người thanh toán cuối cùng. Chưa chi khoản này.","Verify the final settler before paying this amount.")}</p>
           {view.disputed ? <p>{t("Hồ sơ không khớp. Hãy báo quản trị viên để đối soát.","Conflicting information. Request a review.")}</p>
-            : key===firstAssigned && <form key={view.revision} onSubmit={e=>{
+            : key===firstAssigned && <form key={[view.revision,operator,shift].join(":")} onSubmit={e=>{
               e.preventDefault();
               const recipientId=Number(new FormData(e.currentTarget).get("recipient"));
               if(recipientId) void write("VERIFY_SETTLER",undefined,{recipientId,confirmed:true});
@@ -286,7 +304,7 @@ export default function StayCheckout(props: Props) {
   };
   const allocation=current && <details className="mt-3">
     <summary className="min-h-10 cursor-pointer font-bold">{t("Dịch vụ và phụ phí của căn","Room services and fees")} · {money(current.fee+current.service)}</summary>
-    <form key={current.revision} className="space-y-2" onSubmit={e=>{
+    <form key={[current.revision,operator,shift].join(":")} className="space-y-2" onSubmit={e=>{
       e.preventDefault();
       const form=new FormData(e.currentTarget);
       const services=view.services.map(s=>({orderId:s.id,quantity:Number(form.get("service-"+s.id))})).filter(s=>s.quantity>0);
