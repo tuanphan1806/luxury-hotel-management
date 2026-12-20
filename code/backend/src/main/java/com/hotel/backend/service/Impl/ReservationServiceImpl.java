@@ -938,6 +938,7 @@ public class ReservationServiceImpl implements ReservationService {
             String ipAddress) {
         WalkInPlan plan = prepareWalkIn(request, currentUser);
         long remainingAmount = plan.remainingAmount();
+        Guest cashPayer = null;
         if (request.getPaymentOption() == WalkInPaymentOption.CASH) {
             if (request.getPaymentAmount() == null || request.getExpectedTotal() == null
                     || request.getExpectedOperatorId() == null || request.getExpectedShiftId() == null) {
@@ -1051,7 +1052,7 @@ public class ReservationServiceImpl implements ReservationService {
                                 .status(AssignStatus.CHECKED_IN)
                                 .build());
                 for (GuestRequest guestRequest : assignment.getGuests()) {
-                    guestRepository.save(Guest.builder()
+                    Guest savedGuest = guestRepository.save(Guest.builder()
                             .reservationRoom(reservationRoom)
                             .fullName(guestRequest.getFullName())
                             .phone(guestRequest.getPhone())
@@ -1062,6 +1063,11 @@ public class ReservationServiceImpl implements ReservationService {
                             .nationality(guestRequest.getNationality())
                             .isPrimary(guestRequest.getIsPrimary())
                             .build());
+                    if (request.getPaymentOption() == WalkInPaymentOption.CASH && Boolean.TRUE.equals(guestRequest.getCashPayer())) {
+                        if (cashPayer != null) throw new AppException(ErrorCode.INVALID_REQUEST,
+                                "Chỉ chọn một người thực nộp cho biên nhận này.");
+                        cashPayer = savedGuest;
+                    }
                 }
                 room.setStatus(RoomStatus.CHECKED_IN);
                 roomRepository.save(room);
@@ -1085,6 +1091,8 @@ public class ReservationServiceImpl implements ReservationService {
                             .txnRef(PaymentUtil.generateTxnRef("CASH-WALKIN-" + reservation.getId()))
                             .provider(PaymentProvider.CASH)
                             .purpose(PaymentPurpose.WALK_IN)
+                            .cashOrigin(CashOrigin.confirmed(cashPayer, request.getExternalCashPayer(),
+                                    currentUser.getId(), request.getExpectedShiftId()))
                             .status(PaymentStatus.SUCCESS)
                             .amount(paymentAmount)
                             .expectedAmount(paymentAmount)

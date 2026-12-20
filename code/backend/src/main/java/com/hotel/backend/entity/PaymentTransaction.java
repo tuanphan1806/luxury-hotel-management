@@ -40,6 +40,10 @@ public class PaymentTransaction {
     @Column(name = "stay_tender", columnDefinition = "jsonb", updatable = false)
     private StayTender stayTender;
 
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "cash_origin", columnDefinition = "jsonb", updatable = false)
+    private CashOrigin cashOrigin;
+
     // Mã giao dịch nội bộ (gửi sang cổng thanh toán)
     @Column(name = "txn_ref", unique = true, nullable = false)
     private String txnRef;

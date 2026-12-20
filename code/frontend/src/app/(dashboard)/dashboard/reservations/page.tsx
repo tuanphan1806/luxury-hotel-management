@@ -857,6 +857,8 @@ export default function ReservationsManagement() {
   const [walkInGuestsByRoom, setWalkInGuestsByRoom] = useState<Record<number, CheckInGuestDraft[]>>({});
   const [walkInPriceOverrides, setWalkInPriceOverrides] = useState<Record<number, WalkInPriceOverrideDraft>>({});
   const [walkInNow, setWalkInNow] = useState(new Date());
+  const [walkInPayer, setWalkInPayer] = useState<CheckInGuestDraft | "visitor" | null>(null);
+  const [visitorPayer, setVisitorPayer] = useState("");
   const [walkInPaymentMethod, setWalkInPaymentMethod] = useState<"NONE" | "CASH" | "SEPAY">("NONE");
   const [walkInAddOnCatalog, setWalkInAddOnCatalog] = useState<AddOnServiceItem[]>([]);
   const [walkInAddOnSelections, setWalkInAddOnSelections] = useState<Record<number, AddOnSelection>>({});
@@ -958,6 +960,12 @@ export default function ReservationsManagement() {
     () => Array.from(new Set(Object.values(walkInErrors).filter(Boolean))),
     [walkInErrors],
   );
+  // No guest id exists until check-in. A changed draft must be selected again.
+  const payerChoices = walkInRooms.filter(room => selectedWalkInRoomIds.includes(room.id))
+    .flatMap(room => (walkInGuestsByRoom[room.id] ?? []).map((guest, index) => ({guest, label:
+      "#" + room.roomName + " · " + (index + 1) + " · " + guest.fullName.trim()})))
+    .filter(option => option.guest.fullName.trim());
+  const payerChoice = payerChoices.find(option => option.guest === walkInPayer);
   const walkInEnteredGuestCount = Object.values(walkInGuestsByRoom)
     .reduce((total, guests) => total + guests.length, 0);
   const selectedWalkInGuestCapacity = calculateSelectedGuestCapacity(
@@ -1018,6 +1026,8 @@ export default function ReservationsManagement() {
       checkIn: formatDateTimeLocal(actualCheckIn),
       checkOut: formatDateTimeLocal(defaultCheckOut),
     }));
+    setWalkInPayer(null);
+    setVisitorPayer("");
     setWalkInPaymentMethod("NONE");
     setWalkInErrors({});
     setSelectedWalkInRoomIds([]);
@@ -2781,6 +2791,7 @@ export default function ReservationsManagement() {
           roomId: room.id,
           guests: (walkInGuestsByRoom[room.id] || []).map((guest) => ({
             ...guest,
+            cashPayer: walkInPaymentMethod === "CASH" && guest === walkInPayer ? true : undefined,
             email: guest.email || undefined,
             idCardNumber: guest.idCardNumber || undefined,
           })),
@@ -2792,6 +2803,7 @@ export default function ReservationsManagement() {
           note: draft.note.trim(),
         })),
         services: walkInSelectedAddOns,
+        externalCashPayer: walkInPaymentMethod === "CASH" && walkInPayer === "visitor" ? visitorPayer.trim() : undefined,
         paymentOption: walkInPaymentMethod === "NONE" ? "UNPAID" : walkInPaymentMethod,
       };
       const path = "/api/reservations/walk-in/v2";
@@ -2802,6 +2814,11 @@ export default function ReservationsManagement() {
         return;
       }
       if (draft.paymentOption === "CASH" && !confirmed) {
+        const payer = payerChoice?.label || draft.externalCashPayer;
+        if (!payer || payer.length < 2) {
+          setWalkInErrors({form: localize("Chọn người thực nộp tiền mặt.", "Select the cash payer.")});
+          return;
+        }
         const quote = toData<{ total: number; shiftId: number; operatorId: number }>(
           await apiClient.post(path + "/quote", draft),
         );
@@ -2811,8 +2828,8 @@ export default function ReservationsManagement() {
         }
         const amount = formatVND(quote.total);
         if (!window.confirm(localize(
-          "Tổng tiền " + amount + ". Bạn đã nhận đủ " + amount + " tiền mặt và muốn nhận phòng cho khách?",
-          "The total is " + amount + ". Have you received this amount in cash and want to check in the guest?",
+          "Người nộp " + payer + ". Tổng tiền " + amount + ". Bạn đã nhận đủ " + amount + " tiền mặt và muốn nhận phòng cho khách?",
+          "Paid by " + payer + ". The total is " + amount + ". Have you received this amount in cash and want to check in the guest?",
         ))) return;
         confirmed = { ...quote, request };
         walkInCashRetry.current = confirmed;
@@ -3844,12 +3861,30 @@ export default function ReservationsManagement() {
                     ["SEPAY", "SePay VietQR", "Quét QR và chờ ngân hàng xác nhận"],
                   ] as const).map(([value, title, description]) => (
                     <label key={value} className={`cursor-pointer rounded-xl border p-3 transition ${walkInPaymentMethod === value ? "border-[#0F2A43] bg-[#E5E9ED]" : "border-[#D8DDE1] hover:border-[#66727C]"}`}>
-                      <input type="radio" name="walkInPayment" value={value} checked={walkInPaymentMethod === value} onChange={() => setWalkInPaymentMethod(value)} className="mr-2 accent-[#0F2A43]" />
+                      <input type="radio" name="walkInPayment" value={value} checked={walkInPaymentMethod === value} onChange={() => {setWalkInPaymentMethod(value); setWalkInPayer(null); setVisitorPayer("");}} className="mr-2 accent-[#0F2A43]" />
                       <span className="text-sm font-bold text-[#0F2A43]">{title}</span>
                       <span className="mt-1 block pl-5 text-[10px] font-medium text-[#66727C]">{description}</span>
                     </label>
                   ))}
                 </div>
+                {walkInPaymentMethod === "CASH" && <div className="grid gap-2 text-sm">
+                  <label>{localize("Người nộp tiền mặt cho toàn đơn", "Cash payer for the booking")}
+                    <select className="mt-1 min-h-11 w-full min-w-0 rounded-lg border px-3" required
+                      value={walkInPayer === "visitor" ? "visitor" : payerChoice ? String(payerChoices.indexOf(payerChoice)) : ""}
+                      onChange={e => {const value = e.target.value;
+                        setWalkInPayer(value === "visitor" ? "visitor" : value ? payerChoices[Number(value)].guest : null);
+                        setVisitorPayer("");
+                      }}>
+                      <option value="">{localize("Chọn người thực nộp", "Select payer")}</option>
+                      {payerChoices.map((item,i) => <option key={i} value={i}>{item.label}</option>)}
+                      <option value="visitor">{localize("Người khác", "Someone else")}</option>
+                    </select>
+                  </label>
+                  {walkInPayer === "visitor" && <label>{localize("Họ tên người nộp", "Payer name")}
+                    <input required minLength={2} maxLength={100} value={visitorPayer} onChange={e => setVisitorPayer(e.target.value)}
+                      className="mt-1 min-h-11 w-full rounded-lg border px-3" />
+                  </label>}
+                </div>}
               </fieldset>
 
               {selectedWalkInRoomTypes.length > 0 && <fieldset className="space-y-3 rounded-xl border border-orange-200 bg-orange-50/60 p-4">

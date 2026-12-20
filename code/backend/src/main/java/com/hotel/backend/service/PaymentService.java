@@ -286,6 +286,9 @@ public class PaymentService {
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         accessPolicy.ensureCanAccessReservation(currentUser, reservation);
         validateReservationCanAcceptPayment(reservation);
+        if (request.getPurpose() == PaymentPurpose.WALK_IN)
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Ghi nhận tiền mặt khi nhận phòng trên phiếu walk-in có người thực nộp.");
         validateCashPaymentAllowed(reservation);
         validateCollectionScope(reservation, collectionId);
         // Only private cash may coexist with an independent room's QR and its locked credit.

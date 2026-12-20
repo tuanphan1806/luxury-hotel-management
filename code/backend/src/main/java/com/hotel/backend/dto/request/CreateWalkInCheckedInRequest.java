@@ -69,4 +69,7 @@ public class CreateWalkInCheckedInRequest {
     private Long expectedShiftId;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private Long expectedOperatorId;
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String externalCashPayer;
 }

@@ -37,7 +37,7 @@ export function walkInBody(chosen: QaRoom[], name: string, paid = 0, manual: boo
     .format(Date.now() + hours * 3600_000).replace(" ", "T");
   return {
     customer, checkOut, guestCount: chosen.length,
-    rooms: chosen.map((room, i) => ({ roomId: room.id, guests: [i === 0 ? customer : guest("Khách QA " + (i + 1))] })),
+    rooms: chosen.map((room, i) => ({ roomId: room.id, guests: [i === 0 ? {...customer, ...(paid ? {cashPayer: true} : {})} : guest("Khách QA " + (i + 1))] })),
     paymentOption: paid ? "CASH" : "UNPAID", ...(paid ? { paymentAmount: paid } : {}),
     ...(manual ? { priceOverrides: [...new Set((manual === true ? chosen.slice(0, 1) : chosen).map(room => room.roomTypeId))].map(roomTypeId => ({
       roomTypeId, newUnitPrice: typeof manual === "number" ? manual : 140000, reasonCode: "QA_RATE", note: "Giá đoàn QA",

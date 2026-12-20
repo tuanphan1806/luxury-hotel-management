@@ -1849,6 +1849,7 @@ class ReservationScenarioIntegrationTest {
     }
 
     private void confirmCashQuote(CreateWalkInCheckedInRequest request, User actor) {
+        request.getRooms().get(0).getGuests().get(0).setCashPayer(true);
         var quote = reservationService.quoteWalkIn(request, actor);
         request.setExpectedTotal(quote.total());
         request.setExpectedOperatorId(quote.operatorId());
@@ -1890,6 +1891,10 @@ class ReservationScenarioIntegrationTest {
         assertEquals(PaymentPurpose.WALK_IN, payment.getPurpose());
         assertEquals(PaymentStatus.SUCCESS, payment.getStatus());
         assertEquals(collected, payment.getExpectedAmount());
+        assertTrue(payment.getCashOrigin().key().startsWith("guest-"));
+        assertNotNull(payment.getCashOrigin().slotId());
+        assertEquals(request.getExpectedShiftId(), payment.getCashOrigin().shiftId());
+        assertEquals(staff.getId(), payment.getCashOrigin().operatorId());
         assertEquals(collected, payment.getReceivedAmount());
         assertEquals(collected, payment.getAcceptedAmount());
         assertEquals(0L, payment.getRefundRequiredAmount());
