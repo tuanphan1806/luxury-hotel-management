@@ -130,6 +130,7 @@ class CancellationPayeeTest {
         var proxy = agreementRequest(r,"DELEGATE",doc);
         var holder = agreementRequest(r,"HOLDER",doc);
         for (var ambiguous : new VerifyPayoutRequest[]{check(r,"Cường",doc),
+                agreementRequest(r,"CONFIRM_HOLDER",doc),agreementRequest(r,"CONFIRM_DELEGATE",doc),
                 agreementRequest(r,"HOLDER","Sổ liên hệ 21/12 mục 1")})
             assertThrows(AppException.class, () -> PayoutAuthority.verify(r,ambiguous,manager,key,proxy.payer(),true,null));
         var proof = PayoutAuthority.verify(r,proxy,manager,key,proxy.payer(),true,null);
@@ -204,12 +205,13 @@ class CancellationPayeeTest {
         var manager = User.builder().type(UserType.ADMIN).build();
         manager.setId(8L);
         for (var denied : new VerifyPayoutRequest[]{check(r,null,null),check(r,"Cường",e.mandate()),
-                agreementRequest(r,"DELEGATE","Thỏa thuận 21/12 mục 4")}) {
+                agreementRequest(r,"HOLDER",e.mandate()),agreementRequest(r,"DELEGATE",e.mandate()),
+                agreementRequest(r,"CONFIRM_DELEGATE","Thỏa thuận 21/12 mục 4")}) {
             assertThrows(AppException.class, () -> PayoutAuthority.verify(r,denied,manager,e.payerKey(),e.payer(),true,null));
         }
         for (String role : new String[]{"HOLDER","DELEGATE"}) {
             r.setPayoutEvidence(e);
-            var clarified = PayoutAuthority.verify(r,agreementRequest(r,role,e.mandate()),manager,e.payerKey(),e.payer(),true,null);
+            var clarified = PayoutAuthority.verify(r,agreementRequest(r,"CONFIRM_" + role,e.mandate()),manager,e.payerKey(),e.payer(),true,null);
             r.setPayoutEvidence(clarified);
             assertTrue(PayoutAuthority.valid(r));
             assertEquals(role.equals("HOLDER") ? "Cường" : e.payer(), CancellationPayee.view(r).holder());
@@ -243,7 +245,7 @@ class CancellationPayeeTest {
         actor.setId(8L);
         r.setPayoutEvidence(e.changeDestination());
         assertEquals(Boolean.TRUE,CancellationPayee.view(r).roleUnconfirmed());
-        var v = agreementRequest(r,"DELEGATE",e.mandate());
+        var v = agreementRequest(r,"CONFIRM_DELEGATE",e.mandate());
         var extended = new VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),v.payerKey(),v.payer(),
                 v.receiver(),v.receiverKey(),v.basis(),v.mandate(),Instant.now().plusSeconds(3600),true,false,null,false,null);
         assertThrows(AppException.class, () -> PayoutAuthority.verify(r,extended,actor,e.payerKey(),e.payer(),true,null));

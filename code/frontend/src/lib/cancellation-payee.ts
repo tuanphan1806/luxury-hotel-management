@@ -59,7 +59,8 @@ export function cancellationCheck(item: PayoutInfo, draft: RecipientDraft | null
   const verification = eligible ? {
     version: item.refundVersion, paymentId: item.transactionId, amount: item.amount,
     channel: bank ? "MANUAL_BANK_TRANSFER" : "CASH_AT_COUNTER", payer, payerKey: item.receiptPayerKey,
-    receiver: agreement ? c?.holder : receiver, receiverKey: transferRight ? "HOLDER"
+    receiver: agreement ? c?.holder : receiver, receiverKey: unconfirmed ? "CONFIRM_" + data.legacyRole
+      : transferRight ? "HOLDER"
       : proxy ? (agreementReference ? "DELEGATE" : "PROXY") : item.receiptPayerKey,
     verified: true, basis, mandate, expires,
     verifiedUnpaid: held, reason: held ? data.reason : undefined,

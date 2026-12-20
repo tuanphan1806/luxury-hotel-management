@@ -77,8 +77,16 @@ final class CancellationPayee {
     }
 
     static boolean acceptsRole(PaymentRefund r, VerifyPayoutRequest v) {
-        if (applies(r) && agreement(v.mandate()))
+        if (applies(r) && agreement(v.mandate())) {
+            var prior = r.getPayoutEvidence();
+            if (roleUnconfirmed(prior) && keepsRight(r,prior)) {
+                // A stale QR form could send HOLDER at the current version without asking.
+                if ("CONFIRM_HOLDER".equals(v.receiverKey()) || "CONFIRM_DELEGATE".equals(v.receiverKey()))
+                    return true;
+                throw invalid("Mở lại phiếu và đối chiếu quyền nhận trên thỏa thuận cũ.");
+            }
             return "HOLDER".equals(v.receiverKey()) || "DELEGATE".equals(v.receiverKey());
+        }
         return "PROXY".equals(v.receiverKey());
     }
 
@@ -154,7 +162,7 @@ final class CancellationPayee {
         }
         if (proxy && retired.contains(registerKey(v.mandate())))
             throw invalid("Căn cứ đã hết hiệu lực. Cần đối chiếu xác nhận mới cho đúng khoản.");
-        boolean transfer = proxy && "HOLDER".equals(v.receiverKey());
+        boolean transfer = proxy && ("HOLDER".equals(v.receiverKey()) || "CONFIRM_HOLDER".equals(v.receiverKey()));
         // An active ambiguous reference can be clarified once, without replacing its
         // beneficiary, register entry or expiry. Revocation still retires the reference.
         if (keepsRight(r,prior) && roleUnconfirmed(prior)

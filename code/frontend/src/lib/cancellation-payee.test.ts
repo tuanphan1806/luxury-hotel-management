@@ -70,7 +70,7 @@ describe("cancellation recipient on the current receipt", () => {
         const choice = {key:"A/0",legacyRole};
         expect(cancellationCheck(old,choice,false,bank).ready).toBe(false);
         const v = cancellationCheck(old,choice,true,bank).verification;
-        expect(v?.receiverKey).toBe(legacyRole);
+        expect(v?.receiverKey).toBe("CONFIRM_"+legacyRole);
         expect(v?.receiver).toBe(receipt.receiver);
         expect(v?.mandate).toBe(receipt.mandate);
         expect(cancellationCheck({...old,refundVersion:1},choice,true,bank).ready).toBe(false);

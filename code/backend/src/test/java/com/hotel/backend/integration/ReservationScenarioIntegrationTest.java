@@ -2450,6 +2450,49 @@ class ReservationScenarioIntegrationTest {
         assertEquals(r.getAmount(),r.disbursedAmount());
     }
 
+    private com.hotel.backend.dto.request.VerifyPayoutRequest withReceiverRole(
+            com.hotel.backend.dto.request.VerifyPayoutRequest v, String role) {
+        return new com.hotel.backend.dto.request.VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),
+                v.payerKey(),v.payer(),v.receiver(),role,v.basis(),v.mandate(),v.expires(),v.verified(),
+                v.revoke(),v.account(),v.verifiedUnpaid(),v.reason());
+    }
+
+    @Test
+    void anOldTabCannotAutomaticallyAssignARightAfterChangingTheDestination() throws Exception {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var id = r.getId();
+        var name = paymentRefundService.getManualDetails(id).getAccountHolderName();
+        var doc = "Thỏa thuận 21/12 mục 6";
+        paymentRefundService.verifyPayout(id,depositCheck(r,PAYER,name,doc,"BANK_RECORD",false),manager);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        com.fasterxml.jackson.databind.node.ObjectNode legacy = mapper.valueToTree(r.getPayoutEvidence());
+        ((com.fasterxml.jackson.databind.node.ObjectNode)legacy.get("cancellation")).remove("transferredRight");
+        r.setPayoutEvidence(mapper.treeToValue(legacy,com.hotel.backend.entity.PayoutEvidence.class));
+        paymentRefundRepository.saveAndFlush(r);
+        var target = depositCheck(r,PAYER,name,doc,"BANK_RECORD",false).account();
+        target.setAccountNumber("000000007634");
+        refundRecipientService.submitForRefund(id,target,manager,null);
+        entityManager.flush(); // persist the recipient revision before capturing the stale form
+        var pending = paymentRefundService.getManualDetails(id);
+        assertTrue(pending.isVerificationRequired());
+        assertTrue(r.getPayoutEvidence().cancellation().destinationChanged());
+        // 46206eae could prepare this exact HOLDER request without any role selection.
+        var stale = depositCheck(r,PAYER,name,doc,"BANK_RECORD",false);
+        assertEquals("HOLDER",stale.receiverKey());
+        assertEquals(r.getVersion(),stale.version());
+        var denied = assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(id,r.getVersion(),manager,BANK_SCREEN,stale));
+        assertTrue(denied.getMessage().contains("thỏa thuận"),denied::getMessage);
+        assertNull(r.getPayoutStartedAt());
+        assertEquals(0,postedRefunds(id));
+        var allowed = paymentRefundService.beginBankPayout(id,r.getVersion(),manager,BANK_SCREEN,
+                withReceiverRole(stale,"CONFIRM_HOLDER"));
+        assertEquals(name,allowed.getCancellationReceipt().holder());
+        assertEquals(target.getAccountNumber(),allowed.getAccountNumber());
+        assertNotNull(allowed.getRefundQrCodeUrl());
+        assertEquals(0,postedRefunds(id));
+    }
+
     @Test
     void alreadyStartedLegacyQrCannotBeReassignedOrConfirmedByADebitAlone() throws Exception {
         var r = cancelledAdvance(false);
@@ -2495,12 +2538,12 @@ class ReservationScenarioIntegrationTest {
         assertTrue(prior.isVerificationRequired());
         assertFalse(prior.isMayHandOver());
         assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> paymentRefundService.verifyPayout(id,
-                depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),staff));
+                withReceiverRole(depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),"CONFIRM_HOLDER"),staff));
         assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
-                depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",false),admin));
+                withReceiverRole(depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",false),"CONFIRM_HOLDER"),admin));
         assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
-                depositCheck(r,PAYER,"An",doc,"DEPOSIT_REGISTER",true),admin));
-        var verified = paymentRefundService.verifyPayout(id,depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),admin);
+                withReceiverRole(depositCheck(r,PAYER,"An",doc,"DEPOSIT_REGISTER",true),"CONFIRM_HOLDER"),admin));
+        var verified = paymentRefundService.verifyPayout(id,withReceiverRole(depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),"CONFIRM_HOLDER"),admin);
         assertEquals("Cường",verified.getCancellationReceipt().holder());
         assertEquals(owner,r.getCashClaimUserId());
         assertEquals(drawer,r.getCashClaimShiftId());
