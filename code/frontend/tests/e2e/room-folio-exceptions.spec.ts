@@ -877,6 +877,17 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R05 first refund after a legacy prepayment", async ({request}) => {
+  const d = await folioStay(request, "QA An", 2, 2, 400000, 900000);
+  legacyTerms(d.stay.id, 2, 150000, 0, 0, 0);
+  const c = counter(d);
+  const v = await c.read() as FullView;
+  expect(v).toMatchObject({surplus:120000, gross:400000});
+  await c.send(v, -1, "REFUND", {paymentId:v.sources[0].paymentId, amount:120000, confirmed:true, channel:"CASH_AT_COUNTER"});
+  await payClaim(request, d, 120000);
+  expect(await c.read()).toMatchObject({net:280000, surplus:0, blocked:false});
+});
+
 test("Desk R01 consent applies to the selected receipt only", async ({request, page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);

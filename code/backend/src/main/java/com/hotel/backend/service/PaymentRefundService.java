@@ -872,8 +872,9 @@ public class PaymentRefundService {
         if (!checkoutProposal(refund)) return false;
         Long id = refund.getReservation().getId();
         if (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
-            var view = settlements.current(refund.getReservation());
-            if (view == null) return true;
+            // The first request can be funded entirely by pre-existing walk-in receipts.
+            // It has a stay source key even if no room terms or stay tenders exist yet.
+            var view = settlements.read(id, null);
             if (refund.getSourceKey().startsWith("stay-group:")) {
                 boolean assigned = view.settlerSources().contains(refund.getPaymentTransaction().getId());
                 return view.due() > 0 || assigned != StayRefundRights.assigned(refund)
