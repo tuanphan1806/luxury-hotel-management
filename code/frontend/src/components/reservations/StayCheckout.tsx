@@ -212,7 +212,7 @@ export default function StayCheckout(props: Props) {
       {current && row(t("Chung còn dành sau thu","Shared credit retained"),Math.max(0,Math.min(amount,current.cost-current.paid-n)))}
     </div>;
   };
-  const creditField=current && (view.free>0 || current.reserved>0) && <div className="mt-3 rounded-lg bg-[#F1F0EA] p-3">
+  const creditField=current && !view.unresolvedTransfer && (view.free>0 || current.reserved>0) && <div className="mt-3 rounded-lg bg-[#F1F0EA] p-3">
     {row(t("Chung còn có thể sử dụng","Available shared credit"),view.free)}
     <label className="mt-2 block font-semibold">{t("Sử dụng tiền đã thu","Use shared receipts")}
       <input type="text" inputMode="numeric" autoComplete="off" className={field} value={shared}
@@ -460,7 +460,9 @@ export default function StayCheckout(props: Props) {
         {row(t("Đã áp dụng","Accepted"),p.accepted)}
         {row(t("Đã hoàn","Refunded"),p.refunded)}
         {row(t("Đã chuyển chung","Transferred to group"),p.transferred)}
-        {p.transferred>0 && <p>{view.settlerSources?.includes(p.paymentId)
+        {p.transferred>0 && <p>{view.unresolvedTransfer
+          ? t("Chờ đối soát biên nhận để xác định người nhận khoản dư.","Reconcile the receipt before identifying the refund recipient.")
+          : view.settlerSources?.includes(p.paymentId)
           ? t("Phần chưa dùng thuộc người thanh toán cuối cùng.","Unused credit belongs to the final settler.")
           : t("Giữ quyền nhận lại theo người nộp ban đầu.","The original payer retains refund rights.")}</p>}
         {row(t("Chờ đối soát","Unmatched"),p.unmatched)}

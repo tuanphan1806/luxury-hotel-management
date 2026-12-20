@@ -1317,3 +1317,36 @@ test("Desk R32 identify the original payer on a private cash handover", async ({
   expect((await d.options()).occupied).toHaveLength(2);
   await end((await desk(request, user.username, user.password)).token);
 });
+
+test("R36 explain disputed transfer and remaining credit",async({request,page})=>{
+  const d=await folioStay(request,"QA Source",1,3,0,900000);
+  const c=counter(d);
+  const v=await c.read();
+  const [a,b,other]=v.rooms;
+  const source={paymentId:"a",label:"Thu riêng căn "+a.name,reference:"QA-THU",method:"CASH",status:"SUCCESS",
+    slotId:a.slotId,payerId:a.guests[0].id,originalRoom:a.name,received:1000000,accepted:1000000,expected:1000000,
+    transferred:100000,refunded:0,available:1000000,unmatched:0,temporary:0};
+  const model={...v,unresolvedTransfer:true,blocked:true,disputed:true,settlerSources:[],refundable:{},gross:2000000,net:2000000,
+    difference:700000,due:700000,applicable:2000000,shared:200000,free:200000,
+    rooms:[{...a,paid:900000,due:0,maximum:0},{...b,paid:900000,due:0,maximum:0,blocked:true},{...other,maximum:0}],
+    sources:[source,{...source,paymentId:"b",reference:"QA-B",slotId:b.slotId,payerId:b.guests[0].id,
+      transferred:0,label:"Thu riêng căn "+b.name,expected:900000,received:900000,accepted:900000,available:900000},
+      {...source,paymentId:"group",label:"Thu thêm toàn đơn",slotId:null,reference:"QA-C",transferred:0,
+      received:100000,expected:100000,accepted:100000,available:100000}]};
+  await page.route("**"+c.url,async r=>{expect(r.request().method()).toBe("GET");await r.fulfill({json:{data:model}})});
+  await openDesk(page,"/dashboard/reservations?reservationCode="+d.stay.reservationCode);
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  const sheet=page.getByTestId("checkout-modal");
+  await expect(sheet.getByText(/Chưa xác định được nguồn tiền chuyển chung/)).toBeVisible();
+  await expect(sheet.getByRole("button",{name:"Hoàn tất trả phòng"})).toBeDisabled();
+  const hist=sheet.locator('details').filter({hasText:"Lịch sử và nguồn tiền"}).last();
+  await hist.locator("summary").first().click();
+  await expect(hist).toContainText("Chờ đối soát biên nhận");
+  expect.soft(await hist.innerText()).not.toContain("Giữ quyền nhận lại theo người nộp ban đầu");
+  await sheet.getByRole("tab",{name:"Theo căn"}).click();
+  await sheet.getByRole("button",{name:"Xem căn "+other.name,exact:true}).click();
+  await expect(sheet.getByRole("button",{name:"Thu tiền mặt",exact:true})).toBeEnabled();
+  expect.soft(await sheet.getByText("Chung còn có thể sử dụng",{exact:true}).count()).toBe(0);
+  await expect(sheet.getByLabel("Sử dụng tiền đã thu")).toHaveCount(0);
+  expect((await c.read()).gross).toBe(0);
+});
