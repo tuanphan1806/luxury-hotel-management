@@ -139,10 +139,9 @@ class CancellationPayeeTest {
         assertThrows(AppException.class, () -> PayoutAuthority.verify(r,holder,manager,key,proxy.payer(),true,null));
         r.setPayoutEvidence(null);
         var assigned = PayoutAuthority.verify(r,holder,manager,key,proxy.payer(),true,null);
-        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
-        var old = mapper.valueToTree(assigned);
-        ((com.fasterxml.jackson.databind.node.ObjectNode)old.get("cancellation")).remove("transferredRight");
-        r.setPayoutEvidence(mapper.treeToValue(old,PayoutEvidence.class));
+        // Only an explicitly classified assignment can lock out reinterpretation.
+        r.setPayoutEvidence(assigned);
+        assertTrue(PayoutAuthority.valid(r));
         assertFalse(CancellationPayee.view(r).proxy());
         assertEquals("Cường",CancellationPayee.view(r).holder());
         assertThrows(AppException.class, () -> PayoutAuthority.verify(r,proxy,manager,key,proxy.payer(),true,null));
@@ -177,5 +176,78 @@ class CancellationPayeeTest {
             r.setPayoutEvidence(mapper.treeToValue(legacy,PayoutEvidence.class));
             assertThrows(AppException.class, () -> PayoutAuthority.verify(r,same,actor,key,original.payer(),true,null));
         }
+    }
+
+    // Snapshot format produced by the pre-508b03df PROXY form. It inferred holder from
+    // the register label even though the clerk never chose to transfer the right.
+    private PayoutEvidence unclassifiedAgreement() throws Exception {
+        return new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules().readValue("""
+                {"refund":"legacy","payment":"origin","booking":42,"amount":500000,"channel":"CASH_AT_COUNTER",
+                 "payerKey":"deposit:legacy","payer":"Nguyễn Thị Bình","receiverKey":"proxy-legacy",
+                 "receiver":"Cường","basis":"ORIGINAL_RECEIPT","mandate":"Thỏa thuận 21/12 mục 3",
+                 "verifier":7,"verifiedAt":"2026-01-01T00:00:00Z","revoked":false,
+                 "cancellation":{"sourceKey":"reservation-cancellation:42:6:origin","decision":6,
+                     "version":1,"receipt":"QA-DOC-618","holder":"Cường","destinationChanged":false}}
+                """, PayoutEvidence.class);
+    }
+
+    @Test
+    void oldAgreementAloneCannotAuthorizeCashOrSwitchToPayer() throws Exception {
+        var r = sample("legacy");
+        var e = unclassifiedAgreement();
+        r.setPayoutEvidence(e);
+        assertEquals(e.payer(), CancellationPayee.knownPayer(r));
+        assertFalse(PayoutAuthority.valid(r));
+        assertNull(CancellationPayee.view(r).holder());
+        assertEquals(Boolean.TRUE,CancellationPayee.view(r).roleUnconfirmed());
+        assertNull(CancellationPayee.view(r).deliveredTo());
+        var manager = User.builder().type(UserType.ADMIN).build();
+        manager.setId(8L);
+        for (var denied : new VerifyPayoutRequest[]{check(r,null,null),check(r,"Cường",e.mandate()),
+                agreementRequest(r,"DELEGATE","Thỏa thuận 21/12 mục 4")}) {
+            assertThrows(AppException.class, () -> PayoutAuthority.verify(r,denied,manager,e.payerKey(),e.payer(),true,null));
+        }
+        for (String role : new String[]{"HOLDER","DELEGATE"}) {
+            r.setPayoutEvidence(e);
+            var clarified = PayoutAuthority.verify(r,agreementRequest(r,role,e.mandate()),manager,e.payerKey(),e.payer(),true,null);
+            r.setPayoutEvidence(clarified);
+            assertTrue(PayoutAuthority.valid(r));
+            assertEquals(role.equals("HOLDER") ? "Cường" : e.payer(), CancellationPayee.view(r).holder());
+            assertEquals(role.equals("DELEGATE"), CancellationPayee.view(r).proxy());
+            assertEquals(8L, CancellationPayee.view(r).verifier());
+            assertNull(CancellationPayee.view(r).roleUnconfirmed());
+        }
+    }
+
+    @Test
+    void paidLegacyAgreementKeepsDocumentedReceiverWithoutInventingEntitlement() throws Exception {
+        var r = sample("legacy");
+        var e = unclassifiedAgreement();
+        r.setPayoutEvidence(e);
+        r.setStatus(RefundStatus.SUCCEEDED);
+        r.setActualRefundAmount(500000L);
+        var history = CancellationPayee.view(r);
+        assertNull(history.holder());
+        assertEquals(Boolean.TRUE,history.roleUnconfirmed());
+        assertEquals(e.receiver(),history.deliveredTo());
+        assertEquals(e.mandate(),history.mandate());
+        assertEquals(e.payer(),history.payer());
+        assertSame(e,r.getPayoutEvidence());
+    }
+
+    @Test
+    void changingDestinationDoesNotClarifyAnOldAgreementOrResetItsTerms() throws Exception {
+        var r = sample("legacy");
+        var e = unclassifiedAgreement();
+        var actor = User.builder().type(UserType.ADMIN).build();
+        actor.setId(8L);
+        r.setPayoutEvidence(e.changeDestination());
+        assertEquals(Boolean.TRUE,CancellationPayee.view(r).roleUnconfirmed());
+        var v = agreementRequest(r,"DELEGATE",e.mandate());
+        var extended = new VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),v.payerKey(),v.payer(),
+                v.receiver(),v.receiverKey(),v.basis(),v.mandate(),Instant.now().plusSeconds(3600),true,false,null,false,null);
+        assertThrows(AppException.class, () -> PayoutAuthority.verify(r,extended,actor,e.payerKey(),e.payer(),true,null));
+        r.setPayoutEvidence(e.invalidate());
+        assertThrows(AppException.class, () -> PayoutAuthority.verify(r,v,actor,e.payerKey(),e.payer(),true,null));
     }
 }

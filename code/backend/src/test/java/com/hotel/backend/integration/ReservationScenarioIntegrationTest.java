@@ -2426,6 +2426,65 @@ class ReservationScenarioIntegrationTest {
         assertEquals(r.getAmount(),r.disbursedAmount());
     }
 
+    @Test
+    void alreadyStartedLegacyQrCannotBeReassignedOrConfirmedByADebitAlone() throws Exception {
+        var r = cancelledAdvance(false);
+        var id = r.getId();
+        var manager = userRepository.save(admin());
+        var doc = "Thỏa thuận 21/12 mục 9";
+        var issued = paymentRefundService.beginBankPayout(id,r.getVersion(),manager,BANK_SCREEN,
+                depositCheck(r,PAYER,"CUSTOMER TEST",doc,"BANK_RECORD",false));
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        com.fasterxml.jackson.databind.node.ObjectNode legacy = mapper.valueToTree(r.getPayoutEvidence());
+        ((com.fasterxml.jackson.databind.node.ObjectNode)legacy.get("cancellation")).remove("transferredRight");
+        r.setPayoutEvidence(mapper.treeToValue(legacy,com.hotel.backend.entity.PayoutEvidence.class));
+        paymentRefundRepository.saveAndFlush(r);
+        var pending = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertTrue(pending.isPayoutReconciliationRequired());
+        assertNull(pending.getRefundQrCodeUrl());
+        assertNull(pending.getTransferContent());
+        assertNull(pending.getCancellationReceipt().holder());
+        assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,"CUSTOMER TEST",doc,"BANK_RECORD",true),manager));
+        assertNull(paymentRefundService.recordSePayOutgoing(id,outgoingFor(r),r.getAmount(),issued.getTransferContent()));
+        assertTrue(r.isPayoutReconciliationRequired());
+        assertEquals(0,postedRefunds(id));
+        assertNull(paymentRefundService.getManualDetails(id).getCancellationReceipt().deliveredTo());
+    }
+
+    @Test
+    void legacyCashAgreementRequiresStoppingTheClaimBeforeClarification() throws Exception {
+        var r = heldCancellation();
+        var id = r.getId();
+        var drawer = r.getCashClaimShiftId();
+        var owner = r.getCashClaimUserId();
+        var staff = userRepository.findById(owner).orElseThrow();
+        var admin = userRepository.save(admin());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        com.fasterxml.jackson.databind.node.ObjectNode legacy = mapper.valueToTree(r.getPayoutEvidence());
+        var doc = "Thỏa thuận 21/12 mục 8";
+        legacy.put("receiver","Cường").put("receiverKey","proxy-old").put("mandate",doc);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)legacy.get("cancellation")).put("holder","Cường").remove("transferredRight");
+        r.setPayoutEvidence(mapper.treeToValue(legacy,com.hotel.backend.entity.PayoutEvidence.class));
+        paymentRefundRepository.saveAndFlush(r);
+        var prior = paymentRefundService.cashStatus(id,BANK_SCREEN,admin);
+        assertTrue(prior.isVerificationRequired());
+        assertFalse(prior.isMayHandOver());
+        assertThrows(org.springframework.security.access.AccessDeniedException.class, () -> paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),staff));
+        assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",false),admin));
+        assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,"An",doc,"DEPOSIT_REGISTER",true),admin));
+        var verified = paymentRefundService.verifyPayout(id,depositCheck(r,PAYER,"Cường",doc,"DEPOSIT_REGISTER",true),admin);
+        assertEquals("Cường",verified.getCancellationReceipt().holder());
+        assertEquals(owner,r.getCashClaimUserId());
+        assertEquals(drawer,r.getCashClaimShiftId());
+        assertNull(r.getCashScreenHash());
+        assertEquals(0,postedRefunds(id));
+        assertEquals(500000L,paymentRefundService.cashStatus(id,BANK_SCREEN,staff).getAvailableCash());
+    }
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())

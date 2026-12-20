@@ -54,7 +54,7 @@ final class PayoutAuthority {
                 || (e.expires() != null && !at.isBefore(e.expires()))
                 || (!Objects.equals(e.payerKey(),e.receiverKey()) && blank(e.mandate()))) return false;
         if (CancellationPayee.applies(r) || e.cancellation() != null) {
-            if (!CancellationPayee.bound(r, e)) return false;
+            if (!CancellationPayee.bound(r, e) || CancellationPayee.roleUnconfirmed(e)) return false;
         } else if (p.getCashOrigin() != null && !Objects.equals(p.getCashOrigin().key(),e.payerKey())) return false;
         if (e.receiverKey().equals(e.payerKey()) && !matches(e.payer(), e.receiver())) return false;
         if (p.getCashOrigin() != null && !matches(p.getCashOrigin().name(), e.payer())) return false;

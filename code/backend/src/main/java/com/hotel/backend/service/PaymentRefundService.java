@@ -988,7 +988,8 @@ public class PaymentRefundService {
             row.put("decision", e.cancellation().decision());
             row.put("checkedVersion", e.cancellation().version());
             row.put("originalReceipt", e.cancellation().receipt());
-            row.put("rightHolder", e.cancellation().holder());
+            if (CancellationPayee.roleUnconfirmed(e)) row.put("roleUnconfirmed", true);
+            else row.put("rightHolder", e.cancellation().holder());
         }
         row.put("verifiedAt", e.verifiedAt());
         row.put("verifiedBy", e.verifier());

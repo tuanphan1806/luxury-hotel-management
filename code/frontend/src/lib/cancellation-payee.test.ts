@@ -60,6 +60,26 @@ describe("cancellation recipient on the current receipt", () => {
       linked:true, payer:"Bình",holder:"Cường",receiver:"Cường",method:"BANK_RECORD",mandate:agreed.mandate } };
     expect(cancellationCheck(current,null,true,true).verification?.receiverKey).toBe("HOLDER");
   });
+  it("keeps an unclassified legacy agreement pending until the manager selects its actual role", () => {
+    const receipt = {linked:true, payer:"Bình", receiver:"Cường", method:"BANK_RECORD",
+      roleUnconfirmed:true, mandate:"Thỏa thuận 21/12 mục 4"};
+    for(const bank of [false,true]) {
+      const old = {...item, accountHolderName:"Cường", cancellationReceipt: receipt};
+      expect(cancellationCheck(old,null,true,bank).ready).toBe(false);
+      for (const legacyRole of ["DELEGATE","HOLDER"] as const) {
+        const choice = {key:"A/0",legacyRole};
+        expect(cancellationCheck(old,choice,false,bank).ready).toBe(false);
+        const v = cancellationCheck(old,choice,true,bank).verification;
+        expect(v?.receiverKey).toBe(legacyRole);
+        expect(v?.receiver).toBe(receipt.receiver);
+        expect(v?.mandate).toBe(receipt.mandate);
+        expect(cancellationCheck({...old,refundVersion:1},choice,true,bank).ready).toBe(false);
+        expect(cancellationCheck({...old,accountHolderName:"An"},choice,true,true).ready).toBe(false);
+        expect(cancellationCheck({...old,payoutStartedAt:"ongoing"},choice,true,bank).ready).toBe(false);
+        expect(cancellationCheck({...old,cancellationReceipt:{...receipt,paid:true}},choice,true,bank).ready).toBe(false);
+      }
+    }
+  });
   it("retains leading zeros and the reviewed destination, and requires mandate for a different holder", () => {
     const qr = {...item, accountNumber:"00001234",bankCode:"NCB",bankName:"NCB",accountHolderName:"Cường"};
     expect(cancellationCheck(qr,{...draft,proxy:false},true,true).ready).toBe(false);

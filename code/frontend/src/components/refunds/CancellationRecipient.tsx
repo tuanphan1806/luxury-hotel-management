@@ -48,9 +48,15 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
     <p>{t("Chứng từ cọc","Deposit receipt")} · {c.reference || item.transactionId}</p>
     {c.paid && !c.deliveredTo && <p>{t("Phiếu cũ chưa ghi nhận danh tính khách thực nhận.","Legacy receipt with no recorded recipient.")}</p>}
     {(c.payer || proxy) && <p>{t("Người nộp tiền","Payer")} · <b>{payer}</b></p>}
+    {c.roleUnconfirmed && <>
+      <p role="status">{c.paid
+        ? t("Phiếu cũ chưa phân biệt nhận thay và chuyển quyền.","The old receipt did not distinguish delegation from assignment.")
+        : t("Cần đối chiếu thỏa thuận cũ để xác định quyền nhận.","Check the original agreement to determine entitlement.")}</p>
+      {!c.paid && <p>{t("Người ghi trên thỏa thuận","Named in agreement")} · <b>{c.receiver}</b></p>}
+    </>}
     {c.holder && (agreement || c.proxy || c.paid) && <p>{t("Người có quyền nhận","Entitled recipient")} · {c.holder}</p>}
-    {c.mandate && (agreement || check.keepDelegate || c.paid) && <p>{t("Căn cứ","Authority")} · {c.mandate}</p>}
-    {c.receiver && !c.paid && (held || !edit || agreement) && (!c.proxy || check.keepDelegate) && <p>{c.proxy ? t("Người nhận thay","Delegate") : t("Người nhận tiền","Recipient")} · <b>{c.receiver}</b></p>}
+    {c.mandate && (agreement || check.keepDelegate || c.paid || c.roleUnconfirmed) && <p>{t("Căn cứ","Authority")} · {c.mandate}</p>}
+    {c.receiver && !c.paid && !c.roleUnconfirmed && (held || !edit || agreement) && (!c.proxy || check.keepDelegate) && <p>{c.proxy ? t("Người nhận thay","Delegate") : t("Người nhận tiền","Recipient")} · <b>{c.receiver}</b></p>}
     {c.paid && <>
       {c.deliveredTo && <p>{t("Người thực nhận","Paid to")} · <b>{c.deliveredTo}</b>{c.proxy && <> {t("(nhận thay)","(delegate)")}</>}</p>}
       {c.operator && <p>{bank ? t("Người mở lệnh QR","QR initiated by") : t("Người giao tiền","Paid by")} · #{c.operator} · {time(c.transferredAt)}</p>}
@@ -70,15 +76,22 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
           <option value="">{t("Chọn chứng từ đã đối chiếu","Choose checked document")}</option>
           {methods.map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>}
-      {source && !held && !agreement && (edit || existing) && <fieldset disabled={!edit}>
+      {edit && c.roleUnconfirmed && <fieldset>
+        <legend className="font-bold">{t("Quyền nhận theo thỏa thuận","Entitlement under the agreement")}</legend>
+        <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={data.legacyRole==="DELEGATE"}
+          onChange={()=>update({legacyRole:"DELEGATE"})}/>{t("Nhận thay cho","Collecting for")} {payer}</label>
+        <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={data.legacyRole==="HOLDER"}
+          onChange={()=>update({legacyRole:"HOLDER"})}/>{t("Đã chuyển quyền cho","Rights assigned to")} {c.receiver}</label>
+      </fieldset>}
+      {source && !held && !agreement && !c.roleUnconfirmed && (edit || existing) && <fieldset disabled={!edit}>
         <legend className="font-bold">{t("Người nhận tiền","Recipient")}</legend>
         <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={!proxy}
           onChange={()=>update({proxy:false,receiver:undefined,mandate:undefined,transferRight:false})}/>{t("Chính người nộp","Original payer")}</label>
         <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={proxy}
           onChange={()=>update({proxy:true})}/>{check.transferRight ? t("Người có quyền theo thỏa thuận","Entitled by agreement") : t("Người nhận thay","Delegate")}</label>
       </fieldset>}
-      {edit && held && source && <label className="block"><input type="checkbox" checked={proxy} onChange={e=>update({proxy:e.target.checked,transferRight:false})}/> {check.transferRight ? t("Người có quyền theo thỏa thuận","Entitled by agreement") : t("Người nhận thay","Delegate")}</label>}
-      {edit && proxy && <>
+      {edit && held && source && !c.roleUnconfirmed && <label className="block"><input type="checkbox" checked={proxy} onChange={e=>update({proxy:e.target.checked,transferRight:false})}/> {check.transferRight ? t("Người có quyền theo thỏa thuận","Entitled by agreement") : t("Người nhận thay","Delegate")}</label>}
+      {edit && proxy && !c.roleUnconfirmed && <>
         <label className="block">{check.transferRight ? t("Họ tên người có quyền nhận","Entitled recipient name") : t("Họ tên người nhận thay","Delegate name")}
           <input autoComplete="off" className={field} readOnly={bank} maxLength={100} value={bank ? item.accountHolderName : data.receiver ?? (c.proxy ? c.receiver : "") ?? ""}
             onChange={e=>update({receiver:e.target.value,transferRight:false})}/></label>
@@ -98,7 +111,9 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
         <p className="text-xs leading-5">{t("Đối chiếu đúng người, khoản và thời hạn. Ghi ngày và mục trong sổ ủy quyền, sổ liên hệ qua kênh đã xác minh hoặc thỏa thuận. Nếu có thời hạn, thêm “đến 31/12/2026 18:00” (giờ Việt Nam).","Check the parties, amount and validity. Enter a dated entry in the authority register, verified contact register or agreement. For expiry, append “until 31/12/2026 18:00” (Vietnam time).")}</p>
       </>}
       {!check.validLimit && <p role="alert">{t("Thời hạn không hợp lệ hoặc đã hết hạn.","Invalid or expired authority.")}</p>}
-      {mismatch && <p role="alert">{agreement ? t("Tài khoản chưa khớp người có quyền theo thỏa thuận.","Destination does not match the agreement.") : t("Khác chủ tài khoản. Kiểm tra căn cứ nhận thay trước khi chuyển.","Account holder differs. Check the delegation before transferring.")}</p>}
+      {mismatch && <p role="alert">{c.roleUnconfirmed
+        ? t("Chủ tài khoản chưa khớp người ghi trên thỏa thuận. Hãy đối chiếu lại.","The account holder differs from the person in the agreement. Check the destination.")
+        : agreement ? t("Tài khoản chưa khớp người có quyền theo thỏa thuận.","Destination does not match the agreement.") : t("Khác chủ tài khoản. Kiểm tra căn cứ nhận thay trước khi chuyển.","Account holder differs. Check the delegation before transferring.")}</p>}
       {edit && held && <><label className="block"><input type="checkbox" checked={!!data.stopped} onChange={e=>update({stopped:e.target.checked})}/> {t("Đã dừng giao, xác minh chưa chi và không còn lệnh đang chạy.","Stopped, verified unpaid and no active attempt.")}</label>
         <label className="block">{t("Căn cứ chưa giao","Evidence of non-payment")}<input className={field} maxLength={220} autoComplete="off" value={data.reason ?? ""} onChange={e=>update({reason:e.target.value})}/></label></>}
       {edit && (verification || held) && <button type="button" className={button} disabled={!verification || busy}

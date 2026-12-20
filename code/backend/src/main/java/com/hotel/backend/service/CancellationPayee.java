@@ -82,11 +82,15 @@ final class CancellationPayee {
         return "PROXY".equals(v.receiverKey());
     }
 
-    // Older receipts captured the holder alongside the agreement, before the explicit choice existed.
+    // The old form only offered PROXY. Its holder was derived from the document title,
+    // so it cannot distinguish a delegation from an assignment.
+    static boolean roleUnconfirmed(PayoutEvidence e) {
+        return e != null && e.cancellation() != null && e.cancellation().transferredRight() == null
+                && agreement(e.mandate());
+    }
+
     private static boolean transferred(PayoutEvidence e) {
-        var c = e.cancellation();
-        if (c.transferredRight() != null) return c.transferredRight();
-        return agreement(e.mandate()) && Objects.equals(c.holder(),e.receiver());
+        return Boolean.TRUE.equals(e.cancellation().transferredRight());
     }
 
     private static boolean recordedReference(String reference) {
@@ -151,13 +155,18 @@ final class CancellationPayee {
         if (proxy && retired.contains(registerKey(v.mandate())))
             throw invalid("Căn cứ đã hết hiệu lực. Cần đối chiếu xác nhận mới cho đúng khoản.");
         boolean transfer = proxy && "HOLDER".equals(v.receiverKey());
+        // An active ambiguous reference can be clarified once, without replacing its
+        // beneficiary, register entry or expiry. Revocation still retires the reference.
+        if (keepsRight(r,prior) && roleUnconfirmed(prior)
+                && (!proxy || !registerKey(prior.mandate()).equals(registerKey(v.mandate()))))
+            throw invalid("Đối chiếu vai trò người nhận trên đúng thỏa thuận đã lưu trước khi chi.");
         if (keepsRight(r,prior) && transferred(prior)
                 && (!proxy || !Objects.equals(prior.mandate(), v.mandate())
                 || !Objects.equals(prior.expires(),v.expires())
                 || !StayRefundRights.canonical(prior.receiver()).equals(StayRefundRights.canonical(v.receiver()))))
             throw invalid("Đang có thỏa thuận còn hiệu lực. Đối chiếu đúng người có quyền trước khi chi.");
         if (keepsRight(r,prior) && proxy && prior.mandate() != null && registerKey(prior.mandate()).equals(registerKey(v.mandate()))
-                && (transferred(prior) != transfer || !Objects.equals(prior.expires(),v.expires())
+                && ((!roleUnconfirmed(prior) && transferred(prior) != transfer) || !Objects.equals(prior.expires(),v.expires())
                 || !StayRefundRights.canonical(prior.receiver()).equals(StayRefundRights.canonical(v.receiver()))))
             throw invalid("Căn cứ đã lưu chỉ áp dụng cho người nhận và thời hạn đã xác minh.");
         if (v.payer().strip().length() < 2 || v.receiver().strip().length() < 2)
@@ -179,16 +188,17 @@ final class CancellationPayee {
         var c = recorded ? e.cancellation() : null;
         boolean usable = recorded && (paid ? r.getActualRefundAmount() != null
                 : keepsRight(r,e) || recordingExistingTransfer(r));
-        boolean delegated = usable && !e.payerKey().equals(e.receiverKey()) && !transferred(e);
+        boolean unconfirmed = usable && roleUnconfirmed(e);
+        boolean delegated = usable && !unconfirmed && !e.payerKey().equals(e.receiverKey()) && !transferred(e);
         var p = r.getPaymentTransaction();
         return new CancellationReceipt(r.getCancellationId(), recorded ? c.receipt() : p == null ? null : p.getTxnRef(),
                 recorded ? c.version() : null, paid ? (usable ? e.payer() : null) : knownPayer(r),
-                recorded && (usable || knownPayer(r) != null) ? e.basis() : null, usable ? c.holder() : null,
+                recorded && (usable || knownPayer(r) != null) ? e.basis() : null, usable && !unconfirmed ? c.holder() : null,
                 usable ? e.receiver() : null, delegated, usable ? e.mandate() : null,
                 usable ? e.verifier() : null, usable ? e.verifiedAt() : null,
                 paid && usable ? e.receiver() : null,
                 paid ? (r.requiresCashClaim() ? r.getCashClaimUserId() : r.getBankPayoutUserId()) : null,
                 paid ? r.getManualTransferredAtUtc() : null, r.getCompletionMethod(), r.getCashClaimShiftId(),
-                r.getCashSource(), paid, linked(r));
+                r.getCashSource(), paid, linked(r), unconfirmed ? Boolean.TRUE : null);
     }
 }
