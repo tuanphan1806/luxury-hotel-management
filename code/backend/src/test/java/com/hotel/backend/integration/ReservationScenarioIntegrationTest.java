@@ -2331,6 +2331,30 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
+    void alreadyReceivedDebitCanSettleAfterDeskReportsUnknown() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var issued = verifiedBankBegin(id,admin);
+        // Same persisted ordering as the provider's receipt transaction followed
+        // by the desk report, before the worker can acquire the refund lock.
+        var debit = outgoingFor(r);
+        debit.setProviderOccurredAtUtc(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        entityManager.flush();
+        assertTrue(paymentRefundService.getManualDetails(id).isBankDebitReported());
+        reportUncertain(r,admin);
+        var locked = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertTrue(locked.isPayoutReconciliationRequired());
+        assertNull(locked.getRefundQrCodeUrl());
+        assertNull(locked.getEarlierTransferOnly());
+        assertEquals(0,postedRefunds(id));
+        assertNotNull(paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent()));
+        assertEquals(RefundCompletionMethod.SEPAY_WEBHOOK,r.getCompletionMethod());
+        assertEquals(50_000L,r.disbursedAmount());
+        assertEquals(1,postedRefunds(id));
+    }
+
+    @Test
     void earlierDebitArrivingDuringCancellationReviewPostsExactlyOnce() {
         var r = cancelledAdvance(false);
         var admin = userRepository.save(admin());

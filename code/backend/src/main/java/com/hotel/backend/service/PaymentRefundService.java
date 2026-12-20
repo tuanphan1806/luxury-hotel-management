@@ -2075,8 +2075,10 @@ public class PaymentRefundService {
         boolean anotherOperator = refund.getPayoutStartedAt() != null
                 && !ownsPayout(refund, operator);
         boolean reconcile = !notSent || anotherOperator || requiresBankReconciliation(refund);
+        // Ingestion commits before matching. A queued debit still needs the operator's
+        // cutoff. The debit itself blocks manual confirmation until it is reconciled.
         if (CancellationPayee.applies(refund) && !notSent && !refund.isPayoutReconciliationRequired()
-                && refund.getBankPayoutUserId() != null && !hasOutgoingEvidence(refund)
+                && refund.getBankPayoutUserId() != null
                 && PayoutAuthority.validAt(refund,refund.getPayoutStartedAt()))
             refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(Instant.now()));
         refund.setPayoutReconciliationRequired(reconcile);
