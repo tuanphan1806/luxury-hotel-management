@@ -8,6 +8,9 @@ import com.hotel.backend.exception.AppException;
 import com.hotel.backend.exception.ErrorCode;
 
 import java.text.Normalizer;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -22,6 +25,10 @@ final class StayRefundRights {
     private boolean disputed;
 
     StayRefundRights(long reservationId, List<ReservationRoom> rooms) {
+        // Older desk versions signed one total for several receipts. Verify it
+        // as one agreement without merging receipts from different signers.
+        record Agreement(StayTerms.Consent consent, long guest, long operator, String time) {}
+        var totals = new HashMap<Agreement, Long>();
         for (var room : rooms) {
             for (var transfer : room.terms().transfers()) {
                 var consent = transfer.consent();
@@ -32,14 +39,36 @@ final class StayRefundRights {
                 }
                 assigned.add(id);
                 if (consent.right() != StayTerms.Right.FINAL_SETTLER || consent.reservationId() != reservationId
-                        || consent.slotId() != room.getId() || consent.total() < transfer.amount()) disputed = true;
+                        || consent.slotId() != room.getId() || consent.roomId() <= 0 || missing(consent.roomName())
+                        || missing(consent.revision()) || transfer.amount() <= 0 || transfer.guestId() <= 0
+                        || transfer.operatorId() <= 0 || !timestamp(transfer.confirmedAt())) disputed = true;
+                totals.merge(new Agreement(consent, transfer.guestId(), transfer.operatorId(), transfer.confirmedAt()),
+                        transfer.amount(), Long::sum);
                 if (consent.verified() != null) {
+                    var check = consent.verified();
+                    if (check.operatorId() <= 0 || !timestamp(check.verifiedAt())
+                            || missing(check.revision()) || missing(check.basis())) disputed = true;
                     if (person != null && !person.equals(consent.verified())) disputed = true;
                     person = consent.verified();
                 }
             }
         }
+        if (totals.entrySet().stream().anyMatch(e -> e.getKey().consent().total() != e.getValue())) disputed = true;
         if (assigned.stream().anyMatch(historical::contains)) disputed = true;
+    }
+
+    private static boolean missing(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static boolean timestamp(String value) {
+        if (missing(value)) return false;
+        try {
+            Instant.parse(value);
+            return true;
+        } catch (DateTimeParseException invalid) {
+            return false;
+        }
     }
 
     Set<String> assigned() { return Set.copyOf(assigned); }

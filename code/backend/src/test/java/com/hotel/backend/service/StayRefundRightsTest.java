@@ -8,10 +8,34 @@ import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.*;
 
 class StayRefundRightsTest {
+    @Test
+    void partialDelegationEvidenceCannotAuthorizePayment() {
+        var room = new com.hotel.backend.entity.ReservationRoom();
+        room.setId(6L);
+        var noRoom = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,0,null,0,100000,"v1",null);
+        var noRevision = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0,100000,null,null);
+        var full = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0,100000,"v1",null);
+        String confirmed = "2026-12-19T01:00:00Z";
+        for (var bad : List.of(
+                new StayTerms.Transfer("a",100000,17,1,confirmed,noRoom),
+                new StayTerms.Transfer("a",100000,17,1,confirmed,noRevision),
+                new StayTerms.Transfer("a",100000,17,0,null,full),
+                new StayTerms.Transfer("a",50000,17,1,confirmed,full))) {
+            room.setSettlementTerms(new StayTerms(Map.of(),List.of(),0,null,null,List.of(bad)));
+            assertThat(new StayRefundRights(1,List.of(room)).disputed(List.of())).isTrue();
+        }
+        // Older agreements could cover two receipts together. Keep the entire group valid.
+        var first = new StayTerms.Transfer("a",50000,17,1,confirmed,full);
+        var second = new StayTerms.Transfer("b",50000,17,1,confirmed,full);
+        room.setSettlementTerms(new StayTerms(Map.of(),List.of(),0,null,null,List.of(first,second)));
+        assertThat(new StayRefundRights(1,List.of(room)).disputed(List.of())).isFalse();
+    }
+
     @Test
     void legacyTransferDoesNotDelegateEvenAfterSavingTheStatementAgain() throws Exception {
         var json = new ObjectMapper();
