@@ -880,6 +880,38 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R18 do not select a pending cash claim just because it belongs to this booking", async ({request,page}) => {
+  const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
+  const c = counter(d);
+  const own = await c.pay(await c.read(), 0, "CASH", 1000000);
+  const v = await c.read();
+  await c.send(v, 0, "REFUND", {payerId:v.rooms[0].guests[0].id, paymentId:own.transactionId, amount:100000,
+    confirmed:true, channel:"CASH_AT_COUNTER"});
+  const qr = await c.pay(await c.read(), 1, "SEPAY", 900000);
+  await settleThroughSignedWebhook(request, await d.api.read<BankPayment>("/api/payments/" + qr.transactionId), 1800, 900001);
+  const pending = async () => (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
+  const outside = (await pending()).find(r => r.amount === 1)!;
+  await qaData(await d.api.patch("/api/payments/refunds/" + outside.refundId + "/cancel", {reason:"QA đổi kênh"}));
+  const user = await createShiftStaff(request, d.api.token);
+  const staff = await desk(request, user.username, user.password);
+  const end = await openStaffShift(request, d.api.token, staff.token);
+  try {
+    await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
+    await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+    const button = page.getByRole("button", {name:/Lập lại khoản hoàn ngoài lệnh/});
+    await button.click();
+    await page.getByText("Tiền mặt tại quầy", {exact:true}).last().click();
+    const restored = page.waitForResponse(r => r.request().method()==="PATCH" && r.url().endsWith("/refund"));
+    await page.getByRole("button", {name:"Xác nhận tạo hoàn tiền", exact:true}).click();
+    expect((await restored).ok()).toBeTruthy();
+    await expect(button).toHaveCount(0);
+    expect((await pending()).map(r=>r.amount).sort((a,b)=>a-b)).toEqual([1,100000]);
+    expect(await page.locator("#dashboard-confirm-title").count()).toBe(0);
+  } finally {
+    await end((await desk(request,user.username,user.password)).token);
+  }
+});
+
 test("Desk R16 a withdrawn legacy proposal stays cancelled when its credit is consumed", async ({request}) => {
   const d = await folioStay(request, "QA old", 1, 2, 1800000, 900000);
   legacyTerms(d.stay.id, 2, 150000, 0, 0, 0);

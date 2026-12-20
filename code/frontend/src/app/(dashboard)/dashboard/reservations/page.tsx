@@ -2283,7 +2283,12 @@ export default function ReservationsManagement() {
       clearIdempotencyKey(operationScope);
       setRefundMethodTarget(null);
       await loadReservations();
-      if (refundChannel === "MANUAL_BANK_TRANSFER") {
+      if ((selectedReservation.roomTypes?.reduce((sum,line)=>sum+line.quantity,0) ?? 0)>1) {
+        // Reissuing may restore several sources. A different pending claim can have the same channel.
+        await loadPendingRefunds();
+        showToast(localize("Đã lập lại khoản hoàn. Kiểm tra đúng nguồn và người nhận trên phiếu trước khi chi.",
+          "Refund reissued. Check its receipt and recipient before handover."), "success");
+      } else if (refundChannel === "MANUAL_BANK_TRANSFER") {
         await openReadyManualRefundForReservation(selectedReservation.id);
         showToast("Đã tạo yêu cầu hoàn QR; hệ thống sẽ chờ ngân hàng xác nhận tự động.", "success");
       } else {
