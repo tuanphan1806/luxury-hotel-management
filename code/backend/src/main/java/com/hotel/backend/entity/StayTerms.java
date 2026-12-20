@@ -15,10 +15,11 @@ public record StayTerms(Map<String, Long> reserved, List<RoomFolioSelection.Unit
     }
     // Missing consent is the historical use-only agreement. Never infer it from a comment or a payer.
     public enum Right { FINAL_SETTLER }
-    public record Verification(long guestId, String name, long operatorId, long shiftId, String verifiedAt,
+    // A recorded zero is the administrator's no-drawer context. Missing evidence must stay absent.
+    public record Verification(long guestId, String name, long operatorId, Long shiftId, String verifiedAt,
                                String basis, String revision) {}
     public record Consent(Right right, long reservationId, long slotId, long roomId, String roomName,
-                          long shiftId, long total, String revision, Verification verified) {
+                          Long shiftId, long total, String revision, Verification verified) {
         public Consent verify(Verification person) {
             return new Consent(right, reservationId, slotId, roomId, roomName, shiftId, total, revision, person);
         }

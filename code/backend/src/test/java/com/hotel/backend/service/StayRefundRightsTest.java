@@ -14,12 +14,49 @@ import static org.assertj.core.api.Assertions.*;
 
 class StayRefundRightsTest {
     @Test
+    void aMissingShiftIsNotEvidenceOfAnAdministratorConfirmation() throws Exception {
+        var json = new ObjectMapper();
+        var room = new com.hotel.backend.entity.ReservationRoom();
+        room.setId(6L);
+        var consent = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0L,100000,"v1",person());
+        var move = new StayTerms.Transfer("a",100000,17,1,"2026-12-19T01:00:00Z",consent);
+        var terms = new StayTerms(Map.of(),List.of(),0,null,null,List.of(move));
+        room.setSettlementTerms(terms);
+        var valid = new StayRefundRights(1,List.of(room));
+        assertThat(StayRefundRights.matches(claimFor(person()), viewFor(valid))).isTrue();
+        for (String path : List.of("/transfers/0/consent", "/transfers/0/consent/verified")) {
+            var tree = json.valueToTree(terms);
+            ((com.fasterxml.jackson.databind.node.ObjectNode) tree.at(path)).remove("shiftId");
+            room.setSettlementTerms(json.treeToValue(tree, StayTerms.class));
+            var rights = new StayRefundRights(1,List.of(room));
+            assertThat(StayRefundRights.matches(claimFor(person()), viewFor(rights))).as(path).isFalse();
+        }
+    }
+
+    private static PaymentRefund claimFor(StayTerms.Verification person) {
+        var claim = PaymentRefund.builder().build();
+        StayRefundRights.bind(claim, 17, person);
+        return claim;
+    }
+
+    private StaySettlementService.View viewFor(StayRefundRights rights) {
+        var line = org.mockito.Mockito.mock(StaySettlementService.Line.class);
+        var guest = new StaySettlementService.Person(person().guestId(),person().name());
+        org.mockito.Mockito.when(line.guests()).thenReturn(List.of(guest));
+        var view = org.mockito.Mockito.mock(StaySettlementService.View.class);
+        org.mockito.Mockito.when(view.finalSettler()).thenReturn(guest);
+        boolean disputed = rights.disputed(List.of(line));
+        org.mockito.Mockito.when(view.disputed()).thenReturn(disputed);
+        return view;
+    }
+
+    @Test
     void partialDelegationEvidenceCannotAuthorizePayment() {
         var room = new com.hotel.backend.entity.ReservationRoom();
         room.setId(6L);
-        var noRoom = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,0,null,0,100000,"v1",null);
-        var noRevision = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0,100000,null,null);
-        var full = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0,100000,"v1",null);
+        var noRoom = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,0,null,0L,100000,"v1",null);
+        var noRevision = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0L,100000,null,null);
+        var full = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER,1,6,3,"101",0L,100000,"v1",null);
         String confirmed = "2026-12-19T01:00:00Z";
         for (var bad : List.of(
                 new StayTerms.Transfer("a",100000,17,1,confirmed,noRoom),
@@ -49,7 +86,7 @@ class StayRefundRightsTest {
     }
 
     private StayTerms.Verification person() {
-        return new StayTerms.Verification(19, "Đỗ Hà", 2, 12, "2026-12-20T01:00:00Z",
+        return new StayTerms.Verification(19, "Đỗ Hà", 2, 12L, "2026-12-20T01:00:00Z",
                 "DESK_CONFIRMED_FINAL_SETTLER", "v1");
     }
 

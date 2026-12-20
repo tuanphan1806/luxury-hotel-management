@@ -44,13 +44,14 @@ final class StayRefundRights {
                 assigned.add(id);
                 if (consent.right() != StayTerms.Right.FINAL_SETTLER || consent.reservationId() != reservationId
                         || consent.slotId() != room.getId() || consent.roomId() <= 0 || missing(consent.roomName())
+                        || consent.shiftId() == null || consent.shiftId() < 0
                         || missing(consent.revision()) || transfer.amount() <= 0 || transfer.guestId() <= 0
                         || transfer.operatorId() <= 0 || !timestamp(transfer.confirmedAt())) disputed = true;
                 totals.merge(new Agreement(consent, transfer.guestId(), transfer.operatorId(), transfer.confirmedAt()),
                         transfer.amount(), Long::sum);
                 if (consent.verified() != null) {
                     var check = consent.verified();
-                    if (check.operatorId() <= 0 || !timestamp(check.verifiedAt())
+                    if (check.operatorId() <= 0 || check.shiftId() == null || check.shiftId() < 0 || !timestamp(check.verifiedAt())
                             || missing(check.revision()) || missing(check.basis())) disputed = true;
                     if (person != null && !person.equals(consent.verified())) disputed = true;
                     person = consent.verified();

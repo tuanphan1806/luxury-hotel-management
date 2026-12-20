@@ -87,7 +87,7 @@ class StayTransferSourceTest {
             prices.add(new RoomDepartureService.Charge(slot, 1, 0, BigDecimal.valueOf(900000),
                     BigDecimal.ZERO, BigDecimal.ZERO));
         }
-        var consent = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER, 1, 1, 1, "101", 0, amount, "v1", null);
+        var consent = new StayTerms.Consent(StayTerms.Right.FINAL_SETTLER, 1, 1, 1, "101", 0L, amount, "v1", null);
         var transfer = new StayTerms.Transfer(key, amount, payer, 2, "2026-12-20T01:00:00Z", delegated ? consent : null);
         var json = new ObjectMapper();
         var stored = json.valueToTree(new StayTerms(Map.of(), List.of(), 0, null, null, List.of(transfer)));
