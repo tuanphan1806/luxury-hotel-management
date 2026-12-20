@@ -67,7 +67,8 @@ public class StaySettlementService {
                        long due, long surplus, long groupSurplus, long shared, long free, long held, long waiting, long capacityUsed,
                        boolean blocked, boolean legacy, List<Line> rooms, List<StaySources.Source> sources,
                        List<StaySources.Claim> claims, Map<String, Long> refundable, List<RoomFolio.ServiceLine> services,
-                       long remainingFee, Set<String> settlerSources, Person finalSettler, boolean disputed) {}
+                       long remainingFee, Set<String> settlerSources, Person finalSettler, boolean disputed,
+                       boolean unresolvedTransfer) {}
     private record State(View view, StaySources money, StayRefundRights rights, List<ReservationRoom> all,
                          Map<Long,RoomDepartureService.Charge> charges, LocalDateTime valuedAt) {
         Line line(long id) {
@@ -95,6 +96,7 @@ public class StaySettlementService {
         var state = state(reservation, null);
         // Ignore only this QR's own hold when reopening its details.
         return state.charges().containsKey(slotId) && !state.view().legacy() && !state.money().groupBlocked
+                && !state.money().unresolvedTransfers.contains(slotId)
                 && state.money().claims.stream().noneMatch(c -> slotId.equals(c.slotId()) && !"SUCCEEDED".equals(c.status()))
                 && state.money().sources.stream().noneMatch(p -> slotId.equals(p.slotId())
                     && (p.unmatched() > 0 || "PENDING".equals(p.status()) && !paymentId.equals(p.paymentId())));
@@ -159,6 +161,7 @@ public class StaySettlementService {
         var funding = folios.funding(id, issued, obligations);
         var ledger = refunds.checkoutFunds(id, obligations);
         var money = new StaySources(funding, all, obligations, costs, ledger);
+        boolean unresolved = !money.unresolvedTransfers.isEmpty();
         long free = StayFunds.sum(money.free);
         long total = prices.projected().longValueExact() - issued;
         long common = prices.projected().longValueExact() - roomTotal;
@@ -181,7 +184,7 @@ public class StaySettlementService {
             long surplus = Math.max(0, paid - cost);
             excess += surplus;
             boolean blocked = legacy || money.groupBlocked || money.blocked.contains(key);
-            long maximum = departed != null ? 0 : StayFunds.cap(cost, paid, free + credit);
+            long maximum = departed != null ? 0 : unresolved ? credit : StayFunds.cap(cost, paid, free + credit);
             var revision = revision(id, key, name, departed == null ? slot.getRoom().getVersion() : departed.getFolioNumber(),
                     slot.getRoom().getId(), persons, cost, services.get(key), terms.services(), terms.fee(), terms.handedOverAt(),
                     new TreeMap<>(terms.reserved()), terms.transfers(), freeVersion, blocked,
@@ -190,7 +193,8 @@ public class StaySettlementService {
             lines.add(new Line(key, name, departed == null ? "OPEN" : departed.getBillingMode().name(), persons, cost,
                     services.get(key), departed == null ? terms.fee() : departed.getAdditionalFee(), terms.services(), paid,
                     credit, maximum, due, surplus, blocked, terms.handedOverAt(), revision,
-                    money.reserved.getOrDefault(key, Map.of()), unused(money.privateFunds.getOrDefault(key, Map.of()), surplus),
+                    money.reserved.getOrDefault(key, Map.of()), money.unresolvedTransfers.contains(key)
+                    ? Map.of() : unused(money.privateFunds.getOrDefault(key, Map.of()), surplus),
                     terms.transfers()));
         }
         long applicable = funding.netPaid() - issued;
@@ -206,8 +210,10 @@ public class StaySettlementService {
                 balance.surplus(), balance.groupSurplus(), money.shared, free, money.held, money.waiting,
                 funding.netPaid() + money.pendingAcceptedRefunds + money.waiting,
                 legacy || money.groupBlocked || !money.blocked.isEmpty(), legacy, lines, money.sources, money.claims,
-                unused(money.free, Math.min(free, balance.groupSurplus())), options.services(), options.remainingFee() - fees,
-                rights.assigned(), verified == null ? null : new Person(verified.guestId(), verified.name()), rights.disputed(lines));
+                unresolved ? Map.of() : unused(money.free, Math.min(free, balance.groupSurplus())),
+                options.services(), options.remainingFee() - fees,
+                unresolved ? Set.of() : rights.assigned(), verified == null ? null : new Person(verified.guestId(), verified.name()),
+                unresolved || rights.disputed(lines), unresolved);
         return new State(view, money, rights, all, charges, valuedAt);
     }
 
@@ -421,7 +427,7 @@ public class StaySettlementService {
         if (r.getStatus() != ReservationStatus.CHECKED_IN) return false;
         var s = state(r,null);
         var charge = s.charges().get(instruction.slotId());
-        if (charge == null) return false;
+        if (charge == null || s.money().unresolvedTransfers.contains(instruction.slotId())) return false;
         var slot = charge.slot();
         var old = slot.terms();
         if (!old.reserved().equals(instruction.before())) return false;

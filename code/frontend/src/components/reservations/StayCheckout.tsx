@@ -27,7 +27,7 @@ type Source = {
 type View = {
   operator: string; revision: string; shiftId: number; rooms: Line[]; sources: Source[];
   claims: { id: string; paymentId: string; payerId?: number; recipientId?: number; recipientName?: string; slotId?: number; amount: number; status: string; channel: string }[];
-  settlerSources?: string[]; finalSettler?: Person; disputed?: boolean;
+  settlerSources?: string[]; finalSettler?: Person; disputed?: boolean; unresolvedTransfer?: boolean;
   total: number; gross: number; net: number; refunded: number; due: number; surplus: number;
   difference: number; commonCost: number; applicable: number; issued: number;
   groupSurplus: number; free: number; held: number; shared: number; waiting: number; capacityUsed?: number; remainingFee: number;
@@ -339,7 +339,10 @@ export default function StayCheckout(props: Props) {
       <div className="flex flex-wrap justify-between gap-1"><strong className="text-base">{groupLabel}</strong>
         <span>{t("Đang ở","In house")} · {active.length}/{view.rooms.length}</span></div>
       {view.surplus>0 && row(t("Dư cần xử lý","Credit to resolve"),view.surplus)}
-      {view.blocked && <p>{t("Đang chờ thu, hoàn hoặc đối soát. Kiểm tra lịch sử trước khi tiếp tục.","Payment, refund or reconciliation pending. Check history.")}</p>}
+      {view.unresolvedTransfer ? <p role="alert">{t(
+        "Chưa xác định được nguồn tiền chuyển chung. Hãy báo quản lý đối soát biên nhận trước khi hoàn hoặc chốt đơn.",
+        "The transferred credit cannot be traced. Ask a manager to reconcile the receipt before refunding or closing the booking."
+      )}</p> : view.blocked && <p>{t("Đang chờ thu, hoàn hoặc đối soát. Kiểm tra lịch sử trước khi tiếp tục.","Payment, refund or reconciliation pending. Check history.")}</p>}
       {whole && <>
         {row(t("Chi phí chưa lập hóa đơn","Unbilled charges"),view.total)}
         {row(t("Tiền đã thu","Accepted receipts"),view.sources.reduce((sum,p)=>sum+p.accepted,0))}
@@ -350,7 +353,7 @@ export default function StayCheckout(props: Props) {
         {row(view.difference<0?t("Chênh lệch ròng · Thu dư","Net difference · Credit")
           :t("Chênh lệch ròng","Net difference"),Math.abs(view.difference))}
       </>}
-      {row(t("Chung còn có thể sử dụng","Shared credit available"),view.free)}
+      {!view.unresolvedTransfer && row(t("Chung còn có thể sử dụng","Shared credit available"),view.free)}
       {view.held>0 && row(t("Giữ tạm cho QR","Temporary QR hold"),view.held)}
     </div>
     {view.legacy && <button type="button" className={button} onClick={props.legacy}>{t("Mở phiếu đang xử lý","Open active room folio")}</button>}

@@ -13,6 +13,7 @@ final class StaySources {
     final Map<Long, Map<String, Long>> reserved = new HashMap<>();
     final Map<String, PaymentTransaction> payments = new LinkedHashMap<>();
     final Set<Long> blocked = new HashSet<>();
+    final Set<Long> unresolvedTransfers = new HashSet<>();
     final List<Source> sources = new ArrayList<>();
     final List<Claim> claims = new ArrayList<>();
     long gross, returned, held, shared, waiting, pendingAcceptedRefunds;
@@ -30,20 +31,33 @@ final class StaySources {
         var byId = refunds.stream().filter(r -> r.getPaymentTransaction() != null)
                 .collect(Collectors.groupingBy(r -> r.getPaymentTransaction().getId()));
         var transfers = new HashMap<String, Long>();
+        for (var row : funding.payments()) payments.put(row.getId(), row);
         Set<Long> issued = new HashSet<>();
         for (var room : rooms) {
             if (room.getDeparture() != null && room.getDeparture().getBillingMode() == RoomBillingMode.SEPARATE) {
                 issued.add(room.getId());
             }
-            for (var move : room.terms().transfers()) transfers.merge(move.paymentId(), move.amount(), Math::addExact);
+            for (var move : room.terms().transfers()) {
+                // The room can change. The receipt, stay slot and payer cannot.
+                var receipt = payments.get(move.paymentId());
+                var tender = receipt == null ? null : receipt.getStayTender();
+                long moved = transfers.getOrDefault(move.paymentId(), 0L);
+                if (tender == null || !room.getId().equals(tender.slotId()) || tender.payerId() != move.guestId()
+                        || move.amount() <= 0 || move.amount() > value(receipt.getAcceptedAmount()) - moved) {
+                    unresolvedTransfers.add(room.getId());
+                    if (tender != null && tender.slotId() != null) unresolvedTransfers.add(tender.slotId());
+                    continue;
+                }
+                transfers.put(move.paymentId(), moved + move.amount());
+            }
         }
+        blocked.addAll(unresolvedTransfers);
         Set<String> shortPayments = new HashSet<>();
         for (var room : rooms) shortPayments.add(room.terms().shortPaymentId());
         var holds = new LinkedHashMap<String,Long>();
         long identified = 0;
         for (var payment : funding.payments()) {
             String id = payment.getId();
-            payments.put(id, payment);
             var tender = payment.getStayTender();
             Long slot = tender == null ? null : tender.slotId();
             Long payer = tender == null ? null : tender.payerId();

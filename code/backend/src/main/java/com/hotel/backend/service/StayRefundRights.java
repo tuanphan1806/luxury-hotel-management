@@ -33,6 +33,10 @@ final class StayRefundRights {
             for (var transfer : room.terms().transfers()) {
                 var consent = transfer.consent();
                 String id = transfer.paymentId();
+                if (missing(id)) {
+                    disputed = true;
+                    continue;
+                }
                 if (consent == null) {
                     historical.add(id);
                     continue;

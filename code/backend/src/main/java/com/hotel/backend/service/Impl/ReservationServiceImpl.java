@@ -3190,6 +3190,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         var scoped = settlements == null ? null : settlements.current(reservation);
         if (scoped != null) outstandingAmount = scoped.due();
         List<String> blockers = new ArrayList<>();
+        if (scoped != null && scoped.unresolvedTransfer()) {
+            blockers.add("Chưa xác định được nguồn tiền chuyển chung. Hãy đối soát trước khi chốt đơn.");
+        }
         if (scoped != null && scoped.surplus() > 0) blockers.add("Còn dư theo nguồn " + scoped.surplus() + " VND cần xử lý");
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN) {
             blockers.add("Reservation không ở trạng thái CHECKED_IN");
