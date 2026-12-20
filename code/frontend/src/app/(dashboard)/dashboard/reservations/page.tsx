@@ -3109,7 +3109,7 @@ export default function ReservationsManagement() {
       if (channel === "CASH_AT_COUNTER") {
         setConfirmAction({kind:"CASH_REFUND",preview:true,refund:{refundId,refundCode:refund.refundCode,
           refundChannel:channel,bookingId:reservation.id,reservationCode:reservation.reservationCode,amount,
-          status,transactionId:"",cancellationRefund:true}});
+          status,refundVersion:refund.refundVersion,transactionId:"",cancellationRefund:true}});
         return;
       }
       void openManualRefundDetails({ refundId, refundChannel: channel, bookingId: reservation.id, reservationCode: reservation.reservationCode, amount });

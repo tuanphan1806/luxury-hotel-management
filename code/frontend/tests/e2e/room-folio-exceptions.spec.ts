@@ -2453,7 +2453,7 @@ test("4B.2.4A cash guard and unsubmitted fields stay on one receipt",async({requ
   expect(await a.read("/api/reservations/"+r.bookingId)).toMatchObject({status:"CANCELLED"});
   await ntLocal(page);
   await openDesk(page,"/dashboard/reservations",{username:"admin",password:"123456"});
-  const nav=card(page,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true});
+  const nav=card(page,r).getByRole("button",{name:"Xác minh người nhận",exact:true});
   let writes=0;
   page.on("request",q=>{if(q.url().includes(r.refundId)&&/\/(verify-payout|begin-cash|cash-complete)$/.test(q.url()))writes++;});
   await nav.click();
@@ -2532,8 +2532,13 @@ test("4B.2.4A delegate cash confirmed once then reloaded from history",async({re
   expect([begins,finishes]).toEqual([1,1]);
   await expect(box).toBeHidden();
   await page.goto("/dashboard/reservations?reservationCode="+record.reservationCode);
-  const link=page.getByRole("button",{name:/Hồ sơ hoàn tiền.*500/}).first();
+  const link=page.getByRole("row").filter({hasText:record.reservationCode}).getByRole("button",{name:/Hồ sơ hoàn tiền.*500/});
+  const openedHistory=page.waitForResponse(x=>x.url().endsWith("/cash-status"));
   await link.click();
+  const response=await openedHistory;
+  expect(response.status()).toBe(200);
+  expect(response.request().postDataJSON().version).toEqual(expect.any(Number));
+  expect((await response.json()).refundId).toBe(r.refundId);
   await expect(form).toContainText("Người thực nhận · "+delegateName);
   await expect(form).toContainText("Người có quyền nhận · "+paidBy);
   await expect(form).toContainText("Người giao tiền");

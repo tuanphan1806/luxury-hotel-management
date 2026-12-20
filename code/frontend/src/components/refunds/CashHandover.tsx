@@ -222,7 +222,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
     <p id="dashboard-confirm-description">{item.reservationCode} · {item.refundCode} · {item.transactionReference}</p>
     <p className="text-lg font-bold tabular-nums">{formatVND(item.amount)}</p>
     {!item.cancellationReceipt && receiver && !item.verificationRequired && <p className="font-bold">{item.originalPayerName && !item.verifiedReceiver && !item.refundDetail?.recipientId ? t("Người nộp gốc và người nhận","Original payer and recipient") : t("Người nhận","Recipient")} · {receiver} {(item.refundDetail?.recipientId || item.originalPayerId) && !item.verifiedReceiver ? "#" + (item.refundDetail?.recipientId || item.originalPayerId) : ""}</p>}
-    {!item.cancellationReceipt && item.cancellationRefund && !receiver && !item.verificationRequired &&
+    {!done && !item.cancellationReceipt && item.cancellationRefund && !receiver && !item.verificationRequired &&
       <p>{t("Đối chiếu người nhận theo chứng từ gốc của khoản hủy. Nếu chưa xác minh được, không giao tiền.",
         "Check the recipient against the original cancellation receipt. Do not pay if unverified.")}</p>}
     {item.refundDetail?.role==="FINAL_SETTLER" && <p>{t("Người quyết toán cuối cùng","Final settler")} · {item.refundDetail.recipientName}
@@ -239,6 +239,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       refresh={async()=>{setReview(false); await inspect(); await update(false);}}/>}
     {!item.cancellationReceipt && !done && loaded && !item.reportedCash && !reconciling && <VerifyRecipient key={item.refundVersion} item={item} manager={admin}
       refresh={async()=>{setReview(false); await inspect();await update(false);}}/>}
+    {done && error && <p role="alert">{error}</p>}
     {done ? <p role="status">{t("Đã hoàn tất. Không giao lại.","Already recorded. Do not pay again.")}</p> : <>
       {go && <p role="status" className="rounded-lg bg-emerald-50 p-3 font-bold text-emerald-900">{t("Được phép giao tiền. Chỉ xác nhận khi khách đã nhận đủ.","Handover authorized. Confirm after delivery.")}</p>}
       {!go && (!item.cancellationReceipt || !!item.cashBlock || held || pause) && <p role="status" className="rounded-lg bg-amber-50 p-3 text-amber-950">
@@ -295,6 +296,8 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
     </details>}
     <footer className="flex flex-wrap justify-end gap-2 border-t pt-3">
       <button className={secondary} disabled={busy} onClick={dismiss}>{t("Đóng","Close")}</button>
+      {done && error && <button className={secondary} disabled={busy}
+        onClick={()=>void inspect()}>{t("Tải lại hồ sơ","Reload record")}</button>}
       {!done && <>
         {(held || pause || error || missing || review) && !go && <button className={secondary} disabled={busy}
           onClick={()=>void inspect()}>{t("Kiểm tra trạng thái","Check status")}</button>}
