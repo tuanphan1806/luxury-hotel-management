@@ -318,6 +318,8 @@ interface ReservationAuditItem {
 interface PendingRefund {
   payoutReconciliationRequired?: boolean;
   cashClaimedBy?: string;
+  originalPayerId?: number;
+  originalPayerName?: string;
   refundDetail?: { role?: string; recipientId?: number; recipientName?: string };
   cashReleaseAllowed?: boolean;
   refundVersion?: number;
@@ -3736,6 +3738,9 @@ export default function ReservationsManagement() {
                   <div className="break-words rounded-lg bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950">
                     {refund.refundDetail?.role==="FINAL_SETTLER"
                       ? <>{localize("Người nhận đã xác minh","Verified recipient")} · {refund.refundDetail.recipientName} · #{refund.refundDetail.recipientId}</>
+                      : refund.originalPayerId && refund.originalPayerName
+                      ? <>{localize("Người nộp gốc","Original payer")} · {refund.originalPayerName} · #{refund.originalPayerId}
+                          <br />{localize("Đối chiếu trước khi giao","Check before handover")} · {refund.transactionReference || refund.refundCode}</>
                       : <>{localize("Đối chiếu người nhận theo chứng từ gốc","Check the recipient against the original receipt")} · {refund.transactionReference || refund.refundCode}</>}
                   </div>
                 )}

@@ -87,6 +87,13 @@ public class StaySettlementService {
                 || slots.findAllByReservationId(id).stream().anyMatch(s -> s.getSettlementTerms() != null);
     }
 
+    Person originalPayer(Long bookingId, long payerId) {
+        return guests.findAllByReservationId(bookingId).stream()
+                .filter(guest -> guest.getId() == payerId)
+                .map(guest -> new Person(guest.getId(), guest.getFullName()))
+                .findFirst().orElse(null);
+    }
+
     public View current(Reservation reservation) {
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN || !managed(reservation.getId())) return null;
         return state(reservation, null).view();

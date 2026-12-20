@@ -20,6 +20,8 @@ public class PaymentRefundResponse {
     private Long refundVersion;
     private boolean cashStartRequired;
     private String cashClaimedBy;
+    private Long originalPayerId;
+    private String originalPayerName;
     private boolean cashReleaseAllowed;
     private java.time.Instant payoutStartedAt;
     private String transactionId;

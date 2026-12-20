@@ -1067,6 +1067,16 @@ public class PaymentRefundService {
             if (auth == null || !(auth.getPrincipal() instanceof User actor)
                     || !Objects.equals(actor.getId(), refund.getCashClaimUserId())) {
                 response.setCanCompleteCash(false);
+            } else if (!StayRefundRights.assigned(refund) && refund.getPaymentTransaction() != null) {
+                // Show the cashier the receipt owner, never infer one from the booking contact.
+                var tender = refund.getPaymentTransaction().getStayTender();
+                if (tender != null && response.getBookingId() != null) {
+                    var payer = settlements.originalPayer(response.getBookingId(), tender.payerId());
+                    if (payer != null) {
+                        response.setOriginalPayerId(payer.id());
+                        response.setOriginalPayerName(payer.name());
+                    }
+                }
             }
         }
         return response;

@@ -1250,3 +1250,31 @@ test("Desk R03 cancelled checkout proposal cannot be revived after close", async
   expect(await d.api.read(d.path + "/invoice")).toMatchObject({netPaidAmount:1800000, balanceAmount:0});
   await d.cleanRooms();
 });
+
+test("Desk R32 identify the original payer on a private cash handover", async ({request, page}) => {
+  const d = await folioStay(request, "QA Mai", 1, 2, 0, 900000);
+  const c = counter(d);
+  const v = await c.read();
+  const payer = v.rooms[0].guests[0];
+  const own = await c.pay(v, 0, "CASH", 1000000);
+  await c.send(await c.read(), 0, "REFUND", {payerId:payer.id, paymentId:own.transactionId,
+    amount:100000, confirmed:true, channel:"CASH_AT_COUNTER"});
+  const user = await createShiftStaff(request, d.api.token);
+  const staff = await desk(request, user.username, user.password);
+  const end = await openStaffShift(request, d.api.token, staff.token);
+  await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
+  await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+  const checkout = page.getByTestId("checkout-modal");
+  await checkout.getByRole("button", {name:"Nhận xử lý hoàn tiền"}).click();
+  const dialog = page.getByTestId("dashboard-confirm-modal").getByRole("dialog");
+  await expect(dialog).toContainText("Người nộp gốc");
+  await expect(dialog).toContainText(payer.name);
+  await expect(dialog).toContainText("#" + payer.id);
+  await expect(dialog).not.toContainText("Người nhận đã xác minh");
+  const confirm = dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true});
+  await confirm.click();
+  await expect.poll(async () => (await c.read()).blocked).toBe(false);
+  expect(await c.read()).toMatchObject({net:900000, due:900000, surplus:0});
+  expect((await d.options()).occupied).toHaveLength(2);
+  await end((await desk(request, user.username, user.password)).token);
+});
