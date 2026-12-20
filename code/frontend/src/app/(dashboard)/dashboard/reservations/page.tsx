@@ -3007,6 +3007,21 @@ export default function ReservationsManagement() {
         : ["READY_FOR_MANUAL_TRANSFER", "REQUESTED", "PROCESSING"].includes(refund.status)
           ? "bg-sky-100 text-sky-800"
           : "bg-amber-100 text-amber-800";
+    // These messages also come from existing records. Preserve any other operator or reconciliation note.
+    const cashMessage = () => {
+      switch (refund.message) {
+        case "Chờ Staff/Admin giao tiền mặt và xác nhận đã giao tiền":
+          return localize("Chờ nhân viên giao tiền mặt và xác nhận đã giao.", "Waiting for staff to hand over the cash and confirm.");
+        case "Chờ Staff/Admin hoàn tiền mặt cho unmatched transfer":
+          return localize("Chờ nhân viên hoàn tiền mặt cho khoản chuyển chưa khớp.", "Waiting for a cash refund of the unmatched transfer.");
+        case "Đã tạo lại nghĩa vụ hoàn sau khi refund trước bị hủy":
+          return localize("Đã lập lại khoản hoàn vì hồ sơ trước đã bị hủy.", "A replacement refund was created after the previous request was cancelled.");
+        case "Đã kích hoạt lại nghĩa vụ hoàn tiền sau khi refund trước bị hủy":
+          return localize("Đã mở lại khoản hoàn từng bị hủy.", "The cancelled refund has been reopened.");
+        default:
+          return refund.message || localize("Chờ giao tiền mặt và xác nhận phiếu nhận.", "Awaiting cash handover and receipt confirmation.");
+      }
+    };
     const statusLabel = unexpectedDebit ? localize("Cần kiểm tra tiền đã chuyển", "Check outgoing transfer") : refund.awaitingStaffConfirmation
       ? localize("Ngân hàng đã xác nhận tiền ra", "Bank debit confirmed")
       : localize(...(refundStatusLabels[refund.status] ?? refundStatusLabels.MANUAL_REVIEW));
@@ -3036,9 +3051,7 @@ export default function ReservationsManagement() {
                 ? unexpectedDebit ? localize("Mở Hồ sơ hủy để kiểm tra giao dịch ngân hàng.", "Open the cancellation record to review the transfer.") : waitingForCustomer
                   ? localize("Chờ khách bổ sung tài khoản nhận tiền", "Waiting for customer bank details")
                   : [refund.recipientBankName || refund.recipientBankCode, refund.recipientAccountMasked].filter(Boolean).join(" · ") || localize("Thông tin người nhận đã được bảo vệ", "Recipient details are protected")
-                : refund.message === "Chờ Staff/Admin giao tiền mặt và xác nhận đã giao tiền"
-                  ? localize("Chờ nhân viên giao tiền mặt và xác nhận đã giao.", "Waiting for staff to hand over the cash and confirm.")
-                  : refund.message || localize("Chờ giao tiền mặt và xác nhận phiếu nhận.", "Awaiting cash handover and receipt confirmation.")}
+                : cashMessage()}
             </p>
           </div>
           <strong className="shrink-0 text-lg tabular-nums text-amber-800">{formatVND(refund.amount || 0)}</strong>

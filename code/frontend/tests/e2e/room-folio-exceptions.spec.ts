@@ -989,6 +989,7 @@ test("Desk R18 do not select a pending cash claim just because it belongs to thi
     await expect(sheet.getByText(/^Nguồn thu ·/)).toHaveCount(2);
     await expect(sheet.getByText(/^Nguồn thu ·/).first()).not.toHaveCSS("word-break", "break-all");
     await expect(sheet).not.toContainText("Staff/Admin");
+    await expect(sheet).toContainText("Đã lập lại khoản hoàn vì hồ sơ trước đã bị hủy.");
     const history = sheet.locator("details").filter({hasText:"Lịch sử và nguồn tiền"});
     await history.locator("summary").click();
     await expect(history).toContainText("Tiền mặt");
