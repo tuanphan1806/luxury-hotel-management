@@ -22,8 +22,25 @@ class StaySettlementCommandTest {
         assertThat(cmd.fee()).isNull();
     }
 
+    @Test
+    void consentAndFinalSettlerAreDistinctExplicitCommands() throws Exception {
+        var transfer = json.readValue("""
+                {"action":"TRANSFER","payerId":17,"amount":100000,"confirmed":true,"transferConsent":"FINAL_SETTLER"}
+                """, StaySettlementService.Command.class);
+        var verification = json.readValue("""
+                {"action":"VERIFY_SETTLER","recipientId":19,"confirmed":true}
+                """, StaySettlementService.Command.class);
+        assertThat(json.valueToTree(transfer).path("transferConsent").asText()).isEqualTo("FINAL_SETTLER");
+        assertThat(json.valueToTree(verification).path("recipientId").asLong()).isEqualTo(19);
+        var old = json.readValue("""
+                {"action":"TRANSFER","payerId":17,"amount":100000,"confirmed":true}
+                """, StaySettlementService.Command.class);
+        assertThat(json.valueToTree(old).path("transferConsent").isNull()
+                || json.valueToTree(old).path("transferConsent").isMissingNode()).isTrue();
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"amount", "useShared", "fee", "slotId", "payerId", "shiftId"})
+    @ValueSource(strings = {"amount", "useShared", "fee", "slotId", "payerId", "shiftId", "recipientId"})
     void rejectsCoercionBeforeBookingOrIdempotency(String field) {
         for (String value : new String[]{"427531.99", "1e2", "\"12\""}) {
             String body = "{\"" + field + "\":" + value + "}";

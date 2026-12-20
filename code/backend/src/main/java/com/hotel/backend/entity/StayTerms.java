@@ -13,7 +13,27 @@ public record StayTerms(Map<String, Long> reserved, List<RoomFolioSelection.Unit
                      long fee, String handedOverAt, String shortPaymentId, List<Transfer> transfers) {
         this(reserved, services, fee, handedOverAt, shortPaymentId, transfers, null);
     }
-    public record Transfer(String paymentId, long amount, long guestId, long operatorId, String confirmedAt) {}
+    // Missing consent is the historical use-only agreement. Never infer it from a comment or a payer.
+    public enum Right { FINAL_SETTLER }
+    public record Verification(long guestId, String name, long operatorId, long shiftId, String verifiedAt,
+                               String basis, String revision) {}
+    public record Consent(Right right, long reservationId, long slotId, long roomId, String roomName,
+                          long shiftId, long total, String revision, Verification verified) {
+        public Consent verify(Verification person) {
+            return new Consent(right, reservationId, slotId, roomId, roomName, shiftId, total, revision, person);
+        }
+    }
+    public record Transfer(String paymentId, long amount, long guestId, long operatorId, String confirmedAt,
+                           Consent consent) {
+        public Transfer verify(Verification person) {
+            return consent == null ? this : new Transfer(paymentId, amount, guestId, operatorId, confirmedAt,
+                    consent.verify(person));
+        }
+    }
+    public StayTerms verify(Verification person) {
+        return new StayTerms(reserved, services, fee, handedOverAt, shortPaymentId,
+                transfers.stream().map(t -> t.verify(person)).toList(), handoverPrice);
+    }
     public static StayTerms empty() { return new StayTerms(Map.of(), List.of(), 0, null, null, List.of()); }
 
     public StayTerms withCredit(Map<String, Long> next) {

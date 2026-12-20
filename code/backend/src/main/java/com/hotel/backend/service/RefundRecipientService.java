@@ -148,6 +148,7 @@ public class RefundRecipientService {
 
         String accountNumber = normalizeAccountNumber(request.getAccountNumber());
         String accountHolderName = normalizeText(request.getAccountHolderName());
+        StayRefundRights.requireHolder(refund, accountHolderName);
         String bankCode = VietQrBankCatalog.canonicalCode(normalizeText(request.getBankCode()));
         String bankName = normalizeText(request.getBankName());
 

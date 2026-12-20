@@ -1,5 +1,6 @@
 package com.hotel.backend.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.dto.request.RoomFolioSelection;
@@ -38,7 +39,7 @@ public class StaySettlementService {
     private final PaymentService payments;
     private final ReservationAuditService audit;
 
-    public enum Action { CASH, SEPAY, RESERVE, ALLOCATE, HANDOVER, TRANSFER, REFUND, GROUP, SEPARATE, CLOSE }
+    public enum Action { CASH, SEPAY, RESERVE, ALLOCATE, HANDOVER, TRANSFER, VERIFY_SETTLER, REFUND, GROUP, SEPARATE, CLOSE }
     public record Command(@NotNull Action action,
                           @JsonDeserialize(using = WholeDongDeserializer.class) @Positive Long slotId,
                           @NotBlank String revision, @NotBlank String operator,
@@ -48,7 +49,10 @@ public class StaySettlementService {
                           @JsonDeserialize(using = WholeDongDeserializer.class) @PositiveOrZero Long useShared,
                           Boolean confirmed, RefundChannel channel,
                           String paymentId, @Size(max=100) List<RoomFolioSelection.@Valid @NotNull Units> services,
-                          @JsonDeserialize(using = WholeDongDeserializer.class) @PositiveOrZero Long fee) {}
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @PositiveOrZero Long fee,
+                          @JsonInclude(JsonInclude.Include.NON_NULL) StayTerms.Right transferConsent,
+                          @JsonInclude(JsonInclude.Include.NON_NULL)
+                          @JsonDeserialize(using = WholeDongDeserializer.class) @Positive Long recipientId) {}
     public record Result(String transactionId, String folioNumber, List<String> refundIds) {
         static Result done() { return new Result(null, null, List.of()); }
     }
@@ -63,8 +67,8 @@ public class StaySettlementService {
                        long due, long surplus, long groupSurplus, long shared, long free, long held, long waiting,
                        boolean blocked, boolean legacy, List<Line> rooms, List<StaySources.Source> sources,
                        List<StaySources.Claim> claims, Map<String, Long> refundable, List<RoomFolio.ServiceLine> services,
-                       long remainingFee) {}
-    private record State(View view, StaySources money, List<ReservationRoom> all,
+                       long remainingFee, Set<String> settlerSources, Person finalSettler, boolean disputed) {}
+    private record State(View view, StaySources money, StayRefundRights rights, List<ReservationRoom> all,
                          Map<Long,RoomDepartureService.Charge> charges) {
         Line line(long id) {
             return view.rooms().stream().filter(l -> l.slotId() == id).findFirst().orElseThrow(StaySettlementService::stale);
@@ -173,15 +177,18 @@ public class StaySettlementService {
         long shiftId = currentShift == null ? 0 : currentShift.id();
         var version = revision(id, total, common, r.getVersion(), funding.revision(), lines.stream().map(Line::revision).toList(),
                 money.sources, money.claims, options.services(), options.remainingFee());
+        var rights = new StayRefundRights(id, all);
+        var verified = rights.person();
         var view = new View(user == null ? null : token(user), shiftId, version, total, common, issued,
                 money.gross, money.returned, money.gross - money.returned, applicable, balance.difference(), balance.due(),
                 balance.surplus(), balance.groupSurplus(), money.shared, free, money.held, money.waiting,
                 legacy || money.groupBlocked || !money.blocked.isEmpty(), legacy, lines, money.sources, money.claims,
-                unused(money.free, Math.min(free, balance.groupSurplus())), options.services(), options.remainingFee() - fees);
-        return new State(view, money, all, charges);
+                unused(money.free, Math.min(free, balance.groupSurplus())), options.services(), options.remainingFee() - fees,
+                rights.assigned(), verified == null ? null : new Person(verified.guestId(), verified.name()), rights.disputed(lines));
+        return new State(view, money, rights, all, charges);
     }
 
-    // Charges consume receipts in their existing order. Only the remainder belongs to the payer.
+    // Charges consume receipts in their existing order. Resolve the beneficiary only for the unused part.
     private static Map<String,Long> unused(Map<String,Long> funds, long remaining) {
         var applied = StayFunds.assign(Map.of(), funds, StayFunds.sum(funds) - remaining);
         return StayFunds.increase(applied, funds);
@@ -226,6 +233,8 @@ public class StaySettlementService {
         long desired = c.useShared() == null ? line == null ? 0 : line.reserved() : c.useShared();
         if (desired > (line == null ? 0 : line.maximum())) throw invalid("Số tiền chung vượt mức cho phép.");
         var before = line == null ? Map.<String,Long>of() : line.assigned();
+        if (c.transferConsent() != null && c.action() != Action.TRANSFER
+                || c.recipientId() != null && c.action() != Action.VERIFY_SETTLER && c.action() != Action.REFUND) throw stale();
         Result result = Result.done();
         switch (c.action()) {
             case CLOSE -> {
@@ -246,6 +255,21 @@ public class StaySettlementService {
                 if (slot != null && method == PaymentProvider.CASH) slot.setSettlementTerms(previous.withCredit(requested));
                 result = new Result(payment.getTransactionId(), null, List.of());
             }
+            case VERIFY_SETTLER -> {
+                if (key != null || c.amount() != null || c.payerId() != null || !Boolean.TRUE.equals(c.confirmed())
+                        || c.recipientId() == null || view.finalSettler() != null || view.disputed()
+                        || view.refundable().keySet().stream().noneMatch(view.settlerSources()::contains)) throw stale();
+                var recipient = view.rooms().stream().flatMap(l -> l.guests().stream())
+                        .filter(g -> g.id().equals(c.recipientId())).findFirst().orElseThrow(StaySettlementService::stale);
+                var verified = new StayTerms.Verification(recipient.id(), recipient.name(), operator.getId(), shift,
+                        Instant.now().toString(), "DESK_CONFIRMED_FINAL_SETTLER", c.revision());
+                for (var room : state.all()) {
+                    var terms = room.terms();
+                    if (terms.transfers().stream().anyMatch(t -> t.consent() != null)) {
+                        room.setSettlementTerms(terms.verify(verified));
+                    }
+                }
+            }
             case REFUND -> {
                 var rights = line == null ? view.refundable() : line.refundable();
                 if (c.paymentId() == null || c.amount() == null || !c.amount().equals(rights.get(c.paymentId()))
@@ -254,9 +278,16 @@ public class StaySettlementService {
                 var tender = payment.getStayTender();
                 if (tender != null && !Objects.equals(c.payerId(), tender.payerId())) throw stale();
                 if (tender == null && c.payerId() != null) throw stale();
+                boolean assigned = key == null && view.settlerSources().contains(c.paymentId());
+                if (assigned) {
+                    if (view.disputed() || view.finalSettler() == null || !view.finalSettler().id().equals(c.recipientId())) {
+                        throw invalid("Cần xác minh người thanh toán cuối cùng trên phiếu trước khi hoàn khoản đã chuyển.");
+                    }
+                } else if (c.recipientId() != null && !c.recipientId().equals(c.payerId())) throw stale();
                 String scope = key == null ? "stay-group:" : "stay-room:" + key + ":";
                 var claim = refunds.requestStayRefund(payment, c.amount(), c.channel(), operator.getUsername(),
                         scope + UUID.randomUUID(), line == null ? "Hoàn tiền chung theo nguồn" : "Hoàn tiền căn " + line.name());
+                if (assigned) StayRefundRights.bind(claim, tender.payerId(), state.rights().person());
                 result = new Result(null, null, List.of(claim.getId()));
             }
             default -> {
@@ -282,16 +313,25 @@ public class StaySettlementService {
                                 LocalDateTime.now().toString(), null, previous.transfers(), fixed));
                     }
                     case TRANSFER -> {
-                        if (!Boolean.TRUE.equals(c.confirmed()) || c.amount() == null || c.payerId() == null) {
-                            throw invalid("Cần xác nhận đồng ý của người nộp trước khi chuyển phần dư vào tiền chung.");
+                        if (!Boolean.TRUE.equals(c.confirmed()) || c.amount() == null || c.payerId() == null
+                                || c.transferConsent() != StayTerms.Right.FINAL_SETTLER) {
+                            throw invalid("Hãy tải lại phiếu và xác nhận khách đồng ý cho đoàn dùng tiền và để người thanh toán cuối cùng nhận phần dư.");
                         }
+                        if (view.disputed() || c.paymentId() == null || !line.refundable().containsKey(c.paymentId())
+                                || money.payments.get(c.paymentId()).getStayTender().payerId() != c.payerId()) throw stale();
+                        var consent = new StayTerms.Consent(c.transferConsent(), id, key, slot.getRoom().getId(),
+                                line.name(), shift, c.amount(), c.revision(), state.rights().person());
+                        var confirmedAt = Instant.now().toString();
                         var moves = new ArrayList<>(previous.transfers());
                         long transferred = 0;
                         for (var right : line.refundable().entrySet()) {
                             var source = money.payments.get(right.getKey()).getStayTender();
                             if (source.payerId() != c.payerId()) continue;
+                            if (state.rights().historical(right.getKey())) {
+                                throw invalid("Nguồn này còn quyền nhận theo thỏa thuận cũ. Hãy hoàn theo nguồn hoặc đối soát lại.");
+                            }
                             moves.add(new StayTerms.Transfer(right.getKey(), right.getValue(), c.payerId(),
-                                    operator.getId(), Instant.now().toString()));
+                                    operator.getId(), confirmedAt, consent));
                             transferred += right.getValue();
                         }
                         if (transferred != c.amount()) throw stale();
@@ -338,6 +378,8 @@ public class StaySettlementService {
         }
         if (c.amount() != null) metadata.put("amount", c.amount());
         if (c.payerId() != null) metadata.put("payer", c.payerId());
+        if (c.recipientId() != null) metadata.put("recipient", c.recipientId());
+        if (c.transferConsent() != null) metadata.put("consent", c.transferConsent());
         if (result.transactionId() != null) metadata.put("transactionId", result.transactionId());
         metadata.put("refundIds", result.refundIds());
         audit.record(r, "STAY_SETTLEMENT", String.valueOf(key == null ? id : key),

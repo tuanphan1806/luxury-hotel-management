@@ -867,7 +867,11 @@ public class PaymentRefundService {
         if (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
             var view = settlements.current(refund.getReservation());
             if (view == null) return true;
-            if (refund.getSourceKey().startsWith("stay-group:")) return view.due() > 0;
+            if (refund.getSourceKey().startsWith("stay-group:")) {
+                boolean assigned = view.settlerSources().contains(refund.getPaymentTransaction().getId());
+                return view.due() > 0 || assigned != StayRefundRights.assigned(refund)
+                        || assigned && !StayRefundRights.matches(refund, view);
+            }
             var tender = refund.getPaymentTransaction().getStayTender();
             return tender == null || view.rooms().stream().noneMatch(room ->
                     room.slotId().equals(tender.slotId()) && room.paid() >= room.cost());
@@ -1869,6 +1873,11 @@ public class PaymentRefundService {
                 && !java.util.Objects.equals(refundReservationId, recipientReservationId)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Thông tin tài khoản nhận hoàn không thuộc reservation này");
+        }
+        if (StayRefundRights.assigned(refund)) {
+            if (!directRefundMatch) throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Hãy xác minh tài khoản riêng cho khoản hoàn này.");
+            StayRefundRights.requireHolder(refund, refundDataCipher.decrypt(recipient.getAccountHolderCiphertext()));
         }
         if (refundReservationId == null && !directRefundMatch) {
             throw new AppException(ErrorCode.INVALID_REQUEST,

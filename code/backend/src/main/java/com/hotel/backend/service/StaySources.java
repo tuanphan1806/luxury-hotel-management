@@ -22,7 +22,8 @@ final class StaySources {
                   String method, String status, String label, String time, Long operatorId, Long shiftId,
                   long expected, long received, long accepted, long refunded, long transferred,
                   long unmatched, long available, long temporary) {}
-    record Claim(String id, String paymentId, Long slotId, Long payerId, long amount, String status, String channel) {}
+    record Claim(String id, String paymentId, Long slotId, Long payerId, long amount, String status, String channel,
+                 Long recipientId, String recipientName) {}
 
     StaySources(RoomFolioPayments.Funding funding, List<ReservationRoom> rooms, List<PaymentRefund> refunds,
                 Map<Long, Long> costs, PaymentRefundService.CheckoutFunds ledger) {
@@ -56,7 +57,9 @@ final class StaySources {
                 long amount = claim.getAmount();
                 if (common) groupRefund += amount;
                 claims.add(new Claim(claim.getId(), id, common ? null : slot, payer, amount,
-                        claim.getStatus().name(), String.valueOf(claim.getChannel())));
+                        claim.getStatus().name(), String.valueOf(claim.getChannel()),
+                        StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientId").asLong() : null,
+                        StayRefundRights.assigned(claim) ? claim.getRefundDetailJson().path("recipientName").asText() : null));
                 if (claim.getStatus() == RefundStatus.SUCCEEDED) {
                     completed += amount;
                     if (outside) excessReturned += amount;
