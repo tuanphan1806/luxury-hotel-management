@@ -84,7 +84,7 @@ class PaymentRefundServiceTest {
             when(settlement.managed(15L)).thenReturn(true);
             org.mockito.Mockito.lenient().when(checkout.getObject()).thenReturn(projection);
         }
-        var reason = assertThrows(AppException.class, () -> refundService.beginCashPayout("old", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null), user));
+        var reason = assertThrows(AppException.class, () -> refundService.beginCashPayout("old", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null, null), user));
         assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, reason.getErrorCode());
         assertNull(proposal.getPayoutStartedAt());
     }
@@ -407,10 +407,26 @@ class PaymentRefundServiceTest {
         when(refundRepository.findByIdForUpdate("active")).thenReturn(Optional.of(held));
         when(drawers.lockCashOperator(actor)).thenReturn(actor);
         org.mockito.Mockito.lenient().when(drawers.requireFundedDrawer(actor, held)).thenReturn(12L);
-        var error = assertThrows(AppException.class, () -> refundService.beginCashPayout("active", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null), actor));
+        var error = assertThrows(AppException.class, () -> refundService.beginCashPayout("active", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null, null), actor));
         assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, error.getErrorCode());
         assertEquals(7L, held.getCashClaimUserId());
         assertEquals(12L, held.getCashClaimShiftId());
         assertNull(held.getActualRefundAmount());
+    }
+
+    @Test
+    void staleClientWithoutDrawerCannotBindToNewShift() {
+        var actor = User.builder().type(UserType.STAFF).username("desk").build();
+        actor.setId(7L);
+        var r = PaymentRefund.builder().id("changed").amount(100000L).version(3L)
+                .channel(RefundChannel.CASH_AT_COUNTER).status(RefundStatus.REQUESTED).build();
+        when(refundRepository.findByIdForUpdate("changed")).thenReturn(Optional.of(r));
+        when(drawers.lockCashOperator(actor)).thenReturn(actor);
+        when(drawers.cashPosition(org.mockito.ArgumentMatchers.same(actor), org.mockito.ArgumentMatchers.same(r), org.mockito.ArgumentMatchers.nullable(String.class))).thenReturn(new CashierShiftService.Position(12L, 100000L, false));
+        var req = new com.hotel.backend.dto.request.CashDeskRequest(3L, "nt4-test-unique-page-012345678901234", null, false, null, null);
+        var error = assertThrows(AppException.class, () -> refundService.beginCashPayout("changed", req, actor));
+        assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, error.getErrorCode());
+        assertNull(r.getCashClaimUserId());
+        assertNull(r.getCashClaimShiftId());
     }
 }

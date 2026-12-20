@@ -6,7 +6,7 @@ import jakarta.validation.constraints.*;
 public record CashDeskRequest(@NotNull Long version,
         @NotBlank @Pattern(regexp="[a-zA-Z0-9_-]{32,64}") String screen,
         @Pattern(regexp="DRAWER|OFF_SHIFT") String source,
-        boolean confirmedUnpaid, @Size(max=500) String reason) {
+        boolean confirmedUnpaid, @Size(max=500) String reason, Long expectedDrawer) {
     public boolean verifiedStop() {
         return confirmedUnpaid && reason != null && reason.strip().length() >= 5;
     }

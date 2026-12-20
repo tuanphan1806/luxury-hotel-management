@@ -553,4 +553,21 @@ class CashierShiftServiceTest {
         org.junit.jupiter.api.Assertions.assertNull(service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
         verify(movementRepository, never()).calculateExpectedCash(any());
     }
+
+    @Test
+    void scheduledClosureDefersLinkedWorkSessionUntilCashResolved() {
+        var session = activeWorkSession();
+        var shift = openShift();
+        shift.setWorkShiftSession(session);
+        session.setCashierShift(shift);
+        when(shiftRepository.findByWorkShiftSessionIdForUpdate(901L)).thenReturn(Optional.of(shift));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(100000L,0L);
+        org.junit.jupiter.api.Assertions.assertFalse(service.closeForWorkSessionAutomatically(session));
+        assertEquals(CashierShiftStatus.OPEN, shift.getStatus());
+        verify(shiftRepository, never()).saveAndFlush(any());
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000L));
+        when(shiftRepository.saveAndFlush(shift)).thenReturn(shift);
+        org.junit.jupiter.api.Assertions.assertTrue(service.closeForWorkSessionAutomatically(session));
+        assertEquals(CashierShiftStatus.CLOSED, shift.getStatus());
+    }
 }

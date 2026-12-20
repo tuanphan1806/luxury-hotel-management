@@ -28,6 +28,8 @@ public class PaymentRefundResponse {
     private String cashClaimedBy;
     private String cashSource;
     private Long cashDrawer;
+    private Long proposedDrawer;
+    private boolean mayRecalculate;
     private Long availableCash;
     private Long cashAfter;
     private boolean sourceChoice;

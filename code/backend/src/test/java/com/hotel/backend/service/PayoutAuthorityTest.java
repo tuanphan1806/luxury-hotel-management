@@ -48,8 +48,11 @@ class PayoutAuthorityTest {
                 admin,"guest-1","QA A",true,null));
         r.setPayoutEvidence(PayoutAuthority.verify(r,proxy,admin,"guest-1","QA A",true,null));
         assertTrue(PayoutAuthority.valid(r));
+        var prior = r.getPayoutEvidence().verifiedAt();
         r.setPayoutEvidence(r.getPayoutEvidence().invalidate());
         assertFalse(PayoutAuthority.valid(r));
+        assertFalse(PayoutAuthority.validAt(r, prior.minusSeconds(1)));
+        assertFalse(PayoutAuthority.validAt(r, r.getPayoutEvidence().revokedAt()));
     }
 
     @Test void wholeBookingQrIsCheckedWithOrWithoutStayInstruction() {

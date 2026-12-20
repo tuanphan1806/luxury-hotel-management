@@ -32,17 +32,23 @@ final class PayoutAuthority {
     static boolean valid(PaymentRefund r) {
         if (!required(r)) return true;
         if (r.getStatus() == RefundStatus.SUCCEEDED && r.getPayoutEvidence() != null)
-            return !r.getPayoutEvidence().revoked(); // evidence at handover, never a new permission
+            return r.getActualRefundAmount() != null; // stored result is never a new permission
+        return validAt(r, Instant.now());
+    }
+
+    static boolean validAt(PaymentRefund r, Instant at) {
+        if (!required(r)) return true;
         var e = r.getPayoutEvidence();
         var p = r.getPaymentTransaction();
-        if (e == null || e.revoked() || p == null || p.getReservation() == null
+        if (e == null || at == null || e.verifiedAt() == null || at.isBefore(e.verifiedAt())
+                || (e.revoked() && (e.revokedAt() == null || !at.isBefore(e.revokedAt()))) || p == null || p.getReservation() == null
                 || !Objects.equals(e.booking(), p.getReservation().getId())
                 || (r.getReservation() != null && !Objects.equals(r.getReservation().getId(), e.booking()))
                 || !Objects.equals(r.getId(),e.refund()) || !Objects.equals(p.getId(),e.payment())
                 || !Objects.equals(r.getAmount(),e.amount()) || !r.getChannel().name().equals(e.channel())
                 || blank(e.basis()) || blank(e.payerKey()) || blank(e.receiverKey()) || blank(e.receiver())
-                || e.verifier() == null || e.verifiedAt() == null
-                || (e.expires() != null && !Instant.now().isBefore(e.expires()))
+                || e.verifier() == null
+                || (e.expires() != null && !at.isBefore(e.expires()))
                 || (!Objects.equals(e.payerKey(),e.receiverKey()) && blank(e.mandate()))) return false;
         if (p.getCashOrigin() != null && !Objects.equals(p.getCashOrigin().key(),e.payerKey())) return false;
         if (e.receiverKey().equals(e.payerKey()) && !matches(e.payer(), e.receiver())) return false;
@@ -88,7 +94,7 @@ final class PayoutAuthority {
         }
         return new PayoutEvidence(r.getId(), p.getId(), p.getReservation().getId(), r.getAmount(), r.getChannel().name(),
                 ownerKey, owner.strip(), proxy ? "proxy-" + UUID.randomUUID() : ownerKey, v.receiver().strip(),
-                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false);
+                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false, null);
     }
 
     private static boolean matches(String a,String b) {

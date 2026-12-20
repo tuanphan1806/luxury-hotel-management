@@ -31,7 +31,7 @@ public class ReservationRecoveryController {
     public record Reason(@NotBlank @Size(max=500) String reason) {}
     public record Restore(@NotNull Long cancellationId, @NotBlank @Size(max=500) String reason,
             @NotBlank @Size(max=100) String contact, boolean consent) {}
-    public record Version(@NotNull Long version) {}
+    public record Version(@NotNull Long version, @Size(max=64) String screen) {}
 
     public record RecipientContact(@NotNull Long version, @NotNull Boolean paused, @Size(max=500) String reason) {}
 
@@ -131,13 +131,19 @@ public class ReservationRecoveryController {
 
     @PostMapping("/refunds/{refundId}/begin")
     public ManualRefundDetailsResponse begin(@PathVariable String refundId, @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginBankPayout(refundId, body.version(), user);
+        return refunds.beginBankPayout(refundId, body.version(), user, body.screen());
     }
 
     @PostMapping("/refunds/{refundId}/cash-status")
     public com.hotel.backend.dto.response.PaymentRefundResponse status(@PathVariable String refundId,
             @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
         return refunds.cashStatus(refundId, body.screen(), user);
+    }
+
+    @PostMapping("/refunds/{refundId}/review-cash")
+    public com.hotel.backend.dto.response.PaymentRefundResponse reconcileCash(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.CashReviewRequest body, @AuthenticationPrincipal User user) {
+        return refunds.reviewCash(refundId, body, user);
     }
 
     @PostMapping("/refunds/{refundId}/release-cash")

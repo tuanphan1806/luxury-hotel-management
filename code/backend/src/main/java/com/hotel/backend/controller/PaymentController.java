@@ -402,10 +402,10 @@ public class PaymentController {
     @GetMapping("/refund/{refundId}/manual-details")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<ManualRefundDetailsResponse> getManualRefundDetails(
-            @PathVariable String refundId) {
+            @PathVariable String refundId, @RequestHeader(value="X-Payout-Screen", required=false) String screen) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(paymentRefundService.getManualDetails(refundId));
+                .body(paymentRefundService.getManualDetails(refundId, screen));
     }
 
     @PatchMapping("/refund/{refundId}/confirm")

@@ -23,6 +23,7 @@ public class ManualRefundDetailsResponse {
     private String receiptPayer;
     private String receiptPayerKey;
     private boolean collectedByProxy;
+    private String mandate;
     private Long refundVersion;
     private Long reservationId;
     private String reservationCode;

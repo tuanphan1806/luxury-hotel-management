@@ -1629,7 +1629,7 @@ class ReservationScenarioIntegrationTest {
         completion.setConfirmed(true);
         fundRefundDrawer(operator, cashRefund.getAmount());
         completion.setScreen("nt4-test-unique-page-012345678901234");
-        completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), operator).getRefundVersion());
+        completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(operator).id()), operator).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), completion, operator);
         reloadPersistenceContext();
 
@@ -2193,7 +2193,7 @@ class ReservationScenarioIntegrationTest {
                 () -> paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff));
         fundRefundDrawer(staff, cashRefund.getAmount());
         cashComplete.setScreen("nt4-test-unique-page-012345678901234");
-        cashComplete.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff).getRefundVersion());
+        cashComplete.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(staff).id()), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 
@@ -2257,7 +2257,7 @@ class ReservationScenarioIntegrationTest {
             var complete = new CashRefundCompleteRequest();
             complete.setConfirmed(true);
             complete.setScreen("nt4-test-unique-page-012345678901234");
-            complete.setVersion(paymentRefundService.beginCashPayout(row.getId(), new com.hotel.backend.dto.request.CashDeskRequest(row.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), operator).getRefundVersion());
+            complete.setVersion(paymentRefundService.beginCashPayout(row.getId(), new com.hotel.backend.dto.request.CashDeskRequest(row.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(operator).id()), operator).getRefundVersion());
             paymentRefundService.completeCashAtCounter(row.getId(), complete, operator);
             assertEquals(ReservationStatus.CHECKED_OUT, reservationService.checkOut(id).getStatus());
             assertEquals(quote.getRequiredAmount(), projection.getInvoice(id, operator).getTotalAmount().longValueExact());
@@ -2382,7 +2382,7 @@ class ReservationScenarioIntegrationTest {
         complete.setConfirmed(true);
         fundRefundDrawer(staff, pending.getAmount());
         complete.setScreen("nt4-test-unique-page-012345678901234");
-        complete.setVersion(paymentRefundService.beginCashPayout(pending.getId(), new com.hotel.backend.dto.request.CashDeskRequest(pending.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff).getRefundVersion());
+        complete.setVersion(paymentRefundService.beginCashPayout(pending.getId(), new com.hotel.backend.dto.request.CashDeskRequest(pending.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(staff).id()), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(pending.getId(), complete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 

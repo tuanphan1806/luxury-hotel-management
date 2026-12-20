@@ -472,8 +472,8 @@ class ReservationLifecycleIntegrationTest {
         fundRefundDrawer(staff, refund.getAmount());
         fundRefundDrawer(colleague, refund.getAmount());
         var claims = runConcurrently(
-                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff),
-                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), colleague));
+                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(staff).id()), staff),
+                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(colleague).id()), colleague));
         assertEquals(1, claims.successes(), claims.failures().toString());
         var claimed = paymentRefundRepository.findById(refund.getId()).orElseThrow();
         User owner = staff.getUsername().equals(claimed.getPayoutStartedBy()) ? staff : colleague;
