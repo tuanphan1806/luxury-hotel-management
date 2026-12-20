@@ -1456,7 +1456,8 @@ public class PaymentRefundService {
         } else if (evidence != null) {
             response.setVerifiedReceiver(evidence.receiver());
             response.setVerifiedReceiverKey(evidence.receiverKey());
-            response.setCollectedByProxy(!evidence.receiverKey().equals(evidence.payerKey()));
+            response.setCollectedByProxy(response.getCancellationReceipt() != null
+                    ? response.getCancellationReceipt().proxy() : !evidence.receiverKey().equals(evidence.payerKey()));
         }
         if (refund.requiresCashClaim() && refund.getPayoutStartedAt() != null) {
             if (refund.getCashReportedAt() != null && refund.getStatus() == RefundStatus.REQUESTED) response.setPayoutReconciliationRequired(true);
@@ -1520,8 +1521,9 @@ public class PaymentRefundService {
         boolean pageAllowed = !PayoutAuthority.required(refund)
                 || (screen != null && screen.matches("[a-zA-Z0-9_-]{32,64}")
                     && pageDigest(screen).equals(refund.getCashScreenHash()));
+        var receipt = CancellationPayee.view(refund);
         var details = ManualRefundDetailsResponse.builder()
-                .cancellationReceipt(CancellationPayee.view(refund))
+                .cancellationReceipt(receipt)
                 .earlierTransferOnly(receiptOnly ? Boolean.TRUE : null)
                 .verificationRequired(!entitled && !refund.isRecipientLocked())
                 .verifiedReceiver(entitled && ev != null ? ev.receiver() : null)
@@ -1530,7 +1532,7 @@ public class PaymentRefundService {
                 .receiptPayerKey(receiptKey(refund))
                 .transactionId(refund.getPaymentTransaction() == null ? null : refund.getPaymentTransaction().getId())
                 .validUntil(ev == null ? null : ev.expires())
-                .collectedByProxy(ev != null && !ev.payerKey().equals(ev.receiverKey()))
+                .collectedByProxy(receipt != null ? receipt.proxy() : ev != null && !ev.payerKey().equals(ev.receiverKey()))
                 .mandate(ev == null ? null : ev.mandate())
                 .refundId(refund.getId())
                 .refundVersion(refund.getVersion())

@@ -12,13 +12,15 @@ public record PayoutEvidence(String refund, String payment, Long booking, long a
     public record Cancellation(String sourceKey, Long decision, Long version, String receipt,
                                String holder, boolean destinationChanged, java.util.Set<String> retiredMandates,
                                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                               Instant uncertainAt) {
+                               Instant uncertainAt,
+                               @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                               Boolean transferredRight) {
         public Cancellation {
             retiredMandates = retiredMandates == null ? java.util.Set.of() : java.util.Set.copyOf(retiredMandates);
         }
 
         Cancellation changed(boolean value) {
-            return new Cancellation(sourceKey, decision, version, receipt, holder, value, retiredMandates, null);
+            return new Cancellation(sourceKey, decision, version, receipt, holder, value, retiredMandates, null, transferredRight);
         }
     }
 
@@ -35,7 +37,7 @@ public record PayoutEvidence(String refund, String payment, Long booking, long a
         return new PayoutEvidence(refund, payment, booking, amount, channel, payerKey, payer, receiverKey,
                 receiver, basis, mandate, expires, account, verifier, verifiedAt, revoked, revokedAt,
                 new Cancellation(c.sourceKey(), c.decision(), c.version(), c.receipt(), c.holder(),
-                        c.destinationChanged(), c.retiredMandates(), at));
+                        c.destinationChanged(), c.retiredMandates(), at, c.transferredRight()));
     }
 
     public PayoutEvidence changeDestination() {

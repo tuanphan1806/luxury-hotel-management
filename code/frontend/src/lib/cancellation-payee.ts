@@ -9,7 +9,7 @@ export interface CancellationReceipt {
 
 export interface RecipientDraft {
   key: string; payer?: string; basis?: string; proxy?: boolean; receiver?: string; mandate?: string;
-  stopped?: boolean; reason?: string;
+  stopped?: boolean; reason?: string; transferRight?: boolean;
 }
 
 export function draftKey(item: PayoutInfo) { return item.refundId + "/" + item.refundVersion; }
@@ -41,7 +41,9 @@ export function cancellationCheck(item: PayoutInfo, draft: RecipientDraft | null
     && new Date(expiry+7*3600000).toISOString().startsWith(iso));
   const expires = validLimit && Number.isFinite(expiry) ? new Date(expiry).toISOString()
     : mandate && mandate === c?.mandate ? item.validUntil : undefined;
-  const unchanged = existing && (agreement || (proxy === !!c.proxy && (!proxy ||
+  const agreementReference = /^(Thỏa thuận|Agreement) /iu.test(mandate ?? "");
+  const transferRight = agreement || (proxy && !!data.transferRight);
+  const unchanged = existing && (agreement || (!transferRight && proxy === !!c.proxy && (!proxy ||
     (receiver === c.receiver && raw === c.mandate))));
   const named = !!receiver && receiver.length >= 2;
   const reference = /^(Sổ ủy quyền|Sổ liên hệ|Thỏa thuận|Authority register|Contact register|Agreement) \d{1,2}\/\d{1,2}(\/\d{4})? (mục|entry) [1-9]\d{0,5}$/iu;
@@ -49,16 +51,17 @@ export function cancellationCheck(item: PayoutInfo, draft: RecipientDraft | null
   const mismatch = !!(bank && source && named && !proxy && (!expected || normalize(expected) !== normalize(receiver)));
   const renewAgreement = bank && manager && agreement && c.linked && !c.paid && !held;
   const eligible = (canEdit || renewAgreement) && !unchanged && source && named && !mismatch && !!item.receiptPayerKey && validLimit &&
-    (!proxy || reference.test(mandate ?? "")) && (!held || (data.stopped && (data.reason?.trim().length ?? 0) >= 5));
+    (!transferRight || agreementReference) && (!proxy || reference.test(mandate ?? "")) && (!held || (data.stopped && (data.reason?.trim().length ?? 0) >= 5));
   const verification = eligible ? {
     version: item.refundVersion, paymentId: item.transactionId, amount: item.amount,
     channel: bank ? "MANUAL_BANK_TRANSFER" : "CASH_AT_COUNTER", payer, payerKey: item.receiptPayerKey,
-    receiver: agreement ? c?.holder : receiver, receiverKey: proxy || agreement ? "PROXY" : item.receiptPayerKey,
+    receiver: agreement ? c?.holder : receiver, receiverKey: transferRight ? "HOLDER"
+      : proxy ? (agreementReference ? "DELEGATE" : "PROXY") : item.receiptPayerKey,
     verified: true, basis, mandate, expires,
     verifiedUnpaid: held, reason: held ? data.reason : undefined,
     account: bank ? { bankCode: item.bankCode, bankName: item.bankName, accountNumber: item.accountNumber,
       accountHolderName: item.accountHolderName } : undefined,
   } : undefined;
-  return { data, payer, basis, proxy, source, canEdit, mismatch, validLimit, keepDelegate, existing, agreement, verification,
+  return { data, payer, basis, proxy, source, canEdit, mismatch, validLimit, keepDelegate, existing, agreement, agreementReference, transferRight, verification,
     ready: !!(c?.linked && !c.paid && (unchanged || verification)) };
 }

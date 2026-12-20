@@ -96,7 +96,7 @@ final class PayoutAuthority {
             throw invalid("Người nộp không khớp nguồn tiền.");
         boolean proxy = !ownerKey.equals(v.receiverKey());
         if (proxy && (!mayDelegate || blank(v.mandate()) || actor.getType() != UserType.ADMIN
-                || !"PROXY".equals(v.receiverKey())))
+                || !CancellationPayee.acceptsRole(r, v)))
             throw invalid("Chưa có căn cứ nhận thay từ đúng người có quyền.");
         if (!proxy && (!matches(owner,v.receiver()) || !blank(v.mandate())))
             throw invalid("Người nhận không khớp người có quyền.");

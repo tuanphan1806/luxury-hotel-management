@@ -73,18 +73,28 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
       {source && !held && !agreement && (edit || existing) && <fieldset disabled={!edit}>
         <legend className="font-bold">{t("Người nhận tiền","Recipient")}</legend>
         <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={!proxy}
-          onChange={()=>update({proxy:false,receiver:undefined,mandate:undefined})}/>{t("Chính người nộp","Original payer")}</label>
+          onChange={()=>update({proxy:false,receiver:undefined,mandate:undefined,transferRight:false})}/>{t("Chính người nộp","Original payer")}</label>
         <label className="flex min-h-11 items-center gap-2"><input type="radio" name={id} checked={proxy}
-          onChange={()=>update({proxy:true})}/>{t("Người nhận thay","Delegate")}</label>
+          onChange={()=>update({proxy:true})}/>{check.transferRight ? t("Người có quyền theo thỏa thuận","Entitled by agreement") : t("Người nhận thay","Delegate")}</label>
       </fieldset>}
-      {edit && held && source && <label className="block"><input type="checkbox" checked={proxy} onChange={e=>update({proxy:e.target.checked})}/> {t("Người nhận thay","Delegate")}</label>}
+      {edit && held && source && <label className="block"><input type="checkbox" checked={proxy} onChange={e=>update({proxy:e.target.checked,transferRight:false})}/> {check.transferRight ? t("Người có quyền theo thỏa thuận","Entitled by agreement") : t("Người nhận thay","Delegate")}</label>}
       {edit && proxy && <>
-        <label className="block">{t("Họ tên người nhận thay","Delegate name")}
+        <label className="block">{check.transferRight ? t("Họ tên người có quyền nhận","Entitled recipient name") : t("Họ tên người nhận thay","Delegate name")}
           <input autoComplete="off" className={field} readOnly={bank} maxLength={100} value={bank ? item.accountHolderName : data.receiver ?? (c.proxy ? c.receiver : "") ?? ""}
-            onChange={e=>update({receiver:e.target.value})}/></label>
-        <label className="block">{t("Căn cứ nhận thay","Authority reference")}
-          <input autoComplete="off" className={field} maxLength={220} value={data.mandate ?? (check.keepDelegate ? c.mandate : "") ?? ""} onChange={e=>update({mandate:e.target.value})}
+            onChange={e=>update({receiver:e.target.value,transferRight:false})}/></label>
+        <label className="block">{check.transferRight ? t("Thỏa thuận chuyển quyền","Assignment agreement") : t("Căn cứ nhận thay","Authority reference")}
+          <input autoComplete="off" className={field} maxLength={220} value={data.mandate ?? (check.keepDelegate ? c.mandate : "") ?? ""} onChange={e=>update({mandate:e.target.value,transferRight:false})}
             placeholder={t("Sổ ủy quyền 21/12 mục 3","Authority register 21/12 entry 3")}/></label>
+        {check.agreementReference && <div className="text-sm">
+          <p role="status">{check.transferRight
+            ? t("Người có quyền nhận theo thỏa thuận","Entitled by agreement")+" · "+(bank ? item.accountHolderName : data.receiver || c.receiver)
+            : t("Người có quyền nhận vẫn là","Entitlement remains with")+" "+payer}</p>
+          <button type="button" className={button} aria-pressed={check.transferRight}
+            onClick={()=>update({transferRight:!check.transferRight})}>
+            {check.transferRight ? t("Chỉ nhận thay","Delegate only")
+              : t("Thỏa thuận chuyển quyền cho người này","Agreement transfers entitlement to this person")}
+          </button>
+        </div>}
         <p className="text-xs leading-5">{t("Đối chiếu đúng người, khoản và thời hạn. Ghi ngày và mục trong sổ ủy quyền, sổ liên hệ qua kênh đã xác minh hoặc thỏa thuận. Nếu có thời hạn, thêm “đến 31/12/2026 18:00” (giờ Việt Nam).","Check the parties, amount and validity. Enter a dated entry in the authority register, verified contact register or agreement. For expiry, append “until 31/12/2026 18:00” (Vietnam time).")}</p>
       </>}
       {!check.validLimit && <p role="alert">{t("Thời hạn không hợp lệ hoặc đã hết hạn.","Invalid or expired authority.")}</p>}

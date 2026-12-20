@@ -51,6 +51,15 @@ describe("cancellation recipient on the current receipt", () => {
     expect(timed.verification?.mandate).toBe(draft.mandate);
     expect(cancellationCheck(item,{...draft,mandate:draft.mandate+" đến 31/02/2099 18:00"},true).ready).toBe(false);
   });
+  it("distinguishes a delegation agreement from an explicit transfer of rights", () => {
+    const agreed = { ...draft, mandate:"Thỏa thuận 21/12 mục 4" };
+    expect(cancellationCheck(item,agreed,true).verification?.receiverKey).toBe("DELEGATE");
+    expect(cancellationCheck(item,{...agreed, transferRight:true},true).verification?.receiverKey).toBe("HOLDER");
+    expect(cancellationCheck(item,{...draft, transferRight:true},true).ready).toBe(false);
+    const current = { ...item,accountHolderName:"Cường",cancellationReceipt:{
+      linked:true, payer:"Bình",holder:"Cường",receiver:"Cường",method:"BANK_RECORD",mandate:agreed.mandate } };
+    expect(cancellationCheck(current,null,true,true).verification?.receiverKey).toBe("HOLDER");
+  });
   it("retains leading zeros and the reviewed destination, and requires mandate for a different holder", () => {
     const qr = {...item, accountNumber:"00001234",bankCode:"NCB",bankName:"NCB",accountHolderName:"Cường"};
     expect(cancellationCheck(qr,{...draft,proxy:false},true,true).ready).toBe(false);

@@ -113,4 +113,38 @@ class CancellationPayeeTest {
         r.setVoidedByRestoration(true);
         assertFalse(PayoutAuthority.valid(r));
     }
+
+    private VerifyPayoutRequest agreementRequest(PaymentRefund r, String role, String reference) {
+        var v = check(r,"Cường",reference);
+        return new VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),v.payerKey(),v.payer(),
+                v.receiver(),role,v.basis(),v.mandate(),null,true,false,null,false,null);
+    }
+
+    @Test
+    void agreementRequiresExplicitRoleAndCannotBeReinterpreted() throws Exception {
+        var r = sample("role");
+        var manager = User.builder().type(UserType.ADMIN).build();
+        manager.setId(7L);
+        var key = CancellationPayee.key(r);
+        var doc = "Thỏa thuận 21/12 mục 3";
+        var proxy = agreementRequest(r,"DELEGATE",doc);
+        var holder = agreementRequest(r,"HOLDER",doc);
+        for (var ambiguous : new VerifyPayoutRequest[]{check(r,"Cường",doc),
+                agreementRequest(r,"HOLDER","Sổ liên hệ 21/12 mục 1")})
+            assertThrows(AppException.class, () -> PayoutAuthority.verify(r,ambiguous,manager,key,proxy.payer(),true,null));
+        var proof = PayoutAuthority.verify(r,proxy,manager,key,proxy.payer(),true,null);
+        r.setPayoutEvidence(proof);
+        assertEquals(proxy.payer(), CancellationPayee.view(r).holder());
+        assertTrue(CancellationPayee.view(r).proxy());
+        assertThrows(AppException.class, () -> PayoutAuthority.verify(r,holder,manager,key,proxy.payer(),true,null));
+        r.setPayoutEvidence(null);
+        var assigned = PayoutAuthority.verify(r,holder,manager,key,proxy.payer(),true,null);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        var old = mapper.valueToTree(assigned);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)old.get("cancellation")).remove("transferredRight");
+        r.setPayoutEvidence(mapper.treeToValue(old,PayoutEvidence.class));
+        assertFalse(CancellationPayee.view(r).proxy());
+        assertEquals("Cường",CancellationPayee.view(r).holder());
+        assertThrows(AppException.class, () -> PayoutAuthority.verify(r,proxy,manager,key,proxy.payer(),true,null));
+    }
 }

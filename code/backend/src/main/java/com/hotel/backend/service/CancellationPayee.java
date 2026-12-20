@@ -76,6 +76,19 @@ final class CancellationPayee {
                 || reference.regionMatches(true,0,"Agreement ",0,10));
     }
 
+    static boolean acceptsRole(PaymentRefund r, VerifyPayoutRequest v) {
+        if (applies(r) && agreement(v.mandate()))
+            return "HOLDER".equals(v.receiverKey()) || "DELEGATE".equals(v.receiverKey());
+        return "PROXY".equals(v.receiverKey());
+    }
+
+    // Older receipts captured the holder alongside the agreement, before the explicit choice existed.
+    private static boolean transferred(PayoutEvidence e) {
+        var c = e.cancellation();
+        if (c.transferredRight() != null) return c.transferredRight();
+        return agreement(e.mandate()) && Objects.equals(c.holder(),e.receiver());
+    }
+
     private static boolean recordedReference(String reference) {
         if (blank(reference) || !AUTHORIZATION.matcher(reference).matches()) return false;
         var date = reference.split(" ");
@@ -129,13 +142,14 @@ final class CancellationPayee {
         }
         if (proxy && retired.contains(registerKey(v.mandate())))
             throw invalid("Căn cứ đã hết hiệu lực. Cần đối chiếu xác nhận mới cho đúng khoản.");
-        if (keepsRight(r,prior) && agreement(prior.mandate())
+        boolean transfer = proxy && "HOLDER".equals(v.receiverKey());
+        if (keepsRight(r,prior) && transferred(prior)
                 && (!proxy || !Objects.equals(prior.mandate(), v.mandate())
                 || !Objects.equals(prior.expires(),v.expires())
                 || !StayRefundRights.canonical(prior.receiver()).equals(StayRefundRights.canonical(v.receiver()))))
             throw invalid("Đang có thỏa thuận còn hiệu lực. Đối chiếu đúng người có quyền trước khi chi.");
         if (keepsRight(r,prior) && proxy && prior.mandate() != null && registerKey(prior.mandate()).equals(registerKey(v.mandate()))
-                && (!Objects.equals(prior.expires(),v.expires())
+                && (transferred(prior) != transfer || !Objects.equals(prior.expires(),v.expires())
                 || !StayRefundRights.canonical(prior.receiver()).equals(StayRefundRights.canonical(v.receiver()))))
             throw invalid("Căn cứ đã lưu chỉ áp dụng cho người nhận và thời hạn đã xác minh.");
         if (v.payer().strip().length() < 2 || v.receiver().strip().length() < 2)
@@ -146,7 +160,7 @@ final class CancellationPayee {
         if (r.requiresCashClaim() && v.account() != null)
             throw invalid("Kênh chi không khớp với khoản hoàn.");
         return new PayoutEvidence.Cancellation(r.getSourceKey(), r.getCancellationId(), r.getVersion(),
-                ref, proxy && agreement(v.mandate()) ? v.receiver().strip() : v.payer().strip(), false, retired, null);
+                ref, transfer ? v.receiver().strip() : v.payer().strip(), false, retired, null, transfer);
     }
 
     static CancellationReceipt view(PaymentRefund r) {
@@ -157,7 +171,7 @@ final class CancellationPayee {
         var c = recorded ? e.cancellation() : null;
         boolean usable = recorded && (paid ? r.getActualRefundAmount() != null
                 : keepsRight(r,e) || recordingExistingTransfer(r));
-        boolean delegated = usable && !e.payerKey().equals(e.receiverKey()) && !agreement(e.mandate());
+        boolean delegated = usable && !e.payerKey().equals(e.receiverKey()) && !transferred(e);
         var p = r.getPaymentTransaction();
         return new CancellationReceipt(r.getCancellationId(), recorded ? c.receipt() : p == null ? null : p.getTxnRef(),
                 recorded ? c.version() : null, paid ? (usable ? e.payer() : null) : knownPayer(r),

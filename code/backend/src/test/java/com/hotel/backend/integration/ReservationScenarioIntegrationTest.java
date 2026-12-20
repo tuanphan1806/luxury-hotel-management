@@ -1648,7 +1648,8 @@ class ReservationScenarioIntegrationTest {
         var key = "deposit:" + r.getId();
         return new com.hotel.backend.dto.request.VerifyPayoutRequest(r.getVersion(),r.getPaymentTransaction().getId(),
                 r.getAmount(),r.getChannel().name(),key,name,delegate == null ? name : delegate,
-                delegate == null ? key : "PROXY",method,reference,null,true,false,account,stopped,
+                delegate == null ? key : reference != null && reference.startsWith("Thỏa thuận ") ? "HOLDER" : "PROXY",
+                method,reference,null,true,false,account,stopped,
                 stopped ? "Đã dừng, khách chưa nhận tiền" : null);
     }
 
