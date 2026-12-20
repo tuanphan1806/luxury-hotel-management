@@ -16,4 +16,8 @@ public class CashRefundCompleteRequest {
 
     @PastOrPresent(message = "Thời điểm hoàn tiền không được nằm trong tương lai")
     private LocalDateTime refundedAt;
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    @jakarta.validation.constraints.Size(max=64)
+    private String screen;
 }

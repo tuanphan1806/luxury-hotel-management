@@ -472,24 +472,50 @@ public class CashierShiftService {
     // both posted movements and live claims. A claim is its own reservation.
     @Transactional
     public Long requireFundedDrawer(User actor, PaymentRefund refund) {
-        CashierShift drawer = refundDrawer(requireOperator(actor));
-        // A manager may personally pay outside a shift. Never borrow a staff drawer.
-        if (actor.getType() == UserType.ADMIN) return drawer == null ? null : drawer.getId();
+        var position = cashPosition(actor, refund, refund.getCashSource());
+        if (position.choose()) throw new AppException(ErrorCode.INVALID_REQUEST, "Chọn nguồn thực chi.");
+        if (position.available() != null && position.available() < refund.getAmount())
+            throw new AppException(ErrorCode.INVALID_REQUEST, shortage(refund.getAmount(), position.available()));
+        return position.drawer();
+    }
+
+    record Position(Long drawer, Long available, boolean choose) {}
+
+    Position cashPosition(User actor, PaymentRefund refund, String requested) {
+        actor = requireOperator(actor);
+        if ("OFF_SHIFT".equals(requested)) {
+            if (actor.getType() != UserType.ADMIN) throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
+            return new Position(null, null, false);
+        }
+        CashierShift drawer = refundDrawer(actor);
+        if (actor.getType() == UserType.ADMIN) {
+            if (drawer == null && requested != null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+            return new Position(drawer == null ? null : drawer.getId(), null, drawer != null && requested == null);
+        }
         if (drawer == null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED,
                 "Hãy mở ca có quỹ tiền mặt trước khi giao tiền.");
         if (refund.getPayoutStartedAt() != null && (!drawer.getId().equals(refund.getCashClaimShiftId())
                 || !actor.getId().equals(refund.getCashClaimUserId()))) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca hoặc người giao tiền đã thay đổi.");
         }
-        requireAvailable(drawer, BigDecimal.valueOf(refund.getAmount()),
-                refund.getPayoutStartedAt() == null ? "" : refund.getId(), "Cần hoàn");
-        return drawer.getId();
+        return new Position(drawer.getId(), available(drawer,
+                refund.getPayoutStartedAt() == null ? "" : refund.getId()).longValueExact(), false);
+    }
+
+    private BigDecimal available(CashierShift drawer, String ownClaim) {
+        var owner = drawer.getOpenedBy();
+        long held = shiftRepository.reservedForHandover(owner.getId(), drawer.getId(), owner.getUsername(), ownClaim);
+        return expectedCash(drawer.getId()).subtract(BigDecimal.valueOf(held));
+    }
+
+    static String shortage(long amount, long available) {
+        var vnd = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("vi-VN"));
+        return "Cần hoàn " + vnd.format(amount) + " ₫. Quỹ ca hiện có " + vnd.format(available)
+                + " ₫, còn thiếu " + vnd.format(amount - available) + " ₫. Vui lòng liên hệ quản lý.";
     }
 
     private void requireAvailable(CashierShift drawer, BigDecimal amount, String ownClaim, String action) {
-        var owner = drawer.getOpenedBy();
-        long held = shiftRepository.reservedForHandover(owner.getId(), drawer.getId(), owner.getUsername(), ownClaim);
-        var available = expectedCash(drawer.getId()).subtract(BigDecimal.valueOf(held));
+        var available = available(drawer, ownClaim);
         if (amount.compareTo(available) <= 0) return;
         var vnd = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("vi-VN"));
         throw new AppException(ErrorCode.INVALID_REQUEST, action + " " + vnd.format(amount)
@@ -500,6 +526,15 @@ public class CashierShiftService {
     private boolean hasCashHandover(CashierShift shift) {
         return shiftRepository.reservedForHandover(shift.getOpenedBy().getId(), shift.getId(),
                 shift.getOpenedBy().getUsername(), "") > 0;
+    }
+
+    void lockHandoverDrawer(PaymentRefund refund) {
+        var shift = shiftRepository.findByIdForUpdate(refund.getCashClaimShiftId())
+                .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
+        ensureOpen(shift);
+        if (!shift.getOpenedBy().getId().equals(refund.getCashClaimUserId())
+                || !"STAFF".equals(shift.getOpenedByRole()))
+            throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
     }
 
     private void lockAdminDrawerOwner(User actor) {
@@ -535,7 +570,8 @@ public class CashierShiftService {
                 refund.getActualRefundAmount() != null
                         ? refund.getActualRefundAmount()
                         : refund.getAmount());
-        CashierShift shift = refundDrawer(actor);
+        CashierShift shift = actor.getType() == UserType.ADMIN && "OFF_SHIFT".equals(refund.getCashSource())
+                ? null : refundDrawer(actor);
         if (refund.getPayoutStartedAt() == null || !actor.getId().equals(refund.getCashClaimUserId())
                 || !java.util.Objects.equals(shift == null ? null : shift.getId(), refund.getCashClaimShiftId())) {
             throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Người phụ trách hoặc ca thu ngân đã thay đổi.");

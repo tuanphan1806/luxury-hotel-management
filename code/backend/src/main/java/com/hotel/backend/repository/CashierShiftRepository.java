@@ -32,7 +32,7 @@ public interface CashierShiftRepository extends JpaRepository<CashierShift, Long
             from PaymentRefund r
             where r.channel = 'CASH_AT_COUNTER' and r.status = 'REQUESTED'
               and r.payoutStartedAt is not null
-              and (r.cashClaimShiftId = :shiftId or (r.cashClaimShiftId is null and
+              and (r.cashClaimShiftId = :shiftId or (r.cashClaimShiftId is null and r.cashSource is null and
                    (r.cashClaimUserId = :userId or (r.cashClaimUserId is null and r.payoutStartedBy = :operator))))
               and r.id <> :excluded
             """)

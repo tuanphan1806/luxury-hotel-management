@@ -39,6 +39,14 @@ public class PaymentRefund {
     private Long bankPayoutUserId;
     private Long cashClaimUserId;
     private Long cashClaimShiftId;
+    @Column(length = 16)
+    private String cashSource;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @Column(length = 64)
+    private String cashScreenHash;
+    private Instant cashReadyAt;
+    private Instant cashReportedAt;
+
 
     public boolean requiresCashClaim() {
         return channel == RefundChannel.CASH_AT_COUNTER;

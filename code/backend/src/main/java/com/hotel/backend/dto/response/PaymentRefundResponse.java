@@ -26,6 +26,21 @@ public class PaymentRefundResponse {
     private Long refundVersion;
     private boolean cashStartRequired;
     private String cashClaimedBy;
+    private String cashSource;
+    private Long cashDrawer;
+    private Long availableCash;
+    private Long cashAfter;
+    private boolean sourceChoice;
+    private boolean screenOwner;
+    private boolean mayHandOver;
+    private boolean mayRecord;
+    private boolean reportedCash;
+    private java.time.Instant validUntil;
+    private String mandate;
+    private String cashBlock;
+    private boolean mine;
+    private boolean managerVerification;
+
     private Long originalPayerId;
     private String originalPayerName;
     private boolean cashReleaseAllowed;
@@ -91,6 +106,9 @@ public class PaymentRefundResponse {
                 : payment != null ? payment.getReservation() : null;
         return PaymentRefundResponse.builder()
                 .refundId(refund.getId())
+                .cashSource(refund.getCashSource())
+                .cashDrawer(refund.getCashClaimShiftId())
+                .reportedCash(refund.getCashReportedAt() != null)
                 .refundVersion(refund.getVersion())
                 .cashStartRequired(refund.requiresCashClaim()
                         && refund.getStatus() == RefundStatus.REQUESTED && refund.getPayoutStartedAt() == null)

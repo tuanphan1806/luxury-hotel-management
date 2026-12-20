@@ -84,7 +84,7 @@ class PaymentRefundServiceTest {
             when(settlement.managed(15L)).thenReturn(true);
             org.mockito.Mockito.lenient().when(checkout.getObject()).thenReturn(projection);
         }
-        var reason = assertThrows(AppException.class, () -> refundService.beginCashPayout("old", 2L, user));
+        var reason = assertThrows(AppException.class, () -> refundService.beginCashPayout("old", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null), user));
         assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, reason.getErrorCode());
         assertNull(proposal.getPayoutStartedAt());
     }
@@ -394,5 +394,23 @@ class PaymentRefundServiceTest {
         assertThrows(RuntimeException.class, () -> refundService.requestReservationRefund(
                 reservationId, 70_000L,
                 "Không được hoàn trùng dữ liệu cũ", "unit_test"));
+    }
+
+    @Test
+    void staleWindowOfSameCashierCannotBeInstructedToHandOverAgain() {
+        var actor = User.builder().type(UserType.STAFF).username("desk").build();
+        actor.setId(7L);
+        var held = PaymentRefund.builder().id("active").amount(100000L).version(3L)
+                .channel(RefundChannel.CASH_AT_COUNTER).status(RefundStatus.REQUESTED)
+                .cashClaimUserId(7L).cashClaimShiftId(12L)
+                .payoutStartedAt(java.time.Instant.now()).payoutStartedBy("desk").build();
+        when(refundRepository.findByIdForUpdate("active")).thenReturn(Optional.of(held));
+        when(drawers.lockCashOperator(actor)).thenReturn(actor);
+        org.mockito.Mockito.lenient().when(drawers.requireFundedDrawer(actor, held)).thenReturn(12L);
+        var error = assertThrows(AppException.class, () -> refundService.beginCashPayout("active", new com.hotel.backend.dto.request.CashDeskRequest(2L, "nt4-test-unique-page-012345678901234", null, false, null), actor));
+        assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, error.getErrorCode());
+        assertEquals(7L, held.getCashClaimUserId());
+        assertEquals(12L, held.getCashClaimShiftId());
+        assertNull(held.getActualRefundAmount());
     }
 }

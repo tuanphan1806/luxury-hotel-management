@@ -22,6 +22,8 @@ public class CashMovementRequest {
     private String reason;
 
     @Size(max = 80)
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private String fundingReference;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
     private boolean externalHandoverConfirmed;
 }

@@ -1627,7 +1627,9 @@ class ReservationScenarioIntegrationTest {
         openCashierShift(operator);
         CashRefundCompleteRequest completion = new CashRefundCompleteRequest();
         completion.setConfirmed(true);
-        completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), operator).getRefundVersion());
+        fundRefundDrawer(operator, cashRefund.getAmount());
+        completion.setScreen("nt4-test-unique-page-012345678901234");
+        completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), operator).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), completion, operator);
         reloadPersistenceContext();
 
@@ -2189,7 +2191,9 @@ class ReservationScenarioIntegrationTest {
         cashComplete.setConfirmed(true);
         assertThrows(com.hotel.backend.exception.AppException.class,
                 () -> paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff));
-        cashComplete.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), cashRefund.getVersion(), staff).getRefundVersion());
+        fundRefundDrawer(staff, cashRefund.getAmount());
+        cashComplete.setScreen("nt4-test-unique-page-012345678901234");
+        cashComplete.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), cashComplete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 
@@ -2252,7 +2256,8 @@ class ReservationScenarioIntegrationTest {
             assertEquals(receipt.getTransactionId(), row.getPaymentTransaction().getId());
             var complete = new CashRefundCompleteRequest();
             complete.setConfirmed(true);
-            complete.setVersion(paymentRefundService.beginCashPayout(row.getId(), row.getVersion(), operator).getRefundVersion());
+            complete.setScreen("nt4-test-unique-page-012345678901234");
+            complete.setVersion(paymentRefundService.beginCashPayout(row.getId(), new com.hotel.backend.dto.request.CashDeskRequest(row.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), operator).getRefundVersion());
             paymentRefundService.completeCashAtCounter(row.getId(), complete, operator);
             assertEquals(ReservationStatus.CHECKED_OUT, reservationService.checkOut(id).getStatus());
             assertEquals(quote.getRequiredAmount(), projection.getInvoice(id, operator).getTotalAmount().longValueExact());
@@ -2375,7 +2380,9 @@ class ReservationScenarioIntegrationTest {
 
         CashRefundCompleteRequest complete = new CashRefundCompleteRequest();
         complete.setConfirmed(true);
-        complete.setVersion(paymentRefundService.beginCashPayout(pending.getId(), pending.getVersion(), staff).getRefundVersion());
+        fundRefundDrawer(staff, pending.getAmount());
+        complete.setScreen("nt4-test-unique-page-012345678901234");
+        complete.setVersion(paymentRefundService.beginCashPayout(pending.getId(), new com.hotel.backend.dto.request.CashDeskRequest(pending.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff).getRefundVersion());
         paymentRefundService.completeCashAtCounter(pending.getId(), complete, staff);
         ReservationResponse checkedOut = reservationService.checkOut(reservationId);
 
@@ -3022,5 +3029,17 @@ class ReservationScenarioIntegrationTest {
 
     private String suffix() {
         return UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+    }
+
+    private void fundRefundDrawer(User cashier, long amount) {
+        var manager = admin();
+        manager = userRepository.save(manager);
+        var in = new com.hotel.backend.dto.request.CashMovementRequest();
+        in.setAmount(java.math.BigDecimal.valueOf(amount));
+        in.setReason("Simulated cash from safe");
+        in.setExternalHandoverConfirmed(true);
+        String ref = "QA-" + java.util.UUID.randomUUID();
+        in.setFundingReference(ref);
+        cashierShiftService.addCashIn(cashierShiftService.current(cashier).id(), in, ref, manager);
     }
 }

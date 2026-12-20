@@ -342,6 +342,12 @@ public class ReservationCancellationService {
                 && !refund.isPayoutReconciliationRequired() && refund.getStatus() != RefundStatus.FAILED
                 && refund.getStatus() != RefundStatus.PROCESSING && refund.getStatus() != RefundStatus.MANUAL_REVIEW)
             throw invalid("Khoản hoàn chưa có thao tác chi cần xác minh");
+        if (refund.requiresCashClaim() && (refund.getCashReportedAt() != null ||
+                (refund.getCashClaimUserId() != null && booking.getStatus() != ReservationStatus.CANCELLED)))
+            throw invalid("Đối soát khoản tiền mặt đang phụ trách trên đúng phiếu giao tiền.");
+        refund.setCashScreenHash(null);
+        refund.setCashSource(null);
+        refund.setCashReadyAt(null);
         refund.setStatus(RefundStatus.FAILED);
         refund.setPayoutReconciliationRequired(false);
         refund.setNoPayoutVerifiedAt(Instant.now());

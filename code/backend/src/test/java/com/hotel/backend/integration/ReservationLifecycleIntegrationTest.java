@@ -469,13 +469,16 @@ class ReservationLifecycleIntegrationTest {
         completeRequest.setRefundedAt(LocalDateTime.now());
         User colleague = userRepository.save(staff("refund-colleague-" + suffix));
         openCashierShift(colleague);
+        fundRefundDrawer(staff, refund.getAmount());
+        fundRefundDrawer(colleague, refund.getAmount());
         var claims = runConcurrently(
-                () -> paymentRefundService.beginCashPayout(refund.getId(), refund.getVersion(), staff),
-                () -> paymentRefundService.beginCashPayout(refund.getId(), refund.getVersion(), colleague));
+                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), staff),
+                () -> paymentRefundService.beginCashPayout(refund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(refund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null), colleague));
         assertEquals(1, claims.successes(), claims.failures().toString());
         var claimed = paymentRefundRepository.findById(refund.getId()).orElseThrow();
         User owner = staff.getUsername().equals(claimed.getPayoutStartedBy()) ? staff : colleague;
         User other = owner == staff ? colleague : staff;
+        completeRequest.setScreen("nt4-test-unique-page-012345678901234");
         completeRequest.setVersion(claimed.getVersion());
         assertThrows(com.hotel.backend.exception.AppException.class,
                 () -> paymentRefundService.completeCashAtCounter(refund.getId(), completeRequest, other));
@@ -806,5 +809,18 @@ class ReservationLifecycleIntegrationTest {
         return AssignRoomRequest.builder().roomId(roomId)
                 .guests(List.of(GuestRequest.builder().fullName(guestName).isPrimary(true).build()))
                 .build();
+    }
+
+    private void fundRefundDrawer(User cashier, long amount) {
+        var manager = staff("lead-" + shortSuffix());
+        manager.setType(UserType.ADMIN);
+        manager = userRepository.save(manager);
+        var in = new com.hotel.backend.dto.request.CashMovementRequest();
+        in.setAmount(java.math.BigDecimal.valueOf(amount));
+        in.setReason("Simulated cash from safe");
+        in.setExternalHandoverConfirmed(true);
+        String ref = "QA-" + java.util.UUID.randomUUID();
+        in.setFundingReference(ref);
+        cashierShiftService.addCashIn(cashierShiftService.current(cashier).id(), in, ref, manager);
     }
 }

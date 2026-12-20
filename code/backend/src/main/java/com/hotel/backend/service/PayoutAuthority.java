@@ -17,11 +17,10 @@ final class PayoutAuthority {
         if (p == null || StayRefundRights.assigned(r)) return false;
         if (p.getProvider() == PaymentProvider.CASH && p.getPurpose() == PaymentPurpose.WALK_IN)
             return true;
-        return p.getProvider() == PaymentProvider.SEPAY && p.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+        return p.getProvider() == PaymentProvider.SEPAY && (p.getPurpose() == PaymentPurpose.FINAL_PAYMENT || p.getPurpose() == PaymentPurpose.WALK_IN)
                 && (p.getStayTender() == null || p.getStayTender().slotId() == null)
                 && p.getRoomFolioCollectionId() == null
                 && (r.getSourceType() == RefundSourceType.CHECKOUT_OVERPAYMENT
-                    || r.getSourceType() == RefundSourceType.UNACCEPTED_PAYMENT
                     || value(p.getReceivedAmount()) > value(p.getExpectedAmount())
                        && value(p.getExpectedAmount()) > 0 && r.getSourceType() != RefundSourceType.ACCEPTED_ALLOCATION);
     }

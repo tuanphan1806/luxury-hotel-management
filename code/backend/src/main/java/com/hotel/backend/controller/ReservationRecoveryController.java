@@ -1,5 +1,6 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.request.CashDeskRequest;
 import com.hotel.backend.dto.response.ManualRefundDetailsResponse;
 import com.hotel.backend.entity.ReservationRestoration;
 import com.hotel.backend.entity.User;
@@ -133,20 +134,23 @@ public class ReservationRecoveryController {
         return refunds.beginBankPayout(refundId, body.version(), user);
     }
 
-    public record CashRelease(@NotNull Long version, @NotBlank @Size(max=500) String reason,
-                              @AssertTrue boolean confirmedUnpaid) {}
+    @PostMapping("/refunds/{refundId}/cash-status")
+    public com.hotel.backend.dto.response.PaymentRefundResponse status(@PathVariable String refundId,
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.cashStatus(refundId, body.screen(), user);
+    }
 
     @PostMapping("/refunds/{refundId}/release-cash")
     @PreAuthorize("hasRole('ADMIN')")
     public com.hotel.backend.dto.response.PaymentRefundResponse releaseCash(@PathVariable String refundId,
-            @Valid @RequestBody CashRelease body, @AuthenticationPrincipal User user) {
-        return refunds.releaseCashPayout(refundId, body.version(), body.reason(), body.confirmedUnpaid(), user);
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.releaseCashPayout(refundId, body, user);
     }
 
     @PostMapping("/refunds/{refundId}/begin-cash")
     public com.hotel.backend.dto.response.PaymentRefundResponse beginCash(@PathVariable String refundId,
-            @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginCashPayout(refundId, body.version(), user);
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.beginCashPayout(refundId, body, user);
     }
 
     @PostMapping("/refunds/{refundId}/verify-payout")
