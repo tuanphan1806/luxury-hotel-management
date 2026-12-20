@@ -880,6 +880,39 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R12 identify the verified recipient on the cash handover itself", async ({request, page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const v = await c.read();
+  const payerId = v.rooms[0].guests[0].id;
+  const recipient = v.rooms[1].guests[0];
+  await c.pay(v, -1, "CASH", 900000);
+  const own = await c.pay(await c.read(), 0, "CASH", 1000000);
+  const credit = {payerId, paymentId:own.transactionId, amount:100000, confirmed:true};
+  await c.send(await c.read(), 0, "TRANSFER", {...credit, transferConsent:"FINAL_SETTLER"});
+  await c.send(await c.read(), 0, "SEPARATE");
+  await c.send(await c.read(), -1, "VERIFY_SETTLER", {recipientId:recipient.id, confirmed:true});
+  await c.send(await c.read(), -1, "REFUND", {...credit, recipientId:recipient.id, channel:"CASH_AT_COUNTER"});
+  const user = await createShiftStaff(request, d.api.token);
+  const staff = await desk(request, user.username, user.password);
+  const end = await openStaffShift(request, d.api.token, staff.token);
+  try {
+    await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
+    await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+    await page.getByTestId("checkout-modal").getByRole("button", {name:"Nhận xử lý hoàn tiền"}).click();
+    const dialog = page.locator("#dashboard-confirm-title").locator("../..");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText(recipient.name);
+    await expect(dialog).toContainText("#" + recipient.id);
+    await dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true}).click();
+    await expect.poll(async () => (await c.read()).blocked).toBe(false);
+    expect(await c.read()).toMatchObject({net:1800000, due:0, surplus:0});
+    expect((await d.options()).occupied).toHaveLength(1);
+  } finally {
+    await end((await desk(request, user.username, user.password)).token);
+  }
+});
+
 test("Desk R09 on-time late notice keeps an independent room payment", async ({request}) => {
   test.setTimeout(140_000);
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);

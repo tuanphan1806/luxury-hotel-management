@@ -3710,6 +3710,13 @@ export default function ReservationsManagement() {
               <div className="space-y-3 px-5 py-5 sm:px-6">
                 {refund && <p className="break-words text-sm font-semibold text-[#0F2A43]">{[refund.reservationCode, refund.refundCode || refund.refundId, formatVND(refund.amount)].filter(Boolean).join(" · ")}</p>}
                 <p id="dashboard-confirm-description" className="text-sm leading-6 text-[#66727C]">{copy.description}</p>
+                {confirmAction.kind==="CASH_REFUND" && refund && (
+                  <div className="break-words rounded-lg bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950">
+                    {refund.refundDetail?.role==="FINAL_SETTLER"
+                      ? <>{localize("Người nhận đã xác minh","Verified recipient")} · {refund.refundDetail.recipientName} · #{refund.refundDetail.recipientId}</>
+                      : <>{localize("Đối chiếu người nhận theo chứng từ gốc","Check the recipient against the original receipt")} · {refund.transactionReference || refund.refundCode}</>}
+                  </div>
+                )}
                 {confirmAction.kind === "CASH_REFUND" && confirmAction.error && <p role="alert" className="text-sm font-semibold text-rose-800">{confirmAction.error}</p>}
               </div>
               <footer className="flex flex-col-reverse gap-2 border-t border-[#0F2A43]/10 px-5 py-4 sm:flex-row sm:justify-end sm:px-6"><button type="button" disabled={isActionLoading} onClick={() => setConfirmAction(null)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-50">{localize("Quay lại", "Go back")}</button><button type="button" disabled={isActionLoading || (confirmAction.kind === "CASH_REFUND" && !operatorScope)} onClick={() => void executeConfirmAction()} className={`min-h-11 rounded-lg px-5 text-sm font-bold text-white disabled:opacity-50 ${copy.tone}`}>{isActionLoading ? localize("Đang xử lý...", "Processing...") : copy.action}</button></footer>
