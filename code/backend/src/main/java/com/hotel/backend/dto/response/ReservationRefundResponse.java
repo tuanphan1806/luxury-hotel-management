@@ -13,6 +13,8 @@ import java.time.LocalDateTime;
 @Data
 @Builder
 public class ReservationRefundResponse {
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean cancellationReceiptAvailable;
     private String refundId;
     private String refundCode;
     private Long refundVersion;
@@ -41,6 +43,8 @@ public class ReservationRefundResponse {
         var receipt = completed ? refund.getProofAsset() : null;
         return ReservationRefundResponse.builder()
                 .refundId(refund.getId())
+                .cancellationReceiptAvailable(refund.cancellationAllocation() && refund.requiresCashClaim()
+                        && refund.getStatus() == RefundStatus.SUCCEEDED ? Boolean.TRUE : null)
                 .refundCode(refund.getRefundCode())
                 .refundVersion(refund.getVersion())
                 .recipientContactPaused(refund.isRecipientContactPaused())

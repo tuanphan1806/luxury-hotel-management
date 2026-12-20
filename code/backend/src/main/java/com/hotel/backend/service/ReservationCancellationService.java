@@ -192,6 +192,8 @@ public class ReservationCancellationService {
                 refund.setStatus(RefundStatus.CANCELLED);
                 refund.setRecipientContactPaused(false);
                 refund.setVoidedByRestoration(true);
+                if (CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null)
+                    refund.setPayoutEvidence(refund.getPayoutEvidence().invalidate());
                 refund.setCancelledAtUtc(Instant.now());
                 refund.setCancelledBy(actor);
                 refund.setCancellationReason("Khôi phục đặt phòng theo yêu cầu #" + requestId);

@@ -48,6 +48,11 @@ public class PaymentRefund {
     private Instant cashReportedAt;
 
 
+    public boolean cancellationAllocation() {
+        return sourceType == RefundSourceType.ACCEPTED_ALLOCATION && sourceKey != null
+                && sourceKey.startsWith("reservation-cancellation:");
+    }
+
     public boolean requiresCashClaim() {
         return channel == RefundChannel.CASH_AT_COUNTER;
     }

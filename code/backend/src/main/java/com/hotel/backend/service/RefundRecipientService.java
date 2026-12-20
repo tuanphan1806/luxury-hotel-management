@@ -163,7 +163,7 @@ public class RefundRecipientService {
                         "Thông tin vẫn giống tài khoản đã báo sai. Vui lòng kiểm tra và sửa lại.");
             }
             if (!refund.needsRecipientConfirmation()) {
-                if (current.getPaymentRefund() == null) {
+                if (current.getPaymentRefund() == null && !CancellationPayee.applies(refund)) {
                     current.setPaymentRefund(refund);
                     recipientRepository.save(current);
                 }
@@ -203,7 +203,7 @@ public class RefundRecipientService {
                     Map.of("recipientContactPaused", true), Map.of("recipientContactPaused", false),
                     Map.of("refundCode", refund.getRefundCode(), "reason", "Đã nhận thông tin tài khoản."), null, null);
         }
-        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().invalidate());
+        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().changeDestination());
         refund.setRecipient(recipient);
         refund.setRecipientCorrectionRequestedAt(null);
         refund.setStatus(RefundStatus.REQUESTED);

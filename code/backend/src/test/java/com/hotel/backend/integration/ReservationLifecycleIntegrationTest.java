@@ -517,8 +517,16 @@ class ReservationLifecycleIntegrationTest {
         account.setAccountNumber("000000001230");
         account.setAccountHolderName("QA HOTEL");
         recipients.submitForRefund(refund.getId(), account, operator, null);
-        var version = paymentRefundService.getManualDetails(refund.getId()).getRefundVersion();
-        var result = runConcurrently(() -> paymentRefundService.beginBankPayout(refund.getId(), version, operator),
+        var verifier = staff("lead-" + shortSuffix());
+        verifier.setType(UserType.ADMIN);
+        var details = paymentRefundService.getManualDetails(refund.getId());
+        String key = details.getReceiptPayerKey();
+        var version = paymentRefundService.verifyPayout(refund.getId(), new com.hotel.backend.dto.request.VerifyPayoutRequest(
+                details.getRefundVersion(), details.getTransactionId(), details.getAmount(), "MANUAL_BANK_TRANSFER",
+                key,"QA HOTEL","QA HOTEL",key,"BANK_RECORD",null,null,true,false,account,false,null),
+                userRepository.save(verifier)).getRefundVersion();
+        var result = runConcurrently(() -> paymentRefundService.beginBankPayout(refund.getId(), version, operator,
+                        java.util.UUID.randomUUID().toString()),
                 () -> recovery.decide(id, request.getId(), "approve", "Đã kiểm tra chưa chi", "admin"));
         assertEquals(1, result.successes(), () -> result.failures().toString());
         var stored = paymentRefundRepository.findById(refund.getId()).orElseThrow();

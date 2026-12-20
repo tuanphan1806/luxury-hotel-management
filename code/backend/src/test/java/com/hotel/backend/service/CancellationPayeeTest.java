@@ -1,0 +1,116 @@
+package com.hotel.backend.service;
+
+import com.hotel.backend.constant.*;
+import com.hotel.backend.dto.request.VerifyPayoutRequest;
+import com.hotel.backend.entity.*;
+import com.hotel.backend.exception.AppException;
+import java.time.Instant;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+
+class CancellationPayeeTest {
+    @Test
+    void previousJsonHasNoCancellationAndPaidLegacyStaysAnonymous() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        var evidence = mapper.readValue("{\"payment\":\"old\",\"amount\":500000,\"revoked\":false}",PayoutEvidence.class);
+        assertNull(evidence.cancellation());
+        assertEquals("old",evidence.payment());
+        var paid = sample("old-paid");
+        paid.setActualRefundAmount(500000L);
+        paid.setStatus(RefundStatus.SUCCEEDED);
+        var receipt = CancellationPayee.view(paid);
+        assertTrue(receipt.paid());
+        assertNull(receipt.deliveredTo());
+        assertNull(receipt.payer());
+        paid.setActualRefundAmount(null);
+        assertTrue(CancellationPayee.view(paid).paid());
+        assertNull(CancellationPayee.view(paid).deliveredTo());
+    }
+
+    private PaymentRefund sample(String id) {
+        var booking = Reservation.builder().status(ReservationStatus.CANCELLED).build();
+        booking.setId(42L);
+        var paid = PaymentTransaction.builder().id("origin").purpose(PaymentPurpose.DEPOSIT)
+                .provider(PaymentProvider.SEPAY).reservation(booking).txnRef("QA-DOC-618").build();
+        return PaymentRefund.builder().id(id).reservation(booking).paymentTransaction(paid)
+                .amount(500000L).status(RefundStatus.REQUESTED).channel(RefundChannel.CASH_AT_COUNTER)
+                .sourceType(RefundSourceType.ACCEPTED_ALLOCATION).sourceKey("reservation-cancellation:42:6:origin")
+                .cancellationId(6L).version(2L).build();
+    }
+
+    @Test
+    void onlyTheCancellationAllocationNeedsTheNewCheck() {
+        var r = sample("r1");
+        r.setSourceKey("stay-advance:42");
+        assertFalse(PayoutAuthority.required(r));
+        r.setSourceKey("reservation-cancellation:42:6:origin");
+        for (var source : new RefundSourceType[]{RefundSourceType.ADDITIONAL_TRANSFER,
+                RefundSourceType.UNACCEPTED_PAYMENT, RefundSourceType.CHECKOUT_OVERPAYMENT}) {
+            r.setSourceType(source);
+            assertFalse(PayoutAuthority.required(r));
+        }
+        r.setSourceType(RefundSourceType.ACCEPTED_ALLOCATION);
+        assertTrue(PayoutAuthority.required(r));
+        assertFalse(PayoutAuthority.valid(r));
+        r.setSourceKey("reservation-cancellation:42:origin");
+        r.setCancellationId(null);
+        assertTrue(PayoutAuthority.required(r));
+        assertFalse(PayoutAuthority.valid(r));
+        r.setStatus(RefundStatus.SUCCEEDED);
+        r.setActualRefundAmount(500000L);
+        assertFalse(PayoutAuthority.required(r));
+    }
+
+    private VerifyPayoutRequest check(PaymentRefund r, String proxy, String mandate) {
+        String key = CancellationPayee.key(r);
+        return new VerifyPayoutRequest(2L, "origin", 500000L, "CASH_AT_COUNTER", key, "Nguyễn Thị Bình",
+                proxy == null ? "Nguyễn Thị Bình" : proxy, proxy == null ? key : "PROXY",
+                "ORIGINAL_RECEIPT", mandate, null, true, false, null, false, null);
+    }
+
+    @Test
+    void revokedMandateCannotBeReenteredWithoutItsExpiry() {
+        var r = sample("same");
+        var actor = User.builder().type(UserType.ADMIN).build();
+        actor.setId(7L);
+        var key = CancellationPayee.key(r);
+        var original = check(r,"Cường","Sổ ủy quyền 1/12 mục 3");
+        var proof = PayoutAuthority.verify(r,original,actor,key,"Nguyễn Thị Bình",true,null);
+        r.setPayoutEvidence(proof.invalidate());
+        var same = check(r,"Cường","Sổ ủy quyền 01/12 mục 3");
+        assertThrows(AppException.class,()->PayoutAuthority.verify(r,same,actor,key,"Nguyễn Thị Bình",true,null));
+        var renewal = check(r,"Cường","Sổ ủy quyền 1/12 mục 4");
+        r.setPayoutEvidence(PayoutAuthority.verify(r,renewal,actor,key,"Nguyễn Thị Bình",true,null));
+        assertThrows(AppException.class,()->PayoutAuthority.verify(r,original,actor,key,"Nguyễn Thị Bình",true,null));
+    }
+
+    @Test
+    void recordedPermissionCannotTravelBetweenClaimsOrAmounts() {
+        var r = sample("r1");
+        var actor = User.builder().type(UserType.ADMIN).build();
+        actor.setId(7L);
+        String key = CancellationPayee.key(r);
+        for (String note : new String[]{"Chị Bình đã đồng ý","Cường","0900000000","Sổ ủy quyền"})
+            assertThrows(AppException.class, () -> PayoutAuthority.verify(r,check(r,"Cường",note),
+                    actor,key,"Nguyễn Thị Bình",true,null));
+        var proof = PayoutAuthority.verify(r,check(r,"Cường","Sổ ủy quyền 21/12 mục 3"),
+                actor,key,"Nguyễn Thị Bình",true,null);
+        r.setPayoutEvidence(proof);
+        assertTrue(PayoutAuthority.valid(r));
+        assertEquals("Cường",proof.receiver());
+        var other = sample("r2");
+        other.setPayoutEvidence(proof);
+        assertFalse(PayoutAuthority.valid(other));
+        r.setAmount(400000L);
+        assertFalse(PayoutAuthority.valid(r));
+        r.setAmount(500000L);
+        r.setCancellationId(7L);
+        assertFalse(PayoutAuthority.valid(r));
+        r.setCancellationId(6L);
+        r.setPayoutEvidence(proof.invalidate());
+        assertFalse(PayoutAuthority.validAt(r, Instant.now()));
+        r.setPayoutEvidence(proof);
+        r.setVoidedByRestoration(true);
+        assertFalse(PayoutAuthority.valid(r));
+    }
+}

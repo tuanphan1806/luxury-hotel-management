@@ -14,6 +14,8 @@ public class ManualRefundDetailsResponse {
     public record CorrectionEmail(long noticeId, AuditNotificationStatus status, String deliveryStatus, Instant sentAt,
             Instant nextAttemptAt, Instant resendAvailableAt, boolean canResendNow, boolean acceptanceUncertain) {}
 
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private CancellationReceipt cancellationReceipt;
     private String refundId;
     private String transactionId;
     private Instant validUntil;

@@ -16,6 +16,8 @@ import java.time.LocalDateTime;
 @Data
 @Builder
 public class PaymentRefundResponse {
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private CancellationReceipt cancellationReceipt;
     private String refundId;
     private boolean verificationRequired;
     private String verifiedReceiver;

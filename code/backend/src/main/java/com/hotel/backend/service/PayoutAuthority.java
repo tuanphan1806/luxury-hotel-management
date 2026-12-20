@@ -26,7 +26,10 @@ final class PayoutAuthority {
     }
 
     private static long value(Long amount) { return amount == null ? 0 : amount; }
-    static boolean required(PaymentRefund r) { return r.getPayoutEvidence() != null || ordinary(r); }
+    static boolean required(PaymentRefund r) {
+        return r.getPayoutEvidence() != null || ordinary(r)
+                || (CancellationPayee.applies(r) && r.getStatus() != RefundStatus.SUCCEEDED);
+    }
     static boolean blank(String value) { return value == null || value.isBlank(); }
 
     static boolean valid(PaymentRefund r) {
@@ -50,7 +53,9 @@ final class PayoutAuthority {
                 || e.verifier() == null
                 || (e.expires() != null && !at.isBefore(e.expires()))
                 || (!Objects.equals(e.payerKey(),e.receiverKey()) && blank(e.mandate()))) return false;
-        if (p.getCashOrigin() != null && !Objects.equals(p.getCashOrigin().key(),e.payerKey())) return false;
+        if (CancellationPayee.applies(r) || e.cancellation() != null) {
+            if (!CancellationPayee.bound(r, e)) return false;
+        } else if (p.getCashOrigin() != null && !Objects.equals(p.getCashOrigin().key(),e.payerKey())) return false;
         if (e.receiverKey().equals(e.payerKey()) && !matches(e.payer(), e.receiver())) return false;
         if (p.getCashOrigin() != null && !matches(p.getCashOrigin().name(), e.payer())) return false;
         if (r.requiresCashClaim()) return e.account() == null;
@@ -96,6 +101,7 @@ final class PayoutAuthority {
         if (!proxy && (!matches(owner,v.receiver()) || !blank(v.mandate())))
             throw invalid("Người nhận không khớp người có quyền.");
         if (v.expires() != null && !v.expires().isAfter(Instant.now())) throw invalid("Căn cứ nhận tiền đã hết hạn.");
+        var cancellation = CancellationPayee.applies(r) ? CancellationPayee.capture(r, v, actor, proxy) : null;
         String accountId = null;
         if (!r.requiresCashClaim()) {
             var a = r.getRecipient();
@@ -108,8 +114,9 @@ final class PayoutAuthority {
             accountId = a.getId();
         }
         return new PayoutEvidence(r.getId(), p.getId(), p.getReservation().getId(), r.getAmount(), r.getChannel().name(),
-                ownerKey, owner.strip(), proxy ? "proxy-" + UUID.randomUUID() : ownerKey, v.receiver().strip(),
-                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false, null);
+                ownerKey, owner.strip(), proxy ? "proxy-" + UUID.randomUUID() : ownerKey,
+                cancellation != null && !proxy ? owner.strip() : v.receiver().strip(),
+                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false, null, cancellation);
     }
 
     private static boolean matches(String a,String b) {

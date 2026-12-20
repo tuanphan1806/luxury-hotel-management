@@ -31,7 +31,8 @@ public class ReservationRecoveryController {
     public record Reason(@NotBlank @Size(max=500) String reason) {}
     public record Restore(@NotNull Long cancellationId, @NotBlank @Size(max=500) String reason,
             @NotBlank @Size(max=100) String contact, boolean consent) {}
-    public record Version(@NotNull Long version, @Size(max=64) String screen) {}
+    public record Version(@NotNull Long version, @Size(max=64) String screen,
+            @Valid com.hotel.backend.dto.request.VerifyPayoutRequest verification) {}
 
     public record RecipientContact(@NotNull Long version, @NotNull Boolean paused, @Size(max=500) String reason) {}
 
@@ -131,7 +132,7 @@ public class ReservationRecoveryController {
 
     @PostMapping("/refunds/{refundId}/begin")
     public ManualRefundDetailsResponse begin(@PathVariable String refundId, @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginBankPayout(refundId, body.version(), user, body.screen());
+        return refunds.beginBankPayout(refundId, body.version(), user, body.screen(), body.verification());
     }
 
     @PostMapping("/refunds/{refundId}/cash-status")

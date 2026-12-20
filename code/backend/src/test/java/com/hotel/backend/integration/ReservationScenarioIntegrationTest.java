@@ -503,6 +503,9 @@ class ReservationScenarioIntegrationTest {
         var fallback = new ManualRefundFallbackOpenRequest();
         fallback.setReason("Quản trị viên đã kiểm tra giao dịch nhưng khách sạn chưa nhận được sự kiện ngân hàng");
         String refundId = refund.getId();
+        assertThrows(AppException.class, () -> paymentRefundService.openManualFallback(refundId, fallback, admin));
+        var permitted = verifiedBankBegin(refundId,admin);
+        assertNotNull(permitted.getRefundQrCodeUrl());
         var opened = paymentRefundService.openManualFallback(refundId, fallback, admin);
         entityManager.flush();
         var details = paymentRefundService.getManualDetails(refundId);
@@ -518,7 +521,8 @@ class ReservationScenarioIntegrationTest {
         ManualRefundCompleteRequest completion = new ManualRefundCompleteRequest();
         completion.setRecipientId(details.getRecipientId());
         completion.setRecipientVersion(details.getRecipientVersion());
-        completion.setTransferredAt(LocalDateTime.now().minusMinutes(1));
+        completion.setRefundVersion(paymentRefundService.getManualDetails(refundId).getRefundVersion());
+        completion.setTransferredAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
         completion.setProofAssetId(proof.getId());
         completion.setFallbackReason(fallback.getReason());
         paymentRefundService.completeManualTransfer(refundId, completion, admin);
@@ -571,8 +575,9 @@ class ReservationScenarioIntegrationTest {
         assertEquals(ReservationStatus.CANCELLED,
                 reservationRepository.findById(reservation.getId()).orElseThrow().getStatus());
 
-        PaymentProviderEvent outgoing = outgoingFor(refund);
         User staff = userRepository.save(staff());
+        verifiedBankBegin(refund.getId(),staff);
+        PaymentProviderEvent outgoing = outgoingFor(refund);
         String refundId = refund.getId();
         var request = new BankRefundConfirmationRequest();
         var details = paymentRefundService.getManualDetails(refundId);
@@ -599,6 +604,7 @@ class ReservationScenarioIntegrationTest {
         request.setTransferredAt(LocalDateTime.now().minusMinutes(1));
         assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
         paymentRefundService.attachManualTransferProof(refundId, proof.getId(), staff);
+        request.setRefundVersion(paymentRefundService.getManualDetails(refundId).getRefundVersion());
         assertNull(reservationService.getReservation(reservation.getId(), customer, null).getRefunds().get(0).getProofImageUrl());
         request.setProofAssetId(proof.getId() + 1);
         assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
@@ -607,7 +613,7 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
         request.setTransferredAt(LocalDateTime.now().plusDays(1));
         assertThrows(AppException.class, () -> paymentRefundService.completeBankConfirmedRefund(refundId, request, staff));
-        request.setTransferredAt(LocalDateTime.now().minusMinutes(1));
+        request.setTransferredAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
         var finished = paymentRefundService.completeBankConfirmedRefund(refundId, request, staff);
         assertEquals(finished.getCompletedAtUtc(), paymentRefundService.completeBankConfirmedRefund(refundId, request, staff).getCompletedAtUtc());
         reloadPersistenceContext();
@@ -646,6 +652,9 @@ class ReservationScenarioIntegrationTest {
         reloadPersistenceContext();
         assertTrue(bookingNotices.view(notice.getId(), owner, null).recipient().getAccountNumberMasked().endsWith("7654"));
         assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
+        documentDeposit(paymentRefundRepository.findById(first.getId()).orElseThrow());
+        var priorVersion = paymentRefundService.getManualDetails(first.getId()).getRefundVersion();
+        assertNull(recovery.details(id).blocker());
         var req = recovery.request(id, first.getCancellationId(), "Hủy nhầm", "Điện thoại", true, "reception");
         assertEquals(ReservationStatus.CANCELLED, reservationRepository.findById(id).orElseThrow().getStatus());
         assertEquals(ReservationRestoration.Status.APPROVED, recovery.decide(id, req.getId(), "approve",
@@ -672,6 +681,9 @@ class ReservationScenarioIntegrationTest {
                 .filter(r -> !r.getId().equals(first.getId())).findFirst().orElseThrow();
         assertNotEquals(first.getCancellationId(), second.getCancellationId());
         assertNotEquals(first.getRefundCode(), second.getRefundCode());
+        assertNull(second.getPayoutEvidence());
+        assertTrue(paymentRefundRepository.findById(first.getId()).orElseThrow().getPayoutEvidence().revoked());
+        assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(first.getId(), priorVersion, bankOperator(), BANK_SCREEN));
         assertEquals(paid, second.getAmount());
         assertThrows(AppException.class, () -> paymentRefundService.retry(first.getId()));
         assertThrows(AppException.class, () -> bookingNotices.submit(notice.getId(), owner, null, account));
@@ -760,13 +772,15 @@ class ReservationScenarioIntegrationTest {
         var req = recovery.request(id, refund.getCancellationId(), "Khách đồng ý", "Tại quầy", true, "staff");
         refundRecipientService.submitForRefund(refund.getId(), cancellation("test", true).getRefundRecipient(), owner, null);
         reloadPersistenceContext();
+        documentDeposit(paymentRefundRepository.findById(refund.getId()).orElseThrow());
         var details = paymentRefundService.getManualDetails(refund.getId());
         assertTrue(details.isPayoutStartRequired());
         assertNull(details.getRefundQrCodeUrl());
-        assertNotNull(paymentRefundService.beginBankPayout(refund.getId(), details.getRefundVersion(), bankOperator()).getRefundQrCodeUrl());
+        var started = paymentRefundService.beginBankPayout(refund.getId(), details.getRefundVersion(), bankOperator(), BANK_SCREEN);
+        assertNotNull(started.getRefundQrCodeUrl());
         assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra", "admin"));
         var debit = outgoingFor(refund);
-        assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount()).getStatus());
+        assertEquals(RefundStatus.SUCCEEDED, paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount(),started.getTransferContent()).getStatus());
         var paidCase = recovery.details(id);
         assertEquals("Đơn đã có tiền hoàn cho khách nên không thể khôi phục.", paidCase.blocker());
         assertEquals("Đã xác nhận hoàn tiền.", paidCase.payoutStatuses().get(refund.getId()));
@@ -1054,7 +1068,7 @@ class ReservationScenarioIntegrationTest {
         assertTrue(paymentRefundService.getOperationalQueue().stream().anyMatch(r -> refundId.equals(r.getRefundId())));
         assertTrue(recipientAudit.findByReservationIdOrderByOccurredAtUtcDescIdDesc(id).stream()
                 .anyMatch(row -> row.getDetails().contains("Tự mở lại khoản hoàn")));
-        assertNotNull(paymentRefundService.beginBankPayout(refundId, reopened.getVersion(), bankOperator()).getRefundQrCodeUrl());
+        assertNotNull(verifiedBankBegin(refundId, bankOperator()).getRefundQrCodeUrl());
     }
 
     @Test
@@ -1244,7 +1258,8 @@ class ReservationScenarioIntegrationTest {
         refundRecipientService.submitForRefund(refundId, account, owner, null);
         reloadPersistenceContext();
         var original = paymentRefundService.getManualDetails(refundId);
-        var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), bankOperator());
+        assertTrue(original.isVerificationRequired());
+        var started = verifiedBankBegin(refundId, bankOperator());
         assertNotNull(started.getRefundQrCodeUrl());
         reloadPersistenceContext();
         var savedStart = paymentRefundService.getManualDetails(refundId).getPayoutStartedAt();
@@ -1263,13 +1278,13 @@ class ReservationScenarioIntegrationTest {
                     new UsernamePasswordAuthenticationToken(replacement, null, replacement.getAuthorities()));
             assertNull(paymentRefundService.getManualDetails(refundId).getRefundQrCodeUrl());
             assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(
-                    refundId, started.getRefundVersion(), replacement));
+                    refundId, started.getRefundVersion(), replacement, BANK_SCREEN));
             SecurityContextHolder.getContext().setAuthentication(
                     new UsernamePasswordAuthenticationToken(actor, null, actor.getAuthorities()));
-            var resumed = paymentRefundService.beginBankPayout(refundId, started.getRefundVersion(), actor);
+            var resumed = paymentRefundService.beginBankPayout(refundId, started.getRefundVersion(), actor, BANK_SCREEN);
             assertEquals(savedStart, resumed.getPayoutStartedAt());
             assertEquals(started.getRefundVersion(), resumed.getRefundVersion());
-            assertEquals(started.getRefundQrCodeUrl(), paymentRefundService.getManualDetails(refundId).getRefundQrCodeUrl());
+            assertEquals(started.getRefundQrCodeUrl(), paymentRefundService.getManualDetails(refundId, BANK_SCREEN).getRefundQrCodeUrl());
         } finally {
             SecurityContextHolder.clearContext();
         }
@@ -1290,7 +1305,8 @@ class ReservationScenarioIntegrationTest {
         refundRecipientService.submitForRefund(refundId, account, owner, null);
         reloadPersistenceContext();
         var original = paymentRefundService.getManualDetails(refundId);
-        var started = paymentRefundService.beginBankPayout(refundId, original.getRefundVersion(), bankOperator());
+        assertTrue(original.isVerificationRequired());
+        var started = verifiedBankBegin(refundId, bankOperator());
         assertNotNull(started.getRefundQrCodeUrl());
         var caseFile = recovery.details(id);
         assertTrue(caseFile.payoutStatuses().get(refundId).contains("Đang chờ ngân hàng xác nhận."));
@@ -1326,12 +1342,17 @@ class ReservationScenarioIntegrationTest {
         reloadPersistenceContext();
         assertFalse(bookingNotices.isRelevant(rows.get(0)));
         assertTrue(bookingNotices.view(notice, owner, null).recipient().getAccountNumberMasked().endsWith("0321"));
+        var reviewRequired = paymentRefundService.getManualDetails(refundId);
+        assertTrue(reviewRequired.isVerificationRequired());
+        assertEquals(original.getAccountHolderName(), reviewRequired.getCancellationReceipt().payer());
+        assertNull(reviewRequired.getRefundQrCodeUrl());
+        documentDeposit(paymentRefundRepository.findById(refundId).orElseThrow());
         var updated = paymentRefundService.getManualDetails(refundId);
         assertNull(updated.getCorrectionEmail());
         assertThrows(AppException.class, () -> bookingNotices.requestCorrection(id, refundId, started.getRefundVersion(), true, ""));
         assertFalse(updated.isWaitingForRecipientCorrection());
         assertTrue(updated.isPayoutStartRequired());
-        assertTrue(paymentRefundService.beginBankPayout(refundId, updated.getRefundVersion(), bankOperator()).getRefundQrCodeUrl()
+        assertTrue(paymentRefundService.beginBankPayout(refundId, updated.getRefundVersion(), bankOperator(), BANK_SCREEN).getRefundQrCodeUrl()
                 .contains("acc=123456780321"));
 
         var context = org.springframework.security.core.context.SecurityContextHolder.getContext();
@@ -1478,7 +1499,7 @@ class ReservationScenarioIntegrationTest {
         var account = cancellation("Tài khoản thử", true).getRefundRecipient();
         refundRecipientService.submitForRefund(id, account, owner, null);
         reloadPersistenceContext();
-        var original = paymentRefundService.beginBankPayout(id, paymentRefundService.getManualDetails(id).getRefundVersion(), bankOperator());
+        var original = verifiedBankBegin(id, bankOperator());
         try {
             var actor = bankOperator();
             SecurityContextHolder.getContext().setAuthentication(
@@ -1491,7 +1512,8 @@ class ReservationScenarioIntegrationTest {
         refundRecipientService.submitForRefund(id, account, owner, null);
         reloadPersistenceContext();
         var current = paymentRefundService.getManualDetails(id);
-        if (startNewQr) current = paymentRefundService.beginBankPayout(id, current.getRefundVersion(), bankOperator());
+        assertTrue(current.isVerificationRequired());
+        if (startNewQr) current = verifiedBankBegin(id,bankOperator());
         assertEquals(original.getRefundCode(), current.getRefundCode());
         assertNotEquals(original.getTransferContent(), current.getTransferContent());
         var debit = outgoingFor(refund);
@@ -1542,8 +1564,9 @@ class ReservationScenarioIntegrationTest {
         reloadPersistenceContext();
         PaymentRefund refund = paymentRefundRepository.findByReservationId(reservation.getId()).get(0);
         assertEquals(HoldStatus.RELEASED, holdOf(reservation.getId()).getStatus());
+        var verified = verifiedBankBegin(refund.getId(),bankOperator());
         var debit = outgoingFor(refund);
-        var completed = paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount());
+        var completed = paymentRefundService.recordSePayOutgoing(refund.getId(), debit, refund.getAmount(),verified.getTransferContent());
         assertEquals(RefundStatus.SUCCEEDED, completed.getStatus());
         assertEquals(refund.getAmount(), completed.getActualRefundAmount());
         assertFalse(completed.isAwaitingStaffConfirmation());
@@ -1592,6 +1615,329 @@ class ReservationScenarioIntegrationTest {
         assertEquals("000000005678", paymentRefundService.getManualDetails(second.getId()).getAccountNumber());
     }
 
+    private static final String BANK_SCREEN = UUID.randomUUID().toString();
+    private static final String PAYER = "Nguyễn Thị Bình";
+
+    private com.hotel.backend.dto.request.VerifyPayoutRequest depositCheck(PaymentRefund r, String name,
+            String delegate, String reference, String method, boolean stopped) {
+        RefundRecipientRequest account = null;
+        if (!r.requiresCashClaim()) {
+            var snapshot = paymentRefundService.getManualDetails(r.getId());
+            account = new RefundRecipientRequest();
+            account.setBankCode(snapshot.getBankCode());
+            account.setBankName(snapshot.getBankName());
+            account.setAccountNumber(snapshot.getAccountNumber());
+            account.setAccountHolderName(snapshot.getAccountHolderName());
+        }
+        var key = "deposit:" + r.getId();
+        return new com.hotel.backend.dto.request.VerifyPayoutRequest(r.getVersion(),r.getPaymentTransaction().getId(),
+                r.getAmount(),r.getChannel().name(),key,name,delegate == null ? name : delegate,
+                delegate == null ? key : "PROXY",method,reference,null,true,false,account,stopped,
+                stopped ? "Đã dừng, khách chưa nhận tiền" : null);
+    }
+
+    private void documentDeposit(PaymentRefund r) {
+        String name = r.requiresCashClaim() ? PAYER : paymentRefundService.getManualDetails(r.getId()).getAccountHolderName();
+        var verified = paymentRefundService.verifyPayout(r.getId(),
+                depositCheck(r,name,null,null,"DEPOSIT_REGISTER",false), userRepository.save(admin()));
+        assertEquals(name, verified.getCancellationReceipt().holder());
+        assertNull(verified.getCancellationReceipt().deliveredTo());
+    }
+
+    private com.hotel.backend.dto.response.ManualRefundDetailsResponse verifiedBankBegin(String id, User actor) {
+        var r = paymentRefundRepository.findById(id).orElseThrow();
+        documentDeposit(r);
+        return paymentRefundService.beginBankPayout(id, r.getVersion(), actor, BANK_SCREEN);
+    }
+
+    @Test
+    void cancellationAuthorityDirectAndJointVerificationRemainDistinct() {
+        var r = cancelledAdvance(true);
+        var admin = userRepository.save(admin());
+        String id = r.getId();
+        var originalVersion = r.getVersion();
+        var identity = depositCheck(r,PAYER,null,null,"ORIGINAL_RECEIPT",false);
+        var begin = new CashDeskRequest(originalVersion, BANK_SCREEN, "OFF_SHIFT",false,null,null,identity);
+        var response = paymentRefundService.beginCashPayout(id, begin, admin);
+        assertNull(response.getCancellationReceipt().deliveredTo());
+        assertEquals(PAYER,response.getCancellationReceipt().receiver());
+        assertEquals(originalVersion,response.getCancellationReceipt().version());
+        assertEquals(admin.getId(),r.getCashClaimUserId());
+        assertNull(r.getCashClaimShiftId());
+        assertThrows(AppException.class, () -> paymentRefundService.beginCashPayout(id, begin, admin));
+        assertNull(r.getActualRefundAmount());
+    }
+
+    @Test
+    void cancellationAuthorityRequiresIndependentEvidenceForEachRole() {
+        var r = cancelledAdvance(true);
+        var admin = userRepository.save(admin());
+        for (String note : new String[]{"An","Nguyễn Thị Bình","Ảnh chuyển khoản","Tôi đã kiểm tra"})
+            assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(r.getId(),
+                    depositCheck(r,PAYER,null,null,note,false),admin));
+        assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(r.getId(),
+                depositCheck(r,PAYER,"Cường","Chị Bình đã đồng ý","BANK_RECORD",false),admin));
+        assertNull(r.getPayoutEvidence());
+        assertNull(r.getCashClaimUserId());
+        assertNull(r.getActualRefundAmount());
+        var checked = paymentRefundService.verifyPayout(r.getId(),
+                depositCheck(r,PAYER,"An","Thỏa thuận 21/12 mục 2","BANK_RECORD",false),admin);
+        assertEquals("An",checked.getCancellationReceipt().holder());
+        assertFalse(checked.getCancellationReceipt().proxy());
+        assertEquals(PAYER,checked.getCancellationReceipt().payer());
+    }
+
+    @Test
+    void cancellationAuthoritySameAccountDoesNotProveOwnershipOrMandate() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var details = paymentRefundService.getManualDetails(id);
+        assertNull(details.getTransferContent());
+        assertThrows(AppException.class, () -> paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,null,null,"BANK_RECORD",false),admin));
+        var delegated = depositCheck(r,PAYER,details.getAccountHolderName(),"Sổ liên hệ 21/12 mục 4","BANK_RECORD",false);
+        var started = paymentRefundService.beginBankPayout(id,r.getVersion(),admin,BANK_SCREEN,delegated);
+        assertNotNull(started.getRefundQrCodeUrl());
+        assertTrue(started.getCancellationReceipt().proxy());
+        assertNull(paymentRefundService.getManualDetails(id, UUID.randomUUID().toString()).getRefundQrCodeUrl());
+        assertNull(r.getActualRefundAmount());
+    }
+
+    private PaymentRefund cancelledAdvance(boolean cash) {
+        var type = roomType(2);
+        room(type);
+        var owner = customer();
+        var booking = confirmedReservation(owner, type, 1, 1);
+        var cancel = cancellation("Hủy đơn đã đặt cọc", true);
+        if (cash) cancel.setRefundChannel(RefundChannel.CASH_AT_COUNTER);
+        reservationService.cancelByStaff(booking.getId(), cancel);
+        var refund = paymentRefundRepository.findByReservationId(booking.getId()).get(0);
+        if (!cash && refund.getRecipient() == null)
+            refundRecipientService.submitForRefund(refund.getId(), cancel.getRefundRecipient(), owner, null);
+        reloadPersistenceContext();
+        return paymentRefundRepository.findById(refund.getId()).orElseThrow();
+    }
+
+    @Test
+    void cancellationAuthorityBlocksCashEvenWithMoneyAndRole() {
+        var r = cancelledAdvance(true);
+        var staff = userRepository.save(staff());
+        openCashierShift(staff);
+        fundRefundDrawer(staff, r.getAmount());
+        var drawer = cashierShiftService.current(staff).id();
+        var cmd = new CashDeskRequest(r.getVersion(), UUID.randomUUID().toString(), null, false, null, drawer);
+        var error = assertThrows(AppException.class, () -> paymentRefundService.beginCashPayout(r.getId(), cmd, staff));
+        assertTrue(error.getMessage().contains("xác minh"), error::getMessage);
+        assertNull(r.getCashClaimUserId());
+        assertNull(r.getActualRefundAmount());
+        assertEquals(ReservationStatus.CANCELLED, r.getReservation().getStatus());
+    }
+
+    @Test
+    void cancellationAuthorityBlocksAdminWithoutProofOfPayee() {
+        var r = cancelledAdvance(true);
+        var manager = userRepository.save(admin());
+        var cmd = new CashDeskRequest(r.getVersion(), UUID.randomUUID().toString(), "OFF_SHIFT", false, null, null);
+        var error = assertThrows(AppException.class, () -> paymentRefundService.beginCashPayout(r.getId(), cmd, manager));
+        assertTrue(error.getMessage().contains("xác minh"), error::getMessage);
+        assertNull(r.getPayoutStartedAt());
+    }
+
+    @Test
+    void cancellationAuthorityBlocksQrWithOnlyABankAccount() {
+        var r = cancelledAdvance(false);
+        assertNotNull(r.getRecipient());
+        var admin = userRepository.save(admin());
+        var error = assertThrows(AppException.class, () -> paymentRefundService.beginBankPayout(
+                r.getId(), r.getVersion(), admin, UUID.randomUUID().toString()));
+        assertTrue(error.getMessage().contains("xác minh"), error::getMessage);
+        assertNull(r.getPayoutStartedAt());
+        assertTrue(paymentRefundService.getManualDetails(r.getId()).isVerificationRequired());
+    }
+
+    @Test
+    void independentDepositsWithTheSameAmountMustNotSharePermission() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(),type,1,1);
+        long part = depositAmount(booking);
+        var last = successfulPayment(booking,part,PaymentPurpose.FINAL_PAYMENT);
+        var cancel = cancellation("Hai khoản độc lập",true);
+        cancel.setRefundChannel(RefundChannel.CASH_AT_COUNTER);
+        cancel.setCancellationPenaltyAmount(part / 2);
+        cancel.setPenaltyReasonCode("LATE_CANCELLATION");
+        cancel.setPenaltyNote("Giữ phí trên nguồn theo thứ tự đang áp dụng");
+        reservationService.cancelByStaff(booking.getId(),cancel);
+        reloadPersistenceContext();
+        var rows = paymentRefundRepository.findByReservationId(booking.getId());
+        assertEquals(2,rows.size());
+        var a = rows.stream().filter(r -> r.getPaymentTransaction().getId().equals(last.getId())).findFirst().orElseThrow();
+        var b = rows.stream().filter(r -> r!=a).findFirst().orElseThrow();
+        assertEquals(part*2-part/2,a.getAmount()+b.getAmount());
+        assertEquals(List.of(part-part/2,part),rows.stream().map(PaymentRefund::getAmount).sorted().toList());
+        var manager = userRepository.save(admin());
+        var evidence = depositCheck(a,PAYER,"Cường","Sổ liên hệ 21/12 mục 4","BANK_RECORD",false);
+        paymentRefundService.verifyPayout(a.getId(),evidence,manager);
+        assertThrows(AppException.class,()-> paymentRefundService.verifyPayout(b.getId(),evidence,manager));
+        assertNull(b.getPayoutEvidence());
+        assertThrows(AppException.class,()->paymentRefundService.beginCashPayout(b.getId(),
+                new CashDeskRequest(b.getVersion(),BANK_SCREEN,"OFF_SHIFT",false,null,null),manager));
+        paymentRefundService.verifyPayout(b.getId(),depositCheck(b,"An",null,null,"DEPOSIT_REGISTER",false),manager);
+        assertEquals("Cường",a.getPayoutEvidence().receiver());
+        assertEquals("An",b.getPayoutEvidence().receiver());
+        assertNotEquals(a.getPayoutEvidence().payerKey(),b.getPayoutEvidence().payerKey());
+        assertEquals(0L,a.disbursedAmount()+b.disbursedAmount());
+    }
+
+    @Test
+    void retainingAllTheDepositLeavesNoAuthorityToIssue() {
+        var type = roomType(2);
+        room(type);
+        var booking = confirmedReservation(customer(),type,1,1);
+        var cancel = cancellation("Hủy sát giờ",true);
+        cancel.setCancellationPenaltyAmount(depositAmount(booking));
+        cancel.setPenaltyReasonCode("LATE_CANCELLATION");
+        cancel.setPenaltyNote("Giữ toàn bộ phí theo chính sách");
+        reservationService.cancelByStaff(booking.getId(),cancel);
+        reloadPersistenceContext();
+        assertEquals(ReservationStatus.CANCELLED,reservationRepository.findById(booking.getId()).orElseThrow().getStatus());
+        assertTrue(paymentRefundRepository.findByReservationId(booking.getId()).isEmpty());
+    }
+
+    @Test
+    void revokeDuringClaimRequiresAnExplicitStopAndPreservesTheHold() {
+        var r = heldCancellation();
+        var manager = userRepository.save(admin());
+        var version = r.getVersion();
+        var drawer = r.getCashClaimShiftId();
+        var owner = r.getCashClaimUserId();
+        var cmd = new com.hotel.backend.dto.request.VerifyPayoutRequest(version,r.getPaymentTransaction().getId(),
+                r.getAmount(),r.getChannel().name(),null,null,null,null,null,null,null,false,true,null,false,"Cần làm rõ ủy quyền");
+        var revoked = paymentRefundService.verifyPayout(r.getId(),cmd,manager);
+        assertTrue(revoked.isVerificationRequired());
+        assertNull(r.getCashScreenHash());
+        assertEquals(drawer,r.getCashClaimShiftId());
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(r.getId(),
+                depositCheck(r,PAYER,null,null,"ORIGINAL_RECEIPT",false),manager));
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(r.getId(),cmd,manager));
+        var valid = paymentRefundService.verifyPayout(r.getId(),
+                depositCheck(r,PAYER,null,null,"ORIGINAL_RECEIPT",true),manager);
+        assertFalse(valid.isVerificationRequired());
+        assertEquals(drawer,r.getCashClaimShiftId());
+        assertEquals(owner,r.getCashClaimUserId());
+        assertNull(r.getActualRefundAmount());
+        assertNull(r.getCashScreenHash());
+        assertEquals(PAYER,valid.getCancellationReceipt().receiver());
+    }
+
+    @Test
+    void agreementOutlivesAnAccountChangeButNeverARevocation() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var id = r.getId();
+        var info = paymentRefundService.getManualDetails(id);
+        String holder = info.getAccountHolderName();
+        String document = "Thỏa thuận 21/12 mục 4";
+        paymentRefundService.verifyPayout(id,depositCheck(r,PAYER,holder,document,"BANK_RECORD",false),manager);
+        var target = depositCheck(r,PAYER,holder,document,"BANK_RECORD",false).account();
+        target.setAccountNumber("000000007634");
+        refundRecipientService.submitForRefund(id,target,manager,null);
+        var next = paymentRefundService.getManualDetails(id);
+        assertTrue(next.isVerificationRequired());
+        assertEquals(holder,next.getCancellationReceipt().holder());
+        assertEquals(document,next.getCancellationReceipt().mandate());
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,holder,"Sổ liên hệ 21/12 mục 2","BANK_RECORD",false),manager));
+        paymentRefundService.verifyPayout(id,depositCheck(r,PAYER,holder,document,"BANK_RECORD",false),manager);
+        target.setAccountNumber("000000007600");
+        target.setAccountHolderName(PAYER);
+        refundRecipientService.submitForRefund(id,target,manager,null);
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(id,
+                depositCheck(r,PAYER,null,null,"BANK_RECORD",false),manager));
+        assertNull(r.getPayoutStartedAt());
+        var revoke = new com.hotel.backend.dto.request.VerifyPayoutRequest(r.getVersion(),r.getPaymentTransaction().getId(),
+                r.getAmount(),r.getChannel().name(),null,null,null,null,null,null,null,false,true,null,false,"Hủy thỏa thuận cũ");
+        var stopped = paymentRefundService.verifyPayout(id,revoke,manager);
+        assertNull(stopped.getCancellationReceipt().holder());
+        assertNull(stopped.getCancellationReceipt().mandate());
+        assertNull(r.getActualRefundAmount());
+    }
+
+    @Test
+    void activeAgreementDoesNotAllowPayingThePayerInstead() {
+        var r = cancelledAdvance(true);
+        var manager = userRepository.save(admin());
+        var staff = userRepository.save(staff());
+        paymentRefundService.verifyPayout(r.getId(),depositCheck(r,PAYER,"An","Thỏa thuận 21/12 mục 2","BANK_RECORD",false),manager);
+        for (User actor : List.of(staff,manager)) {
+            assertThrows(AppException.class,()->paymentRefundService.verifyPayout(r.getId(),
+                    depositCheck(r,PAYER,null,null,"BANK_RECORD",false),actor));
+        }
+        assertEquals("An",r.getPayoutEvidence().receiver());
+    }
+
+    @Test
+    void expiredCancellationOnlyAllowsRecordingAPreviousTransferWithEvidence() {
+        var r = cancelledAdvance(false);
+        var initiator = userRepository.save(admin());
+        var admin = userRepository.save(admin());
+        var v = depositCheck(r,PAYER,paymentRefundService.getManualDetails(r.getId()).getAccountHolderName(),
+                "Sổ ủy quyền 21/12 mục 21","ORIGINAL_RECEIPT",false);
+        Instant expires = Instant.now().plusSeconds(2);
+        var permission = new com.hotel.backend.dto.request.VerifyPayoutRequest(v.version(),v.paymentId(),v.amount(),v.channel(),
+                v.payerKey(),v.payer(),v.receiver(),v.receiverKey(),v.basis(),v.mandate(),expires,true,false,v.account(),false,null);
+        var qr = paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),initiator,BANK_SCREEN,permission);
+        var whenPaid = LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        var fallback = new ManualRefundFallbackOpenRequest();
+        fallback.setReason("Đã chuyển trong thời hạn và đối chiếu sao kê ngân hàng");
+        paymentRefundService.openManualFallback(r.getId(),fallback,admin);
+        var proof = refundReceipt(admin);
+        paymentRefundService.attachManualTransferProof(r.getId(),proof.getId(),admin);
+        assertTrue(Instant.now().isBefore(expires));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(()->Instant.now().isAfter(expires));
+        var view = paymentRefundService.getManualDetails(r.getId(),BANK_SCREEN);
+        assertTrue(view.isPayoutReconciliationRequired());
+        assertNull(view.getRefundQrCodeUrl());
+        var completion = new ManualRefundCompleteRequest();
+        completion.setRecipientId(qr.getRecipientId());
+        completion.setRecipientVersion(qr.getRecipientVersion());
+        completion.setRefundVersion(view.getRefundVersion());
+        completion.setProofAssetId(proof.getId());
+        completion.setFallbackReason(fallback.getReason());
+        completion.setTransferredAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
+        assertThrows(AppException.class,()->paymentRefundService.completeManualTransfer(r.getId(),completion,admin));
+        completion.setTransferredAt(whenPaid);
+        paymentRefundService.completeManualTransfer(r.getId(),completion,admin);
+        var stored = paymentRefundService.getManualDetails(r.getId()).getCancellationReceipt();
+        assertEquals(initiator.getId(),stored.operator());
+        assertEquals(admin.getUsername(),r.getManualTransferredBy());
+        assertEquals(v.receiver(),stored.deliveredTo());
+        assertEquals(PAYER,stored.payer());
+        assertEquals(r.getAmount(),r.getActualRefundAmount());
+    }
+
+    @Test
+    void recordedCashBeforeRevocationPreservesIdentitiesAndNeverReissues() {
+        var r = heldCancellation();
+        var cashier = userRepository.findById(r.getCashClaimUserId()).orElseThrow();
+        var manager = userRepository.save(admin());
+        Instant delivery = Instant.now();
+        paymentRefundService.verifyPayout(r.getId(),new com.hotel.backend.dto.request.VerifyPayoutRequest(
+                r.getVersion(),r.getPaymentTransaction().getId(),r.getAmount(),r.getChannel().name(),null,null,null,null,
+                null,null,null,false,true,null,false,"Đã yêu cầu dừng giao"),manager);
+        paymentRefundService.reviewCash(r.getId(),new com.hotel.backend.dto.request.CashReviewRequest(r.getVersion(),
+                com.hotel.backend.dto.request.CashReviewRequest.Action.REPORT,"Mất phản hồi sau giao",null,false),cashier);
+        assertNull(r.getActualRefundAmount());
+        paymentRefundService.reviewCash(r.getId(),new com.hotel.backend.dto.request.CashReviewRequest(r.getVersion(),
+                com.hotel.backend.dto.request.CashReviewRequest.Action.RECORD,"Kiểm đếm và đối chiếu biên nhận",delivery,true),cashier);
+        var snapshot = paymentRefundService.cashStatus(r.getId(),BANK_SCREEN,manager);
+        assertEquals(PAYER,snapshot.getCancellationReceipt().payer());
+        assertEquals(PAYER,snapshot.getCancellationReceipt().deliveredTo());
+        assertFalse(snapshot.isMayHandOver());
+        assertEquals(500000L,r.disbursedAmount());
+    }
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())
@@ -1610,6 +1956,7 @@ class ReservationScenarioIntegrationTest {
         openCashierShift(cashier);
         fundRefundDrawer(cashier, refund.getAmount());
         var drawer = cashierShiftService.current(cashier).id();
+        documentDeposit(refund);
         paymentRefundService.beginCashPayout(refund.getId(), new CashDeskRequest(refund.getVersion(),
                 UUID.randomUUID().toString(), null, false, null, drawer), cashier);
         assertEquals(cashier.getId(), refund.getCashClaimUserId());
@@ -1717,6 +2064,7 @@ class ReservationScenarioIntegrationTest {
         completion.setConfirmed(true);
         fundRefundDrawer(operator, cashRefund.getAmount());
         completion.setScreen("nt4-test-unique-page-012345678901234");
+        documentDeposit(cashRefund);
         completion.setVersion(paymentRefundService.beginCashPayout(cashRefund.getId(), new com.hotel.backend.dto.request.CashDeskRequest(cashRefund.getVersion(), "nt4-test-unique-page-012345678901234", null, false, null, cashierShiftService.current(operator).id()), operator).getRefundVersion());
         paymentRefundService.completeCashAtCounter(cashRefund.getId(), completion, operator);
         reloadPersistenceContext();
@@ -1725,6 +2073,12 @@ class ReservationScenarioIntegrationTest {
         assertEquals(RefundStatus.SUCCEEDED, completed.getStatus());
         assertEquals(completed.getAmount(), completed.getActualRefundAmount());
         assertNull(completed.getProofAsset());
+        var receipt = paymentRefundService.cashStatus(completed.getId(),BANK_SCREEN,operator).getCancellationReceipt();
+        assertEquals(PAYER,receipt.deliveredTo());
+        assertEquals(operator.getId(),receipt.operator());
+        assertNotNull(receipt.transferredAt());
+        assertNotEquals(operator.getId(),receipt.verifier());
+        assertEquals(completed.getCashClaimShiftId(),receipt.drawer());
         assertNull(completed.getManualTransferReference());
         assertNull(completed.getProviderRefundTxnId());
         assertEquals(ReservationStatus.CANCELLED,
