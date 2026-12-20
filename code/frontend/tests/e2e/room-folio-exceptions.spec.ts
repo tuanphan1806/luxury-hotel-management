@@ -1273,6 +1273,11 @@ test("Desk R32 identify the original payer on a private cash handover", async ({
   await expect(dialog).not.toContainText("Người nhận đã xác minh");
   const confirm = dialog.getByRole("button", {name:"Xác nhận đã giao tiền mặt", exact:true});
   const back = dialog.getByRole("button", {name:"Quay lại", exact:true});
+  await expect(dialog.getByRole("heading")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(back).toBeFocused();
   for (const [width, height] of [[1440,900],[768,900],[390,844],[390,320],[568,320],[320,360]]) {
     await page.setViewportSize({width,height});
     await dialog.evaluate(el => el.scrollTop = 0);
