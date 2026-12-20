@@ -2130,6 +2130,64 @@ class ReservationScenarioIntegrationTest {
         assertEquals(1,paymentRefundRepository.findByReservationId(resumed.getReservation().getId()).size());
     }
 
+    @Test
+    void independentQrDepositsSnapshotThePreSubmittedAccountPerSource() {
+        var type=roomType(2);
+        room(type);
+        var customer=customer();
+        var booking=confirmedReservation(customer,type,1,1);
+        long part=depositAmount(booking);
+        var last=successfulPayment(booking,part,PaymentPurpose.FINAL_PAYMENT);
+        var request=cancellation("Hai nguồn cùng đích gốc",true);
+        var target=request.getRefundRecipient();
+        var pending=reservationService.cancelReservation(booking.getId(),request,customer,null);
+        assertEquals(ReservationStatus.CANCELLATION_PENDING,pending.getStatus());
+        reservationService.approveCancellation(booking.getId(),request);
+        reloadPersistenceContext();
+        var rows=paymentRefundRepository.findByReservationId(booking.getId());
+        assertEquals(2,rows.size());
+        var a=rows.stream().filter(r->r.getPaymentTransaction().getId().equals(last.getId())).findFirst().orElseThrow();
+        var b=rows.stream().filter(r->r!=a).findFirst().orElseThrow();
+        assertEquals(part,a.getAmount());
+        assertEquals(part,b.getAmount());
+        String common=a.getRecipient().getId();
+        assertEquals(common,b.getRecipient().getId());
+        var manager=userRepository.save(admin());
+        var evidence=depositCheck(a,"CUSTOMER TEST",null,null,"BANK_RECORD",false);
+        paymentRefundService.verifyPayout(a.getId(),evidence,manager);
+        assertThrows(AppException.class,()->paymentRefundService.verifyPayout(b.getId(),evidence,manager));
+        assertNotEquals(common,a.getRecipient().getId());
+        assertEquals(common,b.getRecipient().getId());
+        assertNull(b.getPayoutEvidence());
+        paymentRefundService.verifyPayout(b.getId(),depositCheck(b,PAYER,"CUSTOMER TEST",
+                "Sổ ủy quyền 21/12 mục 5","BANK_RECORD",false),manager);
+        assertNotEquals(a.getRecipient().getId(),b.getRecipient().getId());
+        var before=paymentRefundService.getManualDetails(b.getId());
+        target.setAccountNumber("000012349999");
+        target.setAccountHolderName("NGUYEN THI BINH");
+        refundRecipientService.submitForRefund(a.getId(),target,customer,null);
+        reloadPersistenceContext();
+        var changed=paymentRefundService.getManualDetails(a.getId());
+        var original=paymentRefundService.getManualDetails(b.getId());
+        assertTrue(changed.isVerificationRequired());
+        assertEquals(target.getAccountNumber(),changed.getAccountNumber());
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(a.getId(),changed.getRefundVersion(),manager,BANK_SCREEN));
+        assertFalse(original.isVerificationRequired());
+        assertEquals(before.getRecipientId(),original.getRecipientId());
+        assertEquals(before.getRefundVersion(),original.getRefundVersion());
+        assertEquals(before.getAccountNumber(),original.getAccountNumber());
+        assertTrue(original.getCancellationReceipt().proxy());
+        var issued=paymentRefundService.beginBankPayout(b.getId(),original.getRefundVersion(),manager,BANK_SCREEN);
+        assertTrue(issued.getRefundQrCodeUrl().contains("acc="+before.getAccountNumber()));
+        var payable=paymentRefundRepository.findById(b.getId()).orElseThrow();
+        var event=outgoingFor(payable);
+        assertNotNull(paymentRefundService.recordSePayOutgoing(b.getId(),event,part,issued.getTransferContent()));
+        assertEquals(part,payable.disbursedAmount());
+        assertEquals(0L,paymentRefundRepository.findById(a.getId()).orElseThrow().disbursedAmount());
+        assertEquals(2,paymentRefundRepository.findByReservationId(booking.getId()).size());
+    }
+
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())
