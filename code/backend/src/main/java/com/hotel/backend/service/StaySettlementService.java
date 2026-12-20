@@ -323,18 +323,12 @@ public class StaySettlementService {
                                 line.name(), shift, c.amount(), c.revision(), state.rights().person());
                         var confirmedAt = Instant.now().toString();
                         var moves = new ArrayList<>(previous.transfers());
-                        long transferred = 0;
-                        for (var right : line.refundable().entrySet()) {
-                            var source = money.payments.get(right.getKey()).getStayTender();
-                            if (source.payerId() != c.payerId()) continue;
-                            if (state.rights().historical(right.getKey())) {
-                                throw invalid("Nguồn này còn quyền nhận theo thỏa thuận cũ. Hãy hoàn theo nguồn hoặc đối soát lại.");
-                            }
-                            moves.add(new StayTerms.Transfer(right.getKey(), right.getValue(), c.payerId(),
-                                    operator.getId(), confirmedAt, consent));
-                            transferred += right.getValue();
+                        if (state.rights().historical(c.paymentId())) {
+                            throw invalid("Nguồn này còn quyền nhận theo thỏa thuận cũ. Hãy hoàn theo nguồn hoặc đối soát lại.");
                         }
-                        if (transferred != c.amount()) throw stale();
+                        if (!c.amount().equals(line.refundable().get(c.paymentId()))) throw stale();
+                        moves.add(new StayTerms.Transfer(c.paymentId(), c.amount(), c.payerId(),
+                                operator.getId(), confirmedAt, consent));
                         slot.setSettlementTerms(new StayTerms(Map.of(), previous.services(), previous.fee(),
                                 previous.handedOverAt(), null, List.copyOf(moves), previous.handoverPrice()));
                     }

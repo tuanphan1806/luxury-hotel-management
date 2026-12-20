@@ -877,6 +877,36 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R01 consent applies to the selected receipt only", async ({request, page}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const cash = await c.pay(await c.read(), 0, "CASH", 1000000);
+  const bank = await c.pay(await c.read(), 0, "SEPAY", 200000);
+  await settleThroughSignedWebhook(request, await d.api.read<BankPayment>("/api/payments/" + bank.transactionId), 487, 200000);
+  const v = await c.read() as FullView;
+  expect(v.rooms[0].surplus).toBe(300000);
+  const first = v.sources.find(s => s.paymentId === cash.transactionId)!;
+  const move = {confirmed:true, transferConsent:"FINAL_SETTLER", payerId:first.payerId, paymentId:first.paymentId};
+  const user = await createShiftStaff(request, d.api.token);
+  const staff = await desk(request, user.username, user.password);
+  const end = await openStaffShift(request, d.api.token, staff.token);
+  try {
+    await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode, user);
+    await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
+    const card = page.getByTestId("checkout-modal").getByText(/CASH/).first().locator("..");
+    await card.getByRole("button", {name:"Chuyển vào tiền chung"}).click();
+    await expect(card.getByRole("button", {name:/Khách đồng ý chuyển/})).toContainText("100.000");
+  } finally {
+    await end((await desk(request, user.username, user.password)).token);
+  }
+  expect.soft((await d.api.post(c.url, c.body(v, 0, "TRANSFER", {...move, amount:300000}))).ok()).toBe(false);
+  const latest = await c.read();
+  expect(latest.rooms[0].surplus).toBe(300000);
+  await c.send(latest, 0, "TRANSFER", {...move, amount:100000});
+  expect(await c.read()).toMatchObject({free:100000, rooms:[{surplus:200000},{}],
+    sources:[{transferred:100000},{transferred:0}]});
+});
+
 test("Desk R04 grouped departure audit uses real tender amounts", async ({request}) => {
   const d = await folioStay(request, "QA An", 1, 3, 0, 900000);
   const c = counter(d);

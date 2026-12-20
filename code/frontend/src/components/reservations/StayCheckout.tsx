@@ -213,10 +213,11 @@ export default function StayCheckout(props: Props) {
       const assigned=!line && view.settlerSources?.includes(key);
       const recipient=assigned?view.finalSettler:undefined;
       const waiting=assigned && (!recipient || view.disputed);
-      const selected=decision?.id===key && decision.revision===view.revision?decision:undefined;
+      const choice = (type:"CASH"|"BANK"|"TRANSFER") => setDecision({
+        id: (line?.slotId ?? "group") + ":" + key, revision:view.revision, type,
+      });
+      const selected=decision?.id===(line?.slotId ?? "group")+":"+key && decision.revision===view.revision?decision:undefined;
       const move=selected?.type==="TRANSFER";
-      const total=Object.entries(eligible).filter(([k])=>view.sources.find(s=>s.paymentId===k)?.payerId===source.payerId)
-        .reduce((sum,[,n])=>sum+n,0);
       const disabled=busy||review||!!error||(line?.blocked??view.blocked);
       return <div key={key} className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3">
         <strong>{line?roomName(line):t("Tiền chung","Shared credit")} · {who(source.payerId)}</strong>
@@ -243,21 +244,21 @@ export default function StayCheckout(props: Props) {
         </div> : <>
         {recipient && <p className="font-bold">{t("Người nhận đã xác minh","Verified recipient")} · {recipient.name} · #{recipient.id}</p>}
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"CASH"})}>{t("Hoàn tiền mặt","Cash refund")}</button>
-          <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"BANK"})}>{t("Hoàn QR","Bank refund")}</button>
-          {line && <button type="button" disabled={disabled} className={button} onClick={()=>setDecision({id:key,revision:view.revision,type:"TRANSFER"})}>{t("Chuyển vào tiền chung","Transfer to group")}</button>}
+          <button type="button" disabled={disabled} className={button} onClick={()=>choice("CASH")}>{t("Hoàn tiền mặt","Cash refund")}</button>
+          <button type="button" disabled={disabled} className={button} onClick={()=>choice("BANK")}>{t("Hoàn QR","Bank refund")}</button>
+          {line && <button type="button" disabled={disabled} className={button} onClick={()=>choice("TRANSFER")}>{t("Chuyển vào tiền chung","Transfer to group")}</button>}
         </div>
         {selected && <div className="mt-3 space-y-2 border-t border-amber-300 pt-3">
-          {row(t("Toàn đơn còn thu","Group still due"),Math.max(0,view.due-(move?total:0)))}
-          {row(t("Tổng dư còn xử lý sau bước này","Credit after this step"),move?view.surplus-Math.min(total,view.due):view.surplus-value)}
-          {move && <p>{t(`Chỉ xác nhận khi khách đồng ý chuyển ${money(total)} từ căn ${line?.name} vào tiền chung của đoàn và để người thanh toán cuối cùng nhận lại phần chưa dùng.`,
-            `Confirm only if the guest agrees to share ${money(total)} from room ${line?.name} with the group and let the final settler receive the unused balance.`)}</p>}
+          {row(t("Dự kiến toàn đơn còn thu","Expected group due"),Math.max(0,view.due-(move?value:0)))}
+          {row(t("Tổng dư còn xử lý sau bước này","Credit after this step"),move?view.surplus-Math.min(value,view.due):view.surplus-value)}
+          {move && <p>{t(`Chỉ xác nhận khi khách đồng ý chuyển ${money(value)} từ căn ${line?.name} vào tiền chung của đoàn và để người thanh toán cuối cùng nhận lại phần chưa dùng.`,
+            `Confirm only if the guest agrees to share ${money(value)} from room ${line?.name} with the group and let the final settler receive the unused balance.`)}</p>}
           {!move && recipient && <p>{t("Người nhận","Recipient")} · {recipient.name} · {money(value)} · {selected.type==="CASH"?t("Tiền mặt","Cash"):"QR"}</p>}
           <button type="button" className={primary} disabled={disabled} onClick={()=>void write(move?"TRANSFER":"REFUND",line,{
-            paymentId:key,payerId:source.payerId,amount:move?total:value,confirmed:true,
+            paymentId:key,payerId:source.payerId,amount:value,confirmed:true,
             transferConsent:move?"FINAL_SETTLER":undefined,recipientId:recipient?.id,
             channel:move?undefined:selected.type==="CASH"?"CASH_AT_COUNTER":"MANUAL_BANK_TRANSFER"})}>
-            {move?(t("Khách đồng ý chuyển","Consent received, transfer")+" ")+money(total)+(" "+t("vào tiền chung","to group"))
+            {move?(t("Khách đồng ý chuyển","Consent received, transfer")+" ")+money(value)+(" "+t("vào tiền chung","to group"))
               :(t("Tạo hồ sơ hoàn","Open refund")+" ")+money(value)+(selected.type==="CASH"?(" "+t("tiền mặt","cash")):" QR")}</button>
           <button type="button" className={button} onClick={()=>setDecision(undefined)}>{t("Hủy","Cancel")}</button>
         </div>}
