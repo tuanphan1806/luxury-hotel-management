@@ -925,6 +925,7 @@ test("Desk R19 fee preview stays current when the other desk shares credit", asy
   await updated;
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await expect(preview).toContainText("Thu thêm 50.000");
+  await expect(preview.getByText("Thu thêm 50.000 ₫", {exact:true})).toBeVisible();
   expect(await preview.innerText()).not.toMatch(/200.000/);
 });
 

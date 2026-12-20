@@ -4360,8 +4360,8 @@ export default function ReservationsManagement() {
                         <span className="block text-rose-700">{localize("Còn thu","Due")} {formatVND(due)}</span>
                         <span className="block text-amber-800">{localize("Dư cần xử lý","Credit to resolve")} {formatVND(surplus)}</span>
                       </>
-                    : difference > 0 ? localize("Hoàn ", "Refund ") + formatVND(difference)
-                    : difference < 0 ? localize("Thu thêm ", "Collect ") + formatVND(-difference)
+                    : difference > 0 ? localize("Hoàn", "Refund") + " " + formatVND(difference)
+                    : difference < 0 ? localize("Thu thêm", "Collect") + " " + formatVND(-difference)
                     : localize("Đã cân bằng", "Balanced")}</p></div>
                 </div>;
               })()}
