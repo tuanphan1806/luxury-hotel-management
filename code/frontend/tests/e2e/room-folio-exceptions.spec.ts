@@ -1027,6 +1027,10 @@ test("Desk R16 a withdrawn legacy proposal stays cancelled when its credit is co
 });
 
 test("Desk R15 replacing one dong on a legacy group does not include accepted overpayment", async ({request}) => {
+  await reissuedCash(request);
+});
+
+async function reissuedCash(request:APIRequestContext) {
   const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
   const fee = (additionalFee:number) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
     {additionalFee, reasonCode:"QA_FEE", reason:"QA phụ phí cũ"});
@@ -1050,7 +1054,8 @@ test("Desk R15 replacing one dong on a legacy group does not include accepted ov
   await qaData(await restore(true));
   expect((await pending())[0].refundId).toBe(claim.refundId);
   expect((await pending()).map(r => r.amount)).toEqual([1]);
-});
+  return {d,claim};
+}
 
 test("Desk R12 identify the verified recipient on the cash handover itself", async ({request, page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
@@ -1408,6 +1413,7 @@ test("R37 second partial cash payment has a receipt-specific message",async({req
 // NT4 tests use an isolated local database and synthetic receipts.
 type Desk = Awaited<ReturnType<typeof desk>>;
 type Cash = BankClaim & {
+  cashReleaseAllowed?:boolean;
   status:string; cashDrawer?:number; cashSource?:string; receiptPayer:string; receiptPayerKey:string;
   verificationRequired:boolean; mayHandOver:boolean; screenOwner:boolean; cashClaimedBy?:string;
   availableCash?:number; cashAfter?:number; verifiedReceiver?:string; transactionId:string; actualRefundAmount?:number;
@@ -2159,4 +2165,61 @@ test("NT4 expired bank proxy is locked and reportable until verified unpaid",asy
   expect(same.payoutStartedAt).toBeFalsy();
   const valid=await qaData<Cash>(await checkOwner(b,same,"QA B","QA A",{...mandate,mandate:"QA B to A renewed after reconciliation"}));
   await transferOne(request,b,valid,"QA A");
+});
+
+function cashTrace(r:Cash) {
+  const output=execFileSync("docker",["exec","-i",verifiedQaPostgres(),"psql","-XAtq","-U","hotel_qa","-d","hotel_qa",
+    "-v","ON_ERROR_STOP=1","-v","refund="+r.refundId],{encoding:"utf8",input:`
+    BEGIN READ ONLY;
+    SELECT json_build_object('booking',r.reservation_id,'v',r.version,'holder',r.cash_claim_user_id,
+      'drawer',r.cash_claim_shift_id,'source',r.cash_source,'receipt',left(md5(r.payment_transaction_id),12),
+      'paid',coalesce(r.actual_refund_amount,0),'status',r.status,'screen',left(r.cash_screen_hash,10),
+      'held',case when r.status='REQUESTED' and r.cash_claim_shift_id is not null then r.amount else 0 end,
+      'journal',(select count(*) from financial_journal_entries where refund_id=r.id),
+      'drawerOut',(select count(*) from cash_movements where refund_id=r.id),
+      'transfers',(select count(*) from reservation_audit_logs where target_id=r.id and details like 'Bàn giao trực tiếp%'),
+      'flagged',(select count(*) from reservation_audit_logs where target_id=r.id and action='PROVIDER_EVENT_REVIEW_REQUIRED'),
+      'debits',(select count(*) from payment_provider_events e where e.payment_code=r.refund_code
+          and lower(e.transfer_type)='out' and e.amount=r.amount and e.status='REVIEW_REQUIRED'))
+    FROM payment_refunds r WHERE r.id=:'refund';
+    COMMIT;`});
+  const trace=JSON.parse(output);
+  console.log("TRACE",JSON.stringify(trace));
+  return trace;
+}
+
+for (const delivered of [false,true]) test("NT4 late debit following R15, delivered="+delivered,async({request})=>{
+  const {d,claim}=await reissuedCash(request);
+  const a=d.api;
+  const refund=await getCash(a,d.stay.id);
+  expect(refund).toMatchObject({refundId:claim.refundId,refundCode:claim.refundCode,refundChannel:"CASH_AT_COUNTER"});
+  const checked=await qaData<Cash>(await checkOwner(a,refund,"QA B","QA B"));
+  const staff=await ntStaff(request,a);
+  await qaData(await fund(a,staff.id,1));
+  const page=randomUUID(),manager=randomUUID();
+  const held=await qaData<Cash>(await start(staff.api,checked,page));
+  expect(held).toMatchObject({mayHandOver:true,verifiedReceiver:"QA B",cashDrawer:staff.id});
+  if(delivered) {
+    expect(await qaData(await pay(staff.api,held,page))).toMatchObject({status:"SUCCEEDED",actualRefundAmount:1});
+    await staff.close();
+  }
+  const before=cashTrace(held);
+  expect(before).toMatchObject({paid:Number(delivered),journal:Number(delivered),debits:0,flagged:0});
+  const out={id:Date.now()+411,gateway:"TPBank",transactionDate:sePayTransactionDate(),
+    accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:"QA "+claim.refundCode,transferType:"out",
+    transferAmount:1,accumulated:0,referenceCode:"NT4LATE"+Date.now()};
+  // The fixture delivers the signed payload, checks the acknowledgement, then delivers its duplicate.
+  await deliverSignedWebhook(request,out);
+  const current=await status(staff.api,held,page);
+  const other=await status(a,held,manager);
+  snapshot("AFTER_DEBIT",current);
+  expect(other.cashReleaseAllowed).toBe(false);
+  expect(current.mayHandOver).toBe(false);
+  if(!delivered) {
+    await blocked(await pay(staff.api,held,page),/đối soát/);
+    await blocked(await a.post(op(held)+"release-cash",{version:held.refundVersion,screen:manager,...stopped}),/kết quả/);
+    expect(current).toMatchObject({cashDrawer:staff.id,mine:true,availableCash:1,cashAfter:0});
+  }
+  expect(await drawer(a,staff.id)).toMatchObject({cashRefundAmount:Number(delivered),expectedCashAmount:delivered?0:1});
+  expect(cashTrace(held)).toEqual({...before,debits:1,flagged:1});
 });
