@@ -547,9 +547,10 @@ class CashierShiftServiceTest {
     }
 
     @Test
-    void administratorCannotAuthorizeHandoverOutsideDrawer() {
+    void administratorCanPersonallyPayOutsideDrawer() {
         var admin = User.builder().username("admin").type(UserType.ADMIN).build();
         admin.setId(8L);
-        assertThrows(AppException.class, () -> service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
+        org.junit.jupiter.api.Assertions.assertNull(service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
+        verify(movementRepository, never()).calculateExpectedCash(any());
     }
 }

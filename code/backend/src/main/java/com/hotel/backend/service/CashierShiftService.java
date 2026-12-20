@@ -468,11 +468,13 @@ public class CashierShiftService {
         return shift == null ? null : shift.getId();
     }
 
-    // Only a real open drawer can fund a new handover. Lock it before summing
+    // Staff handovers require a real drawer. Lock it before summing
     // both posted movements and live claims. A claim is its own reservation.
     @Transactional
-    public long requireFundedDrawer(User actor, PaymentRefund refund) {
+    public Long requireFundedDrawer(User actor, PaymentRefund refund) {
         CashierShift drawer = refundDrawer(requireOperator(actor));
+        // A manager may personally pay outside a shift. Never borrow a staff drawer.
+        if (actor.getType() == UserType.ADMIN) return drawer == null ? null : drawer.getId();
         if (drawer == null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED,
                 "Hãy mở ca có quỹ tiền mặt trước khi giao tiền.");
         if (refund.getPayoutStartedAt() != null && (!drawer.getId().equals(refund.getCashClaimShiftId())
