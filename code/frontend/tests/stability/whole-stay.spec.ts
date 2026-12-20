@@ -127,8 +127,7 @@ test('whole-stay confirmation rechecks a cash handover when charges change', asy
   expect(pending).toHaveLength(1);
   const refund = pending[0];
   await s.fee(50000);
-  const begin = '/api/reservation-operations/refunds/' + refund.refundId + '/begin-cash';
-  expect((await s.post(begin, { version: refund.refundVersion })).status()).toBe(409);
+  expect((await s.tryBegin(refund)).status()).toBe(409);
   await openDesk(page, s.url);
   await deskButton(page, 'Đối soát & trả phòng').click();
   await deskButton(page, 'Hủy đề nghị chưa chi và tính lại').click();
@@ -143,8 +142,7 @@ test('whole-stay confirmation rechecks a cash handover when charges change', asy
   expect(next.amount).toBe(50000);
   const claimed = await s.begin(next);
   await s.fee(100000);
-  expect((await s.post('/api/reservation-operations/refunds/' + next.refundId + '/begin-cash',
-    { version: claimed.refundVersion })).status()).toBe(409);
+  expect((await s.tryBegin(claimed)).status()).toBe(409);
   expect(await s.balance()).toMatchObject({ reservedRefundAmount: 50000, checkoutPayoutNeedsReview: true });
 });
 
@@ -492,7 +490,12 @@ for (const method of [cash, qr]) {
         const rows = await pending();
         expect(rows).toHaveLength(1);
         expect(rows[0]).toMatchObject({ amount: -due, status: 'REQUESTED' });
+        // Both receipts matched their orders exactly. This refund uses the accepted
+        // advance, never a QR amount above the order or an inferred proxy.
+        expect(rows[0]).toMatchObject({ transactionId: payment.transactionId,
+          sourceType: 'ACCEPTED_ALLOCATION', verificationRequired: false });
         const claim = await s.begin(rows[0]);
+        expect(claim).toMatchObject({ cashSource: 'OFF_SHIFT', mayHandOver: true });
         const payoutKey = randomUUID();
         for (let j = 0; j < 2; j++) {
           expect(await qaData(await s.complete(claim, payoutKey))).toMatchObject({ status: 'SUCCEEDED', amount: -due });
@@ -689,24 +692,40 @@ test('R05 record a prior cash handover after a fee change and reload without pay
   await button('Xác nhận tạo hoàn tiền').click();
   await expect(page.getByTestId('checkout-modal')).toContainText('Đang chờ hoàn tiền');
   await page.reload();
-  const row = page.locator('article').filter({ hasText: s.reservation.reservationCode });
-  await row.getByRole('button', { name: 'Nhận xử lý hoàn tiền' }).click();
-  const pay = button('Xác nhận đã giao tiền mặt');
+  const [proposal] = await pending();
+  const row = page.locator('[data-refund-id="' + proposal.refundId + '"]').first();
+  await row.getByRole('button', { name: 'Hoàn tiền mặt', exact: true }).click();
+  const pay = button('Xác nhận đã giao tiền');
   await expect(pay).toBeEnabled();
   const [claim] = await pending();
   expect(claim.amount).toBe(100000);
-  // The cashier handed over the cash before the other desk changed the fee.
+  const dialog = page.getByTestId('dashboard-confirm-modal');
+  await expect(dialog).toContainText('Được phép giao tiền');
+  // The simulated receipt is timestamped while this screen still has the permit.
+  const delivered = await page.evaluate(() => {
+    const local = new Date();
+    return new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  });
   await s.fee(50000);
   await page.reload();
   await row.getByRole('button', { name: 'Tiếp tục xử lý' }).click();
-  await expect(page.getByRole('dialog')).toContainText('Không giao thêm tiền.');
+  await expect(dialog).not.toContainText('Được phép giao tiền');
   await expect(button('Bắt đầu giao tiền')).toHaveCount(0);
-  await expect(pay).toBeEnabled();
-  await page.screenshot({ path: info.outputPath('prior-handover.png') });
+  await expect(pay).toHaveCount(0);
   expect((await pending()).map(r => r.refundId)).toEqual([claim.refundId]);
-  const complete = page.waitForResponse(r => r.url().endsWith('/cash-complete'));
-  await pay.click();
-  expect((await complete).status()).toBe(200);
+  for (const action of ['REPORT', 'RECORD']) {
+    await dialog.getByText('Đối soát lần giao trước', {exact:true}).click();
+    await expect(dialog).toContainText('Không giao thêm tiền.');
+    await dialog.locator('[name=action]').selectOption(action);
+    if (action === 'RECORD') await dialog.locator('[name=deliveredAt]').fill(delivered);
+    await dialog.locator('[name=evidence]').fill('QA chứng từ giao đủ 100000 trước khi đổi phí');
+    await dialog.locator('[name=verified]').check();
+    await page.screenshot({ path: info.outputPath('prior-handover-' + action + '.png') });
+    const save = page.waitForResponse(r => r.url().endsWith('/review-cash'));
+    await button('Ghi kết quả đối soát').click();
+    expect((await save).status()).toBe(200);
+    await expect(dialog.locator('[name=action]')).toHaveCount(0);
+  }
   await expect(pay).toHaveCount(0);
   await activeStay(s, 900000, 50000);
   expect(await pending()).toHaveLength(0);
