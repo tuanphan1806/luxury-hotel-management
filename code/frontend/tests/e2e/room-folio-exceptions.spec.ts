@@ -877,6 +877,19 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R04 grouped departure audit uses real tender amounts", async ({request}) => {
+  const d = await folioStay(request, "QA An", 1, 3, 0, 900000);
+  const c = counter(d);
+  await c.send(await c.read(), 0, "GROUP");
+  await c.pay(await c.read(), 1, "CASH", 900000);
+  await c.send(await c.read(), 1, "SEPARATE");
+  requireIsolation();
+  const audit = execFileSync("docker", ["exec", verifiedQaPostgres(), "psql", "-XAtq", "-U", "hotel_qa", "-d", "hotel_qa", "-v", "ON_ERROR_STOP=1", "-c",
+    `SELECT detail_json->>'mode', detail_json->>'cashCollected', detail_json->>'qrCollected'
+     FROM reservation_audit_logs WHERE reservation_id=${Number(d.stay.id)} AND action='PARTIAL_CHECK_OUT' ORDER BY id`]);
+  expect(audit.toString().trim().split(/\r?\n/)).toEqual(["GROUP|0|0","SEPARATE|900000|0"]);
+});
+
 test("Desk R03 cancelled checkout proposal cannot be revived after close", async ({request}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);

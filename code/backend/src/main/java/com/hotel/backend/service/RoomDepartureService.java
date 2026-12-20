@@ -353,7 +353,7 @@ public class RoomDepartureService {
         audit.record(r, "RESERVATION_ROOM", String.valueOf(first.getId()), ReservationAuditAction.PARTIAL_CHECK_OUT,
                 "Trả căn " + folio.roomName(), null, null,
                 Map.of("folio", folio.number(), "slots", slotIds, "mode", command.billingMode(), "allocated", folio.allocatedPayment(),
-                        "cashCollected", cash + quote.cashCollected(), "qrCollected", quote.qrCollected(), "total", quote.total(), "selection", command.selection()),
+                        "cashCollected", folio.cashCollected(), "qrCollected", folio.qrCollected(), "total", quote.total(), "selection", command.selection()),
                 UUID.randomUUID().toString(), "PARTIAL_CHECK_OUT:" + first.getId());
         if (calculation.lastOccupied() && addOns.checkoutBlockers(id).isEmpty()
                 && stays.getCheckoutReconciliation(id, operator).getStatus() == CheckoutReconciliationStatus.MATCHED) {
