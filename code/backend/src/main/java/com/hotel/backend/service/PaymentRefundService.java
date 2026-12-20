@@ -868,6 +868,12 @@ public class PaymentRefundService {
                 && !refund.isVoidedByRestoration();
     }
 
+    boolean independentRoomQr(PaymentTransaction payment) {
+        var tender = payment.getStayTender();
+        return tender != null && tender.slotId() != null
+                && settlements.independentQr(payment.getReservation(), tender.slotId(), payment.getId());
+    }
+
     private boolean checkoutAmountChanged(PaymentRefund refund) {
         if (!checkoutProposal(refund)) return false;
         Long id = refund.getReservation().getId();

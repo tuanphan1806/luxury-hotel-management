@@ -201,8 +201,12 @@ export default function StayCheckout(props: Props) {
     </div>
     {bad && <p role="alert">{(t("Nhập số nguyên từ 0 đến","Enter a whole amount from 0 to")+" ")}{money(current.maximum)}</p>}
   </div>;
-  const actions=<CheckoutTenderActions disabled={stop} onCash={()=>setTender({method:"CASH",operator:view.operator})}
-    onQr={()=>setTender({method:"SEPAY",operator:view.operator})}/>;
+  const qrInUse=!!current && view.waiting>0 && !current.blocked;
+  const actions=<>
+    <CheckoutTenderActions disabled={stop} qrDisabled={qrInUse} onCash={()=>setTender({method:"CASH",operator:view.operator})}
+      onQr={()=>setTender({method:"SEPAY",operator:view.operator})}/>
+    {qrInUse && <p>{t("Căn khác đang có mã QR. Kiểm tra mã đó trước khi tạo mã mới.","Review the other room’s pending QR before creating another.")}</p>}
+  </>
   const collect=due<=0?<details className="mt-3"><summary className="min-h-10 cursor-pointer font-bold underline">{t("Thu thêm","Collect more")}</summary>{actions}</details>:actions;
   const rights=(line?:Line)=>{
     const eligible=line?.refundable??view.refundable;
@@ -438,7 +442,7 @@ export default function StayCheckout(props: Props) {
     </div>
     {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued}
       selectedCredit={bad ? 0 : amount} scopeLabel={current ? roomName(current) : t("Toàn đơn","Whole stay")}
-      busy={busy} disableSubmit={!picked||stop||view.blocked} onCancel={()=>setTender(undefined)}
+      busy={busy} disableSubmit={!picked||stop||(tender.method==="SEPAY" && qrInUse)} onCancel={()=>setTender(undefined)}
       context={<>
         {warning}
         <p className="mt-2 font-bold">{current?(t("Thu cho căn","Collect for room")+" ")+current.name:t("Thu cho đoàn","Collect for group")}</p>

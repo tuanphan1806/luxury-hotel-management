@@ -132,7 +132,7 @@ public class PaymentService {
 
         // Số tiền và mục đích phải khớp với phiên cũ trước khi cho
         // phép idempotent reuse; không trả nhầm QR đã cũ khi phụ phí thay đổi.
-        var balance = collectibleBalance(reservation);
+        var balance = collectibleBalance(reservation, tender);
         long amount = tender == null
                 ? collectionAmount(request, reservation, currentUser, balance, folioAmount, PaymentProvider.SEPAY)
                 : stayAmount(folioAmount, balance);
@@ -197,7 +197,7 @@ public class PaymentService {
                 .expiresAtUtc(paymentExpiresAt.atZone(HOTEL_ZONE).toInstant())
                 .build();
 
-        rememberConfirmation(request, transaction, expired == null ? balance : collectibleBalance(reservation));
+        rememberConfirmation(request, transaction, expired == null ? balance : collectibleBalance(reservation, tender));
         transaction = transactionRepository.save(transaction);
         log.info("Tạo giao dịch mới: txnRef={}, provider={}, amount={}",
                 txnRef, PaymentProvider.SEPAY, amount);
@@ -288,8 +288,9 @@ public class PaymentService {
         validateReservationCanAcceptPayment(reservation);
         validateCashPaymentAllowed(reservation);
         validateCollectionScope(reservation, collectionId);
-        validateNoPendingFinalPayment(reservation);
-        var balance = collectibleBalance(reservation);
+        // Only private cash may coexist with an independent room's QR and its locked credit.
+        if (tender == null || tender.slotId() == null) validateNoPendingFinalPayment(reservation);
+        var balance = collectibleBalance(reservation, tender);
         long amount = tender == null
                 ? collectionAmount(request, reservation, currentUser, balance, roomFolioAmount, PaymentProvider.CASH)
                 : stayAmount(roomFolioAmount, balance);
@@ -579,8 +580,13 @@ public class PaymentService {
     // Only guard the creation of a new collection. Provider receipts already in flight
     // still go through normal allocation and reconciliation, including excess refunds.
     private PaymentBalanceCalculator.PaymentBalance collectibleBalance(Reservation reservation) {
+        return collectibleBalance(reservation, null);
+    }
+
+    private PaymentBalanceCalculator.PaymentBalance collectibleBalance(Reservation reservation, StayTender tender) {
         var balance = balanceCalculator.resolve(reservation);
-        if (balance.refundPending()) {
+        // Only collectStay supplies a tender, after the locked per-room blocker check.
+        if (balance.refundPending() && (tender == null || tender.slotId() == null)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Hãy xử lý khoản hoàn đang chờ trước khi thu tiền.");
         }

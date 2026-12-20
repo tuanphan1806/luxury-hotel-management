@@ -44,7 +44,8 @@ public class PaymentBalanceCalculator {
         }
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN) return false;
         if (payment.getRoomFolioCollectionId() != null || payment.getStayTender() != null) {
-            return !paymentRefundService.checkoutFunds(reservation.getId()).blocked();
+            return !paymentRefundService.checkoutFunds(reservation.getId()).blocked()
+                    || paymentRefundService.independentRoomQr(payment);
         }
         var balance = resolve(reservation);
         Long amount = payment.effectiveExpectedAmount();

@@ -877,6 +877,24 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R02 independent room can pay while a short QR is disputed", async ({request}) => {
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const qr = await c.pay(await c.read(), 0, "SEPAY", 1000000);
+  await settleThroughSignedWebhook(request, await d.api.read<BankPayment>("/api/payments/" + qr.transactionId), 507, 900000);
+  const v = await c.read();
+  expect(v).toMatchObject({blocked:true, gross:900000, rooms:[{blocked:true},{blocked:false}]});
+  expect((await d.api.post(c.url, c.body(v, 0, "GROUP"))).ok()).toBe(false);
+  await c.pay(v, 1, "CASH", 450000);
+  expect(await c.read()).toMatchObject({blocked:true, gross:1350000, rooms:[{paid:0,blocked:true},{paid:450000,due:450000}]});
+  const next = await c.pay(await c.read(), 1, "SEPAY", 450000);
+  const detail = await d.api.read<BankPayment>("/api/payments/" + next.transactionId);
+  expect(detail.transferContent).toBeTruthy();
+  await settleThroughSignedWebhook(request, detail, 508, 450000);
+  await payClaim(request, d, 900000);
+  expect(await c.read()).toMatchObject({blocked:false, net:900000, due:900000});
+});
+
 test("Desk R07 replacing an outside refund preserves the private surplus", async ({request}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
   const c = counter(d);

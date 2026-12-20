@@ -91,6 +91,15 @@ public class StaySettlementService {
         return state(reservation, null).view();
     }
 
+    boolean independentQr(Reservation reservation, Long slotId, String paymentId) {
+        var state = state(reservation, null);
+        // Ignore only this QR's own hold when reopening its details.
+        return state.charges().containsKey(slotId) && !state.view().legacy() && !state.money().groupBlocked
+                && state.money().claims.stream().noneMatch(c -> slotId.equals(c.slotId()) && !"SUCCEEDED".equals(c.status()))
+                && state.money().sources.stream().noneMatch(p -> slotId.equals(p.slotId())
+                    && (p.unmatched() > 0 || "PENDING".equals(p.status()) && !paymentId.equals(p.paymentId())));
+    }
+
     private State state(Reservation r, User user) {
         if (r.getStatus() != ReservationStatus.CHECKED_IN) throw stale();
         Long id = r.getId();
