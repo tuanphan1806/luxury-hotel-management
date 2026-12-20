@@ -59,6 +59,36 @@ class PaymentRefundServiceTest {
     @Spy RefundLedgerCalculator ledgerCalculator = new RefundLedgerCalculator();
     @InjectMocks PaymentRefundService refundService;
 
+    @Mock CashierShiftService drawers;
+    @Mock StaySettlementService settlement;
+    @Mock org.springframework.beans.factory.ObjectProvider<CheckoutProjectionPort> checkout;
+    @Mock CheckoutProjectionPort projection;
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true,false})
+    void oldProposalCannotStartAfterInvoiceOrConsumePrivateCreditWithoutASource(boolean invoiced) {
+        var stay = new Reservation();
+        stay.setId(15L);
+        stay.setStatus(invoiced ? com.hotel.backend.constant.ReservationStatus.CHECKED_OUT
+                : com.hotel.backend.constant.ReservationStatus.CHECKED_IN);
+        var user = new User();
+        user.setId(3L);
+        user.setType(UserType.ADMIN);
+        var proposal = PaymentRefund.builder().id("old").reservation(stay).version(2L)
+                .sourceType(RefundSourceType.ACCEPTED_ALLOCATION).amount(100000L)
+                .status(RefundStatus.REQUESTED).channel(RefundChannel.CASH_AT_COUNTER).build();
+        when(refundRepository.findByIdForUpdate("old")).thenReturn(Optional.of(proposal));
+        when(drawers.lockCashOperator(user)).thenReturn(user);
+        org.springframework.test.util.ReflectionTestUtils.setField(refundService, "settlements", settlement);
+        if (!invoiced) {
+            when(settlement.managed(15L)).thenReturn(true);
+            org.mockito.Mockito.lenient().when(checkout.getObject()).thenReturn(projection);
+        }
+        var reason = assertThrows(AppException.class, () -> refundService.beginCashPayout("old", 2L, user));
+        assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, reason.getErrorCode());
+        assertNull(proposal.getPayoutStartedAt());
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void legacyExcessCannotUseAnUnboundOrAnotherRefundsAccount(boolean belongsToOther) {

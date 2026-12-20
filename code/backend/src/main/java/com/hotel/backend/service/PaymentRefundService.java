@@ -876,6 +876,12 @@ public class PaymentRefundService {
     }
 
     private boolean checkoutAmountChanged(PaymentRefund refund) {
+        if (refund.getSourceType() == RefundSourceType.ACCEPTED_ALLOCATION
+                && refund.getReservation() != null && refund.getReservation().getStatus() == ReservationStatus.CHECKED_OUT
+                && RESERVED_STATUSES.contains(refund.getStatus()) && refund.getStatus() != RefundStatus.SUCCEEDED) {
+            // A withdrawn proposal could have been revived by an earlier client after invoicing.
+            return true;
+        }
         if (!checkoutProposal(refund)) return false;
         Long id = refund.getReservation().getId();
         if (refund.getSourceKey() != null && refund.getSourceKey().startsWith("stay-")) {
@@ -895,6 +901,8 @@ public class PaymentRefundService {
                     room.slotId().equals(tender.slotId()) && "OPEN".equals(room.status())
                             && room.refundable().getOrDefault(receipt, 0L) == proposed);
         }
+        // An old aggregate proposal cannot identify whose room credit it would consume.
+        if (settlements != null && settlements.managed(id)) return true;
         return getNetPaidAmount(id) < checkoutProjection.getObject().getProjectedCheckoutTotal(id);
     }
 
