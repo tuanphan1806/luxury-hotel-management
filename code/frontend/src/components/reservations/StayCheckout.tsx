@@ -250,7 +250,7 @@ export default function StayCheckout(props: Props) {
       const disabled=busy||review||!!error||(line?.blocked??view.blocked);
       return <div key={key} className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3">
         <strong>{line?roomName(line):t("Tiền chung","Shared credit")} · {who(source.payerId)}</strong>
-        <p className="break-all text-xs">{source.reference} · {channel(source)}</p>
+        <p className="break-words text-xs">{source.reference} · <span className="inline-block">{channel(source)}</span></p>
         {assigned && <p>{t("Phần chưa dùng từ căn","Unused credit from room")} {source.originalRoom}</p>}
         {row(t("Hoàn lại cho khách","Return to guest"),value)}
         {waiting ? <div className="mt-2 space-y-2">
@@ -371,7 +371,7 @@ export default function StayCheckout(props: Props) {
     {view.claims.filter(c=>whole || scope===-1 || c.slotId===scope).map(c=><div key={c.id} className="rounded-xl border border-slate-200 p-3">
       <b>{c.status==="SUCCEEDED"?t("Đã hoàn","Refunded"):t("Xử lý hoàn tiền","Process refund")} · {money(c.amount)} · {c.recipientName??who(c.payerId)}</b>
       {c.recipientId && <p>{t("Người nộp gốc","Original payer")} · {who(c.payerId)} · {t("Người nhận","Recipient")} #{c.recipientId}</p>}
-      <p className="break-all text-xs">{t("Nguồn thu","Receipt")} · {view.sources.find(s=>s.paymentId===c.paymentId)?.reference ?? t("Cần xác minh","Check receipt")} · {c.channel==="CASH_AT_COUNTER"?t("Hoàn tiền mặt","Cash refund"):t("Hoàn QR","QR refund")}</p>
+      <p className="break-words text-xs">{t("Nguồn thu","Receipt")} · {view.sources.find(s=>s.paymentId===c.paymentId)?.reference ?? t("Cần xác minh","Check receipt")} · <span className="inline-block">{c.channel==="CASH_AT_COUNTER"?t("Hoàn tiền mặt","Cash refund"):t("Hoàn QR","QR refund")}</span></p>
       {c.status==="AWAITING_CUSTOMER_INFO" && <p>{c.recipientName
         ? t("Chỉ lưu tài khoản đúng tên người nhận đã xác minh cho khoản này.","Use only the verified recipient’s bank account for this refund.")
         : t("Xác minh đúng người nhận. Khách bổ sung thông tin tại Đơn của tôi.","Verify the recipient. Guests can add bank details under My bookings.")}</p>}
@@ -451,7 +451,7 @@ export default function StayCheckout(props: Props) {
       <summary className="cursor-pointer font-bold">{t("Lịch sử và nguồn tiền","History and funding")} · {history.length}</summary>
       {history.map(p=><div key={p.paymentId} className="mt-2 border-t pt-2">
         <b>{p.label} · {channel(p)} · {who(p.payerId)}</b>
-        <p className="break-all text-xs">{p.reference} · {receiptStatus[p.status]??t("Cần kiểm tra","Review required")} · {p.time ? new Date(p.time).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"}):"—"}</p>
+        <p className="break-words text-xs">{p.reference} · {receiptStatus[p.status]??t("Cần kiểm tra","Review required")} · <span className="inline-block">{p.time ? new Date(p.time).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"}):"—"}</span></p>
         {p.operatorId && <p>{t("Nhân viên","Operator")} #{p.operatorId} · {t("Ca","Shift")} {p.shiftId||"—"}</p>}
         {row(t("Thực nhận","Received"),p.received)}
         {row(t("Đã áp dụng","Accepted"),p.accepted)}

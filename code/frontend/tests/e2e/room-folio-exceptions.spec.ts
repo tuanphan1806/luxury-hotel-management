@@ -987,6 +987,7 @@ test("Desk R18 do not select a pending cash claim just because it belongs to thi
     expect(await page.locator("#dashboard-confirm-title").count()).toBe(0);
     const sheet = page.getByTestId("checkout-modal");
     await expect(sheet.getByText(/^Nguồn thu ·/)).toHaveCount(2);
+    await expect(sheet.getByText(/^Nguồn thu ·/).first()).not.toHaveCSS("word-break", "break-all");
     await expect(sheet).not.toContainText("Staff/Admin");
     const history = sheet.locator("details").filter({hasText:"Lịch sử và nguồn tiền"});
     await history.locator("summary").click();
