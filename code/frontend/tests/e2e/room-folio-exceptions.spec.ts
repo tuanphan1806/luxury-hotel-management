@@ -2285,8 +2285,8 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   await card(counterPage,r).getByRole("button",{name:"Hoàn tiền mặt",exact:true}).click();
   const begin=initialBox.getByRole("button",{name:"Bắt đầu giao tiền",exact:true});
   await expect(begin).toBeEnabled();
-  await expect(box).toContainText("500.000");
-  await expect(box).toContainText("chứng từ gốc");
+  await expect(initialBox).toContainText("500.000");
+  await expect(initialBox).toContainText("chứng từ gốc");
   expect(cashTrace(r)).toMatchObject({holder:null,held:0,paid:0});
   await begin.focus();
   await pictures(counterPage,initialBox,"cancel-start");
@@ -2296,7 +2296,7 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   expect(started.status()).toBe(200);
   const original=started.request().postDataJSON();
   expect(original.expectedDrawer).toBe(staff.id);
-  await expect(box).toContainText("Được phép giao tiền");
+  await expect(initialBox).toContainText("Được phép giao tiền");
   const sender=await desk(request,staff.user.username,staff.user.password);
   const held=await status(sender,r,original.screen);
   expect(held).toMatchObject({mayHandOver:true,cashDrawer:staff.id,mine:true});
