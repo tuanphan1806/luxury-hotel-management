@@ -54,7 +54,7 @@ final class StaySources {
         blocked.addAll(unresolvedTransfers);
         Set<String> shortPayments = new HashSet<>();
         for (var room : rooms) shortPayments.add(room.terms().shortPaymentId());
-        var holds = new LinkedHashMap<String,Long>();
+        var holds = new LinkedHashMap<Long,Map<String,Long>>();
         long identified = 0;
         for (var payment : funding.payments()) {
             String id = payment.getId();
@@ -99,7 +99,10 @@ final class StaySources {
             long temporary = 0;
             if (tender != null && (open || (pendingReview && shortPayments.contains(id)))) {
                 var increments = StayFunds.increase(tender.before(), tender.requested());
-                increments.forEach((k,v) -> holds.merge(k,v,Math::addExact));
+                if (!increments.isEmpty()) {
+                    var hold = holds.computeIfAbsent(slot, ignored -> new LinkedHashMap<>());
+                    increments.forEach((k,v) -> hold.merge(k,v,Math::addExact));
+                }
                 temporary = StayFunds.sum(increments);
                 held += temporary;
             }
@@ -135,13 +138,34 @@ final class StaySources {
         if (ledger.uncovered() != 0 || identified != ledger.reserved()) groupBlocked = true;
         for (var room : rooms) {
             if (room.getDeparture() != null) continue;
-            var previous = room.terms().reserved();
+            var previous = traceable(room.getId(), room.terms().reserved());
             long cap = StayFunds.cap(costs.getOrDefault(room.getId(), 0L), paid(room.getId()), StayFunds.sum(previous));
             var keep = StayFunds.assign(previous, free, blocked.contains(room.getId()) ? StayFunds.sum(previous) : cap);
             reserved.put(room.getId(), keep);
             consume(keep);
         }
-        consume(holds);
+        holds.forEach((slot, amounts) -> consume(traceable(slot, amounts)));
+    }
+
+    // A saved allocation or active QR can still refer to a transfer whose receipt
+    // is under review. Never replace that allocation with a different receipt.
+    private Map<String,Long> traceable(Long slot, Map<String,Long> amounts) {
+        if (unresolvedTransfers.isEmpty() || amounts.isEmpty()) return amounts;
+        var covered = new LinkedHashMap<String,Long>();
+        amounts.forEach((id, amount) -> {
+            if (amount <= free.getOrDefault(id, 0L)) {
+                covered.put(id, amount);
+            } else {
+                if (slot == null) groupBlocked = true;
+                else {
+                    blocked.add(slot);
+                    unresolvedTransfers.add(slot);
+                }
+                // Do not make a partially held balance available to another room.
+                free.computeIfPresent(id, (key, value) -> 0L);
+            }
+        });
+        return covered;
     }
 
     private void consume(Map<String, Long> source) {

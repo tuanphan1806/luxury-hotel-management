@@ -17,6 +17,35 @@ import static org.mockito.Mockito.*;
 
 class StayTransferSourceTest {
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unavailableCreditDoesNotMoveToAnotherReceiptWhileReviewingTransfers(boolean pendingQr) {
+        var owner = new ReservationRoom();
+        owner.setId(1L);
+        var move = new StayTerms.Transfer(null, 100000, 17, 2, "2026-12-20T01:00:00Z", null);
+        owner.setSettlementTerms(new StayTerms(Map.of(), List.of(), 0, null, null, List.of(move)));
+        var dependent = new ReservationRoom();
+        dependent.setId(3L);
+        var selection = Map.of("a", 100000L);
+        var payments = new ArrayList<>(List.of(receipt("a", 1L, 17, 1000000), receipt("group", null, 19, 900000)));
+        if (pendingQr) {
+            payments.add(PaymentTransaction.builder().id("qr").status(PaymentStatus.PENDING)
+                    .provider(PaymentProvider.SEPAY).expectedAmount(800000L)
+                    .stayTender(new StayTender(3L, 3L, "103", 19, 2, 0, Map.of(), selection)).build());
+        } else {
+            dependent.setSettlementTerms(StayTerms.empty().withCredit(selection));
+        }
+        var sources = new StaySources(new RoomFolioPayments.Funding(1900000, 0, payments,
+                Map.of("a", 1000000L, "group", 900000L), "initial"), List.of(owner, dependent), List.of(),
+                Map.of(1L, 900000L, 3L, 900000L), new PaymentRefundService.CheckoutFunds(1900000, 0, 0, "initial"));
+        assertThat(sources.unresolvedTransfers).containsExactlyInAnyOrder(1L, 3L);
+        assertThat(sources.blocked).containsExactlyInAnyOrder(1L, 3L);
+        assertThat(sources.free.get("group")).isEqualTo(900000L);
+        assertThat(sources.credit(3L)).isZero();
+        assertThat(sources.waiting).isEqualTo(pendingQr ? 800000L : 0L);
+        assertThat(dependent.terms().reserved()).isEqualTo(pendingQr ? Map.of() : selection);
+    }
+
+    @ParameterizedTest
     @NullSource
     @ValueSource(strings = {" ", "missing", "other", "group"})
     void anUntraceableTransferCannotBecomePrivateChangeOrAuthorizeAGroupRefund(String receipt) throws Exception {
