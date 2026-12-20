@@ -23,7 +23,8 @@ export interface CashInfo extends PayoutInfo {
 let nonce: string | undefined;
 function pageKey() { return nonce ??= crypto.randomUUID(); }
 const secondary = "min-h-11 rounded-lg border border-[#D8DDE1] px-3 text-sm font-bold text-[#0F2A43]";
-export default function CashHandover({ initial, operator, admin, dismiss, update, cancelFlow }: {
+export default function CashHandover({ initial, operator, admin, dismiss, update, cancelFlow, pointerGuard }: {
+  pointerGuard?: { current: number };
   initial: CashInfo; operator: string; admin: boolean; dismiss: () => void;
   update: (done: boolean, withdrawn?:boolean) => Promise<void>; cancelFlow: boolean;
 }) {
@@ -118,6 +119,8 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
   const receiver = item.verifiedReceiver || item.refundDetail?.recipientName || item.originalPayerName;
   const execute = async (transfer = false, reviewed = item) => {
     if (sending.current || document.hidden || !navigator.onLine) return;
+    // A second pointer click can land on the backdrop or "delivered" after the form collapses.
+    if (reviewed.cancellationReceipt && pointerGuard) pointerGuard.current = performance.now() + 600;
     sending.current = true;
     setBusy(true); setError(""); setPause(true);
     try {
@@ -208,7 +211,13 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
   }, [go]);
   const sourceLabel = item.cashSource==="OFF_SHIFT" ? t("Quản lý chi ngoài ca","Manager outside shift")
       : item.cashSource==="DRAWER" ? t("Quỹ ca","Cashier shift") + " #" + item.cashDrawer : "";
-  return <div className="space-y-3 break-words p-5 text-sm leading-6 text-[#0F2A43]">
+  return <div className="space-y-3 break-words p-5 text-sm leading-6 text-[#0F2A43]"
+    onClickCapture={event=>{
+      if (item.cancellationReceipt && event.detail > 0 && pointerGuard && performance.now() < pointerGuard.current) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }}>
     <h2 ref={heading} id="dashboard-confirm-title" tabIndex={-1} data-modal-autofocus className="text-xl font-bold">{t("Hoàn tiền mặt","Cash refund")}</h2>
     <p id="dashboard-confirm-description">{item.reservationCode} · {item.refundCode} · {item.transactionReference}</p>
     <p className="text-lg font-bold tabular-nums">{formatVND(item.amount)}</p>

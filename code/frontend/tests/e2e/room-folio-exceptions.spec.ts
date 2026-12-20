@@ -2422,8 +2422,11 @@ async function depositLayouts(page:QaPage,box:QaModal,tag:string,action:QaModal)
       const el=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
       return b.contains(el) && document.activeElement===b && rect.top>=0 && rect.bottom<=innerHeight;
     });
+    const panel=box.getByRole("dialog");
+    const innerOverflow=await panel.evaluate(b=>b.scrollWidth-b.clientWidth);
+    expect.soft(innerOverflow).toBeLessThanOrEqual(1);
     const overflow=await box.evaluate(b=>b.scrollWidth-b.clientWidth);
-    console.log("LAYOUT",tag,width,height,JSON.stringify({visible,overflow}));
+    console.log("LAYOUT",tag,width,height,JSON.stringify({visible,overflow,innerOverflow}));
     expect.soft(visible).toBe(true);
     expect.soft(overflow).toBeLessThanOrEqual(1);
     if (process.env.NT_DIR) {
@@ -2431,7 +2434,7 @@ async function depositLayouts(page:QaPage,box:QaModal,tag:string,action:QaModal)
       await form.scrollIntoViewIfNeeded();
       await form.screenshot({path:process.env.NT_DIR+"/"+tag+"-"+width+".png",animations:"disabled"});
       await action.scrollIntoViewIfNeeded();
-      await box.screenshot({path:process.env.NT_DIR+"/"+tag+"-box-"+width+".png",animations:"disabled",
+      await panel.screenshot({path:process.env.NT_DIR+"/"+tag+"-box-"+width+".png",animations:"disabled",
         mask:[box.locator("img,canvas"),box.getByText(/0123456789/)]});
     }
   }
@@ -2443,7 +2446,8 @@ test("4B.2.4A cash guard and unsubmitted fields stay on one receipt",async({requ
   const current=await status(a,r,randomUUID());
   const screen=randomUUID();
   await blocked(await start(a,current,screen,{source:"OFF_SHIFT"}),/xác minh người nhận/);
-  for(const who of ["An",paidBy]) await blocked(await checkOwner(a,current,who,who,{basis:who}),/chứng từ cọc/);
+  for(const who of ["An",paidBy]) await blocked(await checkOwner(a,current,who,who,{basis:who}),
+    who==="An" ? /Đối chiếu người nộp và chứng từ trước khi xác minh/ : /chứng từ cọc/);
   await blocked(await checkOwner(a,current,paidBy,delegateName,
     {basis:"BANK_RECORD",receiverKey:"PROXY",mandate:"Chị Bình đã đồng ý"}),/thỏa thuận|xác nhận/);
   expect(await a.read("/api/reservations/"+r.bookingId)).toMatchObject({status:"CANCELLED"});
@@ -2511,6 +2515,7 @@ test("4B.2.4A delegate cash confirmed once then reloaded from history",async({re
   });
   const started=page.waitForResponse(x=>x.url().endsWith("/begin-cash"));
   await begin.dblclick();
+  await expect(box).toBeVisible();
   const event=await started;
   expect(event.status()).toBe(200);
   const held=await event.json();

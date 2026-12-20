@@ -915,6 +915,7 @@ export default function ReservationsManagement() {
     refundChannel: "MANUAL_BANK_TRANSFER" as "MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER",
   });
   const [sePayActionError, setSePayActionError] = useState("");
+  const cashPointerGuard = useRef(0);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [cancelTarget, setCancelTarget] = useState<ReservationItem | null>(null);
   const [cancelReason, setCancelReason] = useState("");
@@ -3671,6 +3672,9 @@ export default function ReservationsManagement() {
 
       <ViewportModal
         open={Boolean(confirmAction)}
+        onBackdropClose={confirmAction?.kind==="CASH_REFUND" ? ()=>{
+          if (performance.now() >= cashPointerGuard.current) setConfirmAction(null);
+        } : undefined}
         onClose={() => setConfirmAction(null)}
         labelledBy="dashboard-confirm-title"
         describedBy="dashboard-confirm-description"
@@ -3684,6 +3688,7 @@ export default function ReservationsManagement() {
             if (!operatorScope) return <p role="alert">{localize("Cần đăng nhập lại.","Please sign in again.")}</p>;
             const refund = confirmAction.refund;
             return <CashHandover key={operatorScope+refund.refundId} initial={refund} admin={isAdmin}
+              pointerGuard={cashPointerGuard}
               operator={operatorScope} cancelFlow={!!confirmAction.preview} dismiss={()=>setConfirmAction(null)}
               update={async (done,withdrawn)=>{
                 await Promise.all([loadPendingRefunds(), loadReservations()]);
