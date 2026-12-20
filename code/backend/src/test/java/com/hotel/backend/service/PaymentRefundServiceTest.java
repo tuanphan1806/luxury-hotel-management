@@ -483,4 +483,75 @@ class PaymentRefundServiceTest {
         assertEquals(false,after.isMayReportUnknown());
         assertNull(after.getRefundQrCodeUrl());
     }
+
+    @Test
+    void lateDebitAfterReissueBlocksBothCashHandoverAndPayment() {
+        var actor = User.builder().type(UserType.STAFF).username("counter").build();
+        actor.setId(7L);
+        String screen = "nt4-test-unique-page-012345678901234";
+        String hash = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                PaymentRefundService.class, "pageDigest", screen);
+        var r = PaymentRefund.builder().id("reissued").refundCode("RF0000000000000001")
+                .status(RefundStatus.REQUESTED).channel(RefundChannel.CASH_AT_COUNTER)
+                .amount(1L).requestedAmount(1L).version(4L).cashClaimShiftId(12L).cashClaimUserId(7L)
+                .cashScreenHash(hash).cashSource("DRAWER").payoutStartedAt(java.time.Instant.now().minusSeconds(6)).build();
+        when(refundRepository.findByIdForUpdate(r.getId())).thenReturn(Optional.of(r));
+        when(drawers.lockCashOperator(actor)).thenReturn(actor);
+        // The old QR event is on the review queue. It cannot settle the cash leg.
+        when(bankEvents.hasOutgoingRefundEvidence(r.getRefundCode())).thenReturn(true);
+        var begin = new com.hotel.backend.dto.request.CashDeskRequest(4L,screen,null,false,null,12L);
+        var blocked = assertThrows(AppException.class, () -> refundService.beginCashPayout(r.getId(),begin,actor));
+        assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE,blocked.getErrorCode());
+        var cash = new com.hotel.backend.dto.request.CashRefundCompleteRequest();
+        cash.setConfirmed(true);
+        cash.setVersion(4L);
+        cash.setScreen(screen);
+        assertThrows(AppException.class, () -> refundService.completeCashAtCounter(r.getId(),cash,actor));
+        assertEquals(12L,r.getCashClaimShiftId());
+        assertEquals(7L,r.getCashClaimUserId());
+        assertEquals(RefundStatus.REQUESTED,r.getStatus());
+        assertNull(r.getActualRefundAmount());
+        verify(financialJournalService,org.mockito.Mockito.never()).postRefund(any());
+    }
+
+    @Test
+    void invalidMandateCannotReplaceProofCompleteManuallyOrReturnToActiveQr() {
+        var actor = User.builder().type(UserType.ADMIN).username("manager").build();
+        actor.setId(3L);
+        var now = java.time.Instant.now();
+        var stay = new Reservation();
+        stay.setId(30L);
+        var p = PaymentTransaction.builder().id("in").provider(com.hotel.backend.constant.PaymentProvider.SEPAY)
+                .purpose(com.hotel.backend.constant.PaymentPurpose.FINAL_PAYMENT)
+                .receivedAmount(2000001L).expectedAmount(2000000L).reservation(stay).build();
+        var r = PaymentRefund.builder().id("draft").paymentTransaction(p).refundCode("RF0123456789ABCDEF")
+                .sourceType(RefundSourceType.CHECKOUT_OVERPAYMENT).channel(RefundChannel.MANUAL_BANK_TRANSFER)
+                .status(RefundStatus.REQUESTED).amount(1L).requestedAmount(1L).version(2L)
+                .payoutStartedAt(now.minusSeconds(10)).bankPayoutUserId(3L)
+                .manualFallbackOpenedAtUtc(now.minusSeconds(8)).build();
+        var old = new com.hotel.backend.entity.MediaAsset();
+        old.setId(111L);
+        r.setProofAsset(old);
+        r.setRecipient(RefundRecipient.builder().id("recipient").reservation(stay).paymentRefund(r)
+                .bankCode("VCB").accountHolderCiphertext("name").accountNumberCiphertext("number").build());
+        r.setPayoutEvidence(new com.hotel.backend.entity.PayoutEvidence("draft","in",30L,1L,"MANUAL_BANK_TRANSFER",
+                "src","A","proxy-B","B","receipt","authority",now.minusSeconds(1),"recipient",3L,now.minusSeconds(20),false,null));
+        when(refundRepository.findByIdForUpdate(r.getId())).thenReturn(Optional.of(r));
+        var manual = new com.hotel.backend.dto.request.ManualRefundCompleteRequest();
+        manual.setRefundVersion(2L);
+        manual.setFallbackReason("QA test");
+        var back = new com.hotel.backend.dto.request.RefundQrReturnRequest();
+        back.setTransferState(com.hotel.backend.dto.request.RefundQrReturnRequest.TransferState.NOT_SENT);
+        back.setRefundVersion(2L);
+        var reason = assertThrows(AppException.class, () -> PayoutAuthority.require(r)).getMessage();
+        assertEquals(reason,assertThrows(AppException.class, () ->
+                refundService.attachManualTransferProof(r.getId(),112L,111L,"correct receipt",actor)).getMessage());
+        assertEquals(reason,assertThrows(AppException.class, () ->
+                refundService.completeManualTransfer(r.getId(),manual,actor)).getMessage());
+        assertEquals(reason,assertThrows(AppException.class, () -> refundService.returnToQr(r.getId(),back,actor)).getMessage());
+        assertSame(old,r.getProofAsset());
+        assertEquals(true,r.isManualFallbackOpen());
+        assertNull(r.getActualRefundAmount());
+        verify(financialJournalService,org.mockito.Mockito.never()).postRefund(any());
+    }
 }
