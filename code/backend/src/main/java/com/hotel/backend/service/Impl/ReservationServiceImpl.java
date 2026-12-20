@@ -1801,6 +1801,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Phòng chưa ở trạng thái đang có khách");
         }
 
+        ensureGuestChangesAllowed(reservationRoom);
         GuestRequest guestRequest = request.getGuest();
         validateStayGuest(guestRequest);
         if (Boolean.TRUE.equals(guestRequest.getIsPrimary())) {
@@ -2004,6 +2005,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     ErrorCode.INVALID_REQUEST,
                     "Cả phòng nguồn và phòng đích phải đang có khách");
         }
+        ensureGuestChangesAllowed(sourceRoom);
+        ensureGuestChangesAllowed(targetRoom);
         if (!guestRepository
                 .existsByReservationRoomIdAndIsPrimaryTrueAndCheckedOutAtIsNull(
                 targetRoom.getId())) {
@@ -2110,6 +2113,14 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         return now.isAfter(reservation.getCheckOut())
                 ? now
                 : reservation.getCheckOut();
+    }
+
+    private void ensureGuestChangesAllowed(ReservationRoom room) {
+        if (room.terms().handedOverAt() != null) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Căn " + room.getRoom().getRoomName()
+                            + " đã bàn giao và chốt giá. Chỉ thêm hoặc chuyển khách giữa các căn chưa bàn giao.");
+        }
     }
 
     private void validateStayGuest(GuestRequest guest) {
