@@ -464,7 +464,7 @@ export default function StayCheckout(props: Props) {
       {whole && <button className={primary} type="button" disabled={busy||!ready||!props.matched||review||!!error}
         onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}
     </div>
-    {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued}
+    {tender && <CheckoutTenderDialog tender={tender} due={due} paid={view.applicable+view.issued+view.waiting}
       selectedCredit={bad ? 0 : amount} scopeLabel={current ? roomName(current) : t("Toàn đơn","Whole stay")}
       busy={busy} disableSubmit={!picked||stop||(tender.method==="SEPAY" && qrInUse)} onCancel={()=>setTender(undefined)}
       context={<>

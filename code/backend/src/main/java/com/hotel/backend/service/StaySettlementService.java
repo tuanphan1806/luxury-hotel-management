@@ -267,6 +267,10 @@ public class StaySettlementService {
                         .flatMap(l -> l.guests().stream()).noneMatch(g -> g.id().equals(c.payerId()))) {
                     throw invalid("Chọn người nộp theo hồ sơ và nhập số tiền thu.");
                 }
+                // Cash on an independent line must leave capacity for the outstanding QR.
+                if (c.amount() > remainingCapacity(view)) {
+                    throw invalid("Tổng thu gồm cả mã QR đang chờ vượt giới hạn cho phép.");
+                }
                 long next = line == null ? 0 : StayFunds.cap(line.cost(), line.paid() + c.amount(), desired);
                 var requested = StayFunds.assign(before, money.free, next);
                 var tender = new StayTender(key, line == null ? null : slot.getRoom().getId(),
@@ -403,6 +407,10 @@ public class StaySettlementService {
         return result;
     }
 
+    private static long remainingCapacity(View view) {
+        return PaymentService.MAX_WHOLE_DONG - view.applicable() - view.issued() - view.waiting();
+    }
+
     /** Called under the webhook reservation lock, before changing the status of the pending payment. */
     boolean acceptInstruction(PaymentTransaction payment, boolean shortPayment) {
         StayTender instruction = payment.getStayTender();
@@ -416,6 +424,9 @@ public class StaySettlementService {
         var old = slot.terms();
         if (!old.reserved().equals(instruction.before())) return false;
         if (payment.getStatus() != PaymentStatus.PENDING) {
+            // On timeout the old QR stopped reserving capacity. A later independent
+            // receipt can leave too little room, in which case reconcile the whole transfer.
+            if (payment.effectiveExpectedAmount() > remainingCapacity(s.view())) return false;
             var released = StayFunds.increase(instruction.before(), instruction.requested());
             if (released.entrySet().stream().anyMatch(e -> e.getValue() > s.money().free.getOrDefault(e.getKey(),0L))) return false;
         }

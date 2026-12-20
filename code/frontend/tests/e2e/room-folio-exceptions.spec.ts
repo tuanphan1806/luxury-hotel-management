@@ -880,6 +880,33 @@ test("BAA allocated fees cannot be removed from the shared bill while still assi
   expect((await d.closeAndClean()).netPaidAmount).toBe(1800000);
 });
 
+test("Desk R17 outstanding QR counts toward the whole-dong limit on independent cash", async ({request}) => {
+  const d = await folioStay(request, "QA limit", 1, 2, 0, 900000);
+  const c = counter(d);
+  const qr = await c.pay(await c.read(), 0, "SEPAY", 900000);
+  const v = await c.read();
+  expect(v).toMatchObject({waiting:900000, gross:0});
+  const cash = await d.api.post(c.url, c.body(v, 1, "CASH", {payerId:v.rooms[1].guests[0].id, amount:9999100000}));
+  expect(cash.status()).toBe(400);
+  await c.pay(v, 1, "CASH", 450000);
+  await settleThroughSignedWebhook(request, await d.api.read<BankPayment>("/api/payments/" + qr.transactionId), 1789, 900000);
+  expect(await c.read()).toMatchObject({net:1350000, due:450000});
+});
+
+test("Desk R20 a late transfer cannot increase the accepted balance past the upper bound", async ({request}) => {
+  test.setTimeout(140_000);
+  const d = await folioStay(request, "QA An", 1, 2, 0, 900000);
+  const c = counter(d);
+  const r = await c.pay(await c.read(), 0, "SEPAY", 900000);
+  const qr = await d.api.read<BankPayment>("/api/payments/" + r.transactionId);
+  const paidAt = sePayTransactionDate();
+  await expect.poll(async () => (await d.api.read<{status:string}>("/api/payments/" + r.transactionId)).status,
+    {timeout:110_000, intervals:[3000]}).toBe("CANCELLED");
+  await c.pay(await c.read(), 1, "CASH", 9999100000);
+  await settleThroughSignedWebhook(request, qr, 671, 900000, paidAt);
+  expect(await c.read()).toMatchObject({blocked:true,rooms:[{paid:0},{paid:9999100000}]});
+});
+
 test("Desk R19 fee preview stays current when the other desk shares credit", async ({request,page}) => {
   const d = await folioStay(request, "QA An", 1, 2, 0, 1000000);
   const c = counter(d);

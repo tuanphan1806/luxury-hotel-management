@@ -595,7 +595,7 @@ public class PaymentService {
 
     // reservations.refundable_amount is NUMERIC(12,2). The full applicable amount
     // must remain representable even if all charges are subsequently reversed.
-    private static final long MAX_WHOLE_DONG = 9_999_999_999L;
+    static final long MAX_WHOLE_DONG = 9_999_999_999L;
 
     private long collectionAmount(PaymentRequest request, Reservation reservation, User operator,
                                   PaymentBalanceCalculator.PaymentBalance balance, Long scopedAmount,
