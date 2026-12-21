@@ -21,12 +21,19 @@ public interface CheckoutReconciliationRequestRepository
     @Query("SELECT r FROM CheckoutReconciliationRequest r JOIN FETCH r.reservation WHERE r.id = :id")
     Optional<CheckoutReconciliationRequest> findByIdForUpdate(@Param("id") Long id);
 
+    // Do not preload managed requests before locking. PostgreSQL must check PENDING
+    // in the locking statement, even after another refresh has just committed.
+    @Query("""
+            SELECT r.reservation.id FROM CheckoutReconciliationRequest r
+            WHERE r.status = com.hotel.backend.constant.CheckoutReconciliationRequestStatus.PENDING
+            ORDER BY r.createdAtUtc, r.id
+            """)
+    List<Long> findPendingReservationIds(Pageable pageable);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             SELECT r
             FROM CheckoutReconciliationRequest r
-            JOIN FETCH r.reservation
-            LEFT JOIN FETCH r.requestedBy
             WHERE r.reservation.id = :reservationId
               AND r.status = com.hotel.backend.constant.CheckoutReconciliationRequestStatus.PENDING
             ORDER BY r.createdAtUtc ASC, r.id ASC

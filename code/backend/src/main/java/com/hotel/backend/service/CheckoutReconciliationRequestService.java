@@ -128,11 +128,8 @@ public class CheckoutReconciliationRequestService {
             // auto-resolution listener existed, or for a transient listener
             // failure. This only closes requests whose canonical calculation
             // is already MATCHED; it never mutates money or reservation state.
-            Set<Long> reservationIds = new LinkedHashSet<>();
-            requestRepository.findByStatusOrderByCreatedAtUtcAsc(
-                            CheckoutReconciliationRequestStatus.PENDING,
-                            PageRequest.of(0, 100))
-                    .forEach(item -> reservationIds.add(item.getReservation().getId()));
+            Set<Long> reservationIds = new LinkedHashSet<>(
+                    requestRepository.findPendingReservationIds(PageRequest.of(0, 100)));
             reservationIds.forEach(reservationId ->
                     resolvePendingAutomaticallyInternal(
                             reservationId, "ADMIN_EXCEPTION_QUEUE_REFRESH", admin));
@@ -310,7 +307,7 @@ public class CheckoutReconciliationRequestService {
             entity.setResolvedAtUtc(resolvedAt);
             requestRepository.save(entity);
 
-            auditService.record(
+            auditService.recordSystem(
                     reservation,
                     "CHECKOUT_RECONCILIATION_REQUEST",
                     String.valueOf(entity.getId()),

@@ -203,6 +203,21 @@ class CheckoutReconciliationRequestServiceTest {
     }
 
     @Test
+    void refreshLocksOncePerReservationBeforeReadingTheFinalPage() {
+        var page = org.springframework.data.domain.PageRequest.of(0, 20);
+        var status = CheckoutReconciliationRequestStatus.PENDING;
+        when(requestRepository.findPendingReservationIds(any())).thenReturn(List.of(42L, 42L));
+        when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of());
+        when(requestRepository.findByStatusOrderByCreatedAtUtcAsc(status, page))
+                .thenReturn(org.springframework.data.domain.Page.empty());
+        service.list(status, page, admin());
+        var order = org.mockito.Mockito.inOrder(requestRepository);
+        order.verify(requestRepository).findPendingReservationIds(any());
+        order.verify(requestRepository).findPendingByReservationIdForUpdate(42L);
+        order.verify(requestRepository).findByStatusOrderByCreatedAtUtcAsc(status, page);
+    }
+
+    @Test
     void automaticResolutionIsNoOpWhenThereIsNoPendingRequest() {
         when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of());
 
@@ -229,6 +244,7 @@ class CheckoutReconciliationRequestServiceTest {
 
         int resolved = service.resolvePendingAutomatically(42L, "CASH_PAYMENT_SUCCEEDED");
 
+        verify(auditService).recordSystem(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         assertThat(resolved).isEqualTo(1);
         assertThat(pending.getStatus())
                 .isEqualTo(CheckoutReconciliationRequestStatus.RESOLVED_AUTOMATICALLY);
