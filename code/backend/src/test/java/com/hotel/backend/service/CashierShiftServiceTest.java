@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -176,6 +177,8 @@ class CashierShiftServiceTest {
 
         assertEquals(CashierShiftStatus.CLOSED, response.status());
         assertEquals(BigDecimal.valueOf(135_000L), response.expectedCashAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
         assertEquals(901L, response.workShiftSessionId());
     }
 
@@ -449,12 +452,49 @@ class CashierShiftServiceTest {
         var response = service.close(11L, request, staff);
 
         assertEquals(CashierShiftStatus.CLOSED, response.status());
-        assertEquals(BigDecimal.valueOf(620_000L), response.countedCashAmount());
-        assertEquals(BigDecimal.ZERO, response.varianceAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
         assertEquals("Kết thúc ca sáng", response.closeNote());
         verify(auditService).recordTargetForUser(
                 eq(staff), eq("CASHIER_SHIFT"), eq("11"),
                 eq(ReservationAuditAction.CASHIER_SHIFT_CLOSED), any(), any());
+    }
+
+    @Test
+    void legacyCounterNeedsEvidenceEvenWhenAmountsMatch() {
+        CashierShift old = openShift();
+        old.setStatus(CashierShiftStatus.CLOSED);
+        old.setExpectedCashAmount(BigDecimal.ZERO);
+        old.setCountedCashAmount(BigDecimal.ZERO);
+        old.setVarianceAmount(BigDecimal.ZERO);
+        when(shiftRepository.findById(11L)).thenReturn(Optional.of(old));
+        var response = service.get(11L, staff);
+        assertEquals(BigDecimal.ZERO, response.expectedCashAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
+        assertEquals(BigDecimal.ZERO, old.getCountedCashAmount());
+    }
+
+    @Test
+    void historicalZeroCountWithEvidenceStaysVisibleInListAndDetail() {
+        CashierShift old = openShift();
+        old.setStatus(CashierShiftStatus.CLOSED);
+        old.setExpectedCashAmount(BigDecimal.ZERO);
+        old.setCountedCashAmount(BigDecimal.ZERO);
+        old.setVarianceAmount(BigDecimal.ZERO);
+        var detail = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("expectedCashAmount", 0).put("countedCashAmount", 0).put("varianceAmount", 0);
+        var evidence = com.hotel.backend.entity.ReservationAuditLog.builder()
+                .targetId("11").detailJson(detail).build();
+        when(shiftRepository.findCloseEvidence(java.util.Set.of("11"))).thenReturn(List.of(evidence));
+        when(shiftRepository.findById(11L)).thenReturn(Optional.of(old));
+        when(shiftRepository.findAllByOpenedById(eq(staff.getId()), any()))
+                .thenReturn(new PageImpl<>(List.of(old)));
+        var page = service.list(org.springframework.data.domain.PageRequest.of(0, 20), staff);
+        assertEquals(BigDecimal.ZERO, page.getContent().get(0).countedCashAmount());
+        assertEquals(BigDecimal.ZERO, service.get(11L, staff).varianceAmount());
+        detail.put("countedCashAmount", 10);
+        assertNull(service.get(11L, staff).countedCashAmount());
     }
 
     private CashierShift openShift() {
@@ -550,7 +590,7 @@ class CashierShiftServiceTest {
     void administratorCanPersonallyPayOutsideDrawer() {
         var admin = User.builder().username("admin").type(UserType.ADMIN).build();
         admin.setId(8L);
-        org.junit.jupiter.api.Assertions.assertNull(service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
+        assertNull(service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
         verify(movementRepository, never()).calculateExpectedCash(any());
     }
 

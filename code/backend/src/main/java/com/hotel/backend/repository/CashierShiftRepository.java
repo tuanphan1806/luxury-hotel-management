@@ -2,6 +2,7 @@ package com.hotel.backend.repository;
 
 import com.hotel.backend.constant.CashierShiftStatus;
 import com.hotel.backend.entity.CashierShift;
+import com.hotel.backend.entity.ReservationAuditLog;
 import com.hotel.backend.entity.User;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
@@ -72,6 +73,14 @@ public interface CashierShiftRepository extends JpaRepository<CashierShift, Long
             Collection<CashierShiftStatus> statuses);
 
     List<CashierShift> findAllByBusinessDate(LocalDate businessDate);
+
+    @Query("""
+            select a from ReservationAuditLog a
+            where a.targetType = 'CASHIER_SHIFT' and a.targetId in :shiftIds
+              and a.action in (com.hotel.backend.constant.ReservationAuditAction.CASHIER_SHIFT_CLOSED,
+                               com.hotel.backend.constant.ReservationAuditAction.CASH_VARIANCE_RECORDED)
+            """)
+    List<ReservationAuditLog> findCloseEvidence(@Param("shiftIds") Collection<String> shiftIds);
 
     @Query("""
             select coalesce(sum(shift.varianceAmount), 0)

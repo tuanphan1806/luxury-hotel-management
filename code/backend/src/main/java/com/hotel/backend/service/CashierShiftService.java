@@ -1,5 +1,6 @@
 package com.hotel.backend.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.hotel.backend.constant.CashMovementDirection;
 import com.hotel.backend.constant.CashMovementSourceType;
 import com.hotel.backend.constant.CashMovementType;
@@ -43,6 +44,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -230,6 +233,7 @@ public class CashierShiftService {
             movementRepository.summarizeByCashierShiftIds(shiftIds)
                     .forEach(summary -> summaries.put(summary.getShiftId(), summary));
         }
+        Set<Long> counted = verifiedCounts(shifts.getContent());
         return shifts.map(shift -> {
             CashMovementRepository.CashShiftMovementSummary summary = summaries.get(shift.getId());
             BigDecimal currentExpected = summary != null
@@ -238,7 +242,7 @@ public class CashierShiftService {
             BigDecimal expected = ACTIVE_STATUSES.contains(shift.getStatus())
                     ? currentExpected
                     : shift.getExpectedCashAmount();
-            return toResponse(shift, false, expected, summary);
+            return toResponse(shift, false, expected, summary, counted.contains(shift.getId()));
         });
     }
 
@@ -376,11 +380,9 @@ public class CashierShiftService {
 
         Instant now = clock.instant();
         shift.setExpectedCashAmount(expected);
-        // A refund can be paid on a later shift than the receipt. Preserve
-        // signed net cash, but never invent a negative physical count.
-        boolean netOutflow = expected.signum() < 0;
-        shift.setCountedCashAmount(netOutflow ? null : expected);
-        shift.setVarianceAmount(netOutflow ? null : BigDecimal.ZERO);
+        // Closing the ledger has no physical count, including when its balance is zero.
+        shift.setCountedCashAmount(null);
+        shift.setVarianceAmount(null);
         shift.setClosedBy(actor);
         shift.setClosedByName(actor != null ? displayName(actor) : "Hệ thống");
         shift.setClosedByRole(actor != null ? actor.getType().name() : "SYSTEM");
@@ -765,22 +767,53 @@ public class CashierShiftService {
         return value == null ? BigDecimal.ZERO : value;
     }
 
+    // Older automatic closes copied the ledger into the count fields. A legacy
+    // physical count (even zero) has its own evidence in the close audit.
+    private Set<Long> verifiedCounts(List<CashierShift> shifts) {
+        Map<String, CashierShift> candidates = new HashMap<>();
+        for (CashierShift shift : shifts) {
+            if (shift.getStatus() == CashierShiftStatus.CLOSED
+                    && shift.getCountedCashAmount() != null && shift.getVarianceAmount() != null) {
+                candidates.put(shift.getId().toString(), shift);
+            }
+        }
+        if (candidates.isEmpty()) return Set.of();
+        Set<Long> counted = new HashSet<>();
+        for (var entry : shiftRepository.findCloseEvidence(candidates.keySet())) {
+            CashierShift shift = candidates.get(entry.getTargetId());
+            JsonNode detail = entry.getDetailJson();
+            if (shift != null && detail != null
+                    && matches(detail.path("expectedCashAmount"), shift.getExpectedCashAmount())
+                    && matches(detail.path("countedCashAmount"), shift.getCountedCashAmount())
+                    && matches(detail.path("varianceAmount"), shift.getVarianceAmount())) {
+                counted.add(shift.getId());
+            }
+        }
+        return counted;
+    }
+
+    private static boolean matches(JsonNode field, BigDecimal amount) {
+        return field.isNumber() && amount != null && field.decimalValue().compareTo(amount) == 0;
+    }
+
     private CashierShiftResponse toResponse(CashierShift shift, boolean includeMovements) {
-        return toResponse(shift, includeMovements, null, null);
+        return toResponse(shift, includeMovements, null);
     }
 
     private CashierShiftResponse toResponse(
             CashierShift shift,
             boolean includeMovements,
             BigDecimal expectedOverride) {
-        return toResponse(shift, includeMovements, expectedOverride, null);
+        return toResponse(shift, includeMovements, expectedOverride, null,
+                verifiedCounts(List.of(shift)).contains(shift.getId()));
     }
 
     private CashierShiftResponse toResponse(
             CashierShift shift,
             boolean includeMovements,
             BigDecimal expectedOverride,
-            CashMovementRepository.CashShiftMovementSummary summary) {
+            CashMovementRepository.CashShiftMovementSummary summary,
+            boolean counted) {
         List<CashMovementResponse> movements = includeMovements
                 ? movementRepository.findAllByCashierShiftIdOrderByOccurredAtUtcAscIdAsc(shift.getId())
                         .stream().map(this::toResponse).toList()
@@ -842,8 +875,8 @@ public class CashierShiftService {
                 shift.getClosedAtUtc(),
                 shift.getOpeningCashAmount(),
                 expected,
-                shift.getCountedCashAmount(),
-                shift.getVarianceAmount(),
+                counted ? shift.getCountedCashAmount() : null,
+                counted ? shift.getVarianceAmount() : null,
                 shift.getNote(),
                 shift.getCloseNote(),
                 includeMovements

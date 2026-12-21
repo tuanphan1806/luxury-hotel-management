@@ -83,6 +83,83 @@ class WorkSchedulePostgresMigrationIT {
         return db.queryForObject("SELECT count(*) FROM " + sql, Integer.class);
     }
 
+
+    @Autowired com.hotel.backend.service.MoneyReportService money;
+    @Autowired com.hotel.backend.service.ReservationAuditService audit;
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void historicalCountsAndOverlappingShiftWindowsAreIndependent() {
+        // Reporting-only fixtures. One automatic zero, one evidenced physical zero.
+        db.execute("""
+                INSERT INTO users(id,username,email,email_verified,full_name,type,status)
+                SELECT i,'report'||i,'report'||i||'@example.invalid',true,'Report QA',
+                       CASE WHEN i=90603 THEN 'ADMIN' ELSE 'STAFF' END,'ACTIVE'
+                FROM generate_series(90601,90603) i;
+                INSERT INTO cashier_shifts(id,shift_code,business_date,status,opened_by,opened_by_name,
+                    opened_by_role,opened_at_utc,closed_at_utc,opening_cash_amount,expected_cash_amount,
+                    counted_cash_amount,variance_amount)
+                VALUES (90601,'QA90601','2026-06-01','CLOSED',90601,'Night','STAFF',
+                        '2026-06-01 22:00+07','2026-06-02 06:00+07',0,0,0,0),
+                       (90602,'QA90602','2026-06-01','CLOSED',90602,'Short','STAFF',
+                        '2026-06-01 23:00+07','2026-06-02 00:00+07',0,0,0,0);
+                INSERT INTO customer_profiles(id,full_name,source,created_at)
+                VALUES (90601,'Report QA','WALK_IN','2026-06-01 09:00');
+                INSERT INTO reservations(id,created_at,check_in,check_out,discount_amount,
+                    late_checkout_fee,reservation_code,status,tax_amount,total_amount,
+                    required_initial_payment,customer_profile_id,cancellation_fee,refundable_amount,
+                    early_checkout_adjustment,checkout_additional_fee,guest_count,pricing_version)
+                VALUES (90601,'2026-06-01 09:00','2026-06-02 20:00','2026-06-03 08:00',0,0,
+                        'RES-CA90601','DRAFT',0,2400000,600000,90601,0,0,0,0,1,'MOTEL_PACKAGE_V2');
+                INSERT INTO payment_transactions(id,amount,expected_amount,received_amount,accepted_amount,
+                    refund_required_amount,currency,provider,status,txn_ref,reservation_id,purpose,paid_at_utc,created_at)
+                SELECT 'PAY-CA-'||n,600000,600000,600000,600000,0,'VND','SEPAY','SUCCESS',
+                       'TXN-CA-'||n,90601,'DEPOSIT',paid::timestamptz,'2026-06-01 09:00'
+                FROM (VALUES (1,'2026-06-01 22:00+07'), (2,'2026-06-01 23:30+07'),
+                             (3,'2026-06-02 00:00+07'), (4,'2026-06-02 06:00+07')) v(n,paid);
+                INSERT INTO payment_refunds(id,payment_transaction_id,source_type,source_key,
+                    provider,channel,status,amount,requested_amount,request_id,refund_code,completed_at_utc,created_at)
+                VALUES ('REF-CA-1','PAY-CA-1','LEGACY','CA-1','SEPAY','MANUAL_BANK_TRANSFER',
+                        'SUCCEEDED',100000,100000,'REQ-CA-1','RF-CA-1','2026-06-01 23:35+07','2026-06-01 22:30'),
+                       ('REF-CA-2','PAY-CA-2','LEGACY','CA-2','SEPAY','MANUAL_BANK_TRANSFER',
+                        'SUCCEEDED',550000,550000,'REQ-CA-2','RF-CA-2','2026-06-01 23:40+07','2026-06-01 23:31')
+                """);
+        var admin = users.findById(90603L).orElseThrow();
+        var action = com.hotel.backend.constant.ReservationAuditAction.CASHIER_SHIFT_CLOSED;
+        audit.recordTargetForUser(admin, "CASHIER_SHIFT", "90601", action, "Automatic",
+                java.util.Map.of("trackingMode", "AUTOMATIC", "cashNetAmount", 0));
+        audit.recordTargetForUser(admin, "CASHIER_SHIFT", "90602", action, "Counted",
+                java.util.Map.of("expectedCashAmount", 0, "countedCashAmount", 0, "varianceAmount", 0));
+        var list = drawers.list(org.springframework.data.domain.PageRequest.of(0, 50), admin);
+        for (long id : new long[]{90601, 90602}) {
+            var detail = drawers.get(id, admin);
+            var listed = list.stream().filter(row -> row.id() == id).findFirst().orElseThrow();
+            assertEquals(detail.countedCashAmount(), listed.countedCashAmount());
+            assertEquals(detail.varianceAmount(), listed.varianceAmount());
+            assertEquals(0, detail.netAmount().compareTo(listed.netAmount()));
+            assertEquals(0, detail.expectedCashAmount().signum());
+            assertEquals(0, detail.movementCount());
+            assertEquals(650000L, detail.transferRefundAmount().longValueExact());
+            if (id == 90601) {
+                assertNull(detail.countedCashAmount());
+                assertNull(detail.varianceAmount());
+                assertEquals(1150000L, detail.netAmount().longValueExact());
+            } else {
+                assertEquals(0, detail.countedCashAmount().signum());
+                assertEquals(0, detail.varianceAmount().signum());
+                assertEquals(-50000L, detail.netAmount().longValueExact());
+            }
+        }
+        var date = java.time.LocalDate.of(2026, 6, 1);
+        var report = money.report(date, date.plusDays(1), "day");
+        assertEquals(550000L, report.periods().get(0).amounts().netRevenue().longValueExact());
+        assertEquals(1200000L, report.periods().get(1).amounts().netRevenue().longValueExact());
+        assertEquals(4, report.totals().paymentCount());
+        assertEquals(2, report.totals().refundCount());
+        assertEquals(1750000L, report.totals().netRevenue().longValueExact());
+        assertEquals(2, count("cashier_shifts WHERE id IN (90601,90602) AND counted_cash_amount = 0 AND variance_amount = 0"));
+    }
+
     @Test
     @org.junit.jupiter.api.Order(Integer.MAX_VALUE)
     void aRefundOnlyShiftClosesOnceWithSignedNetAndNoFictitiousCount() {
@@ -246,7 +323,7 @@ class WorkSchedulePostgresMigrationIT {
         String linked = "cashier_shifts d JOIN work_shift_sessions w ON w.id=d.work_shift_session_id WHERE d.id=";
         String open = "90501 AND d.status='OPEN' AND w.status='ACTIVE' AND w.actual_check_out_utc IS NULL";
         String closed = " AND d.status='CLOSED' AND w.status='AUTO_CLOSED'"
-                + " AND d.counted_cash_amount=d.expected_cash_amount AND d.variance_amount=0";
+                + " AND d.counted_cash_amount IS NULL AND d.variance_amount IS NULL";
         assertEquals(1, count(linked + open));
         assertEquals(1, count(linked + "90502" + closed + " AND d.expected_cash_amount=0"));
         assertEquals(1, count("payment_refunds WHERE id='nt-90502' AND status='REQUESTED' AND cash_claim_user_id IS NULL AND payout_started_at IS NULL"));
