@@ -2596,6 +2596,97 @@ class ReservationScenarioIntegrationTest {
         assertNull(r.getNoPayoutVerifiedAt());
     }
 
+    @Autowired BusinessDayCloseRepository reviewedDays;
+    @Autowired com.hotel.backend.service.BusinessDayLockService dateLock;
+    @Autowired FinancialJournalLineRepository reviewedLines;
+    @Autowired CashierShiftRepository reviewedDrawers;
+    @Autowired com.fasterxml.jackson.databind.ObjectMapper reviewedJson;
+
+    @Test
+    void originalBankDayCanCloseOnlyAfterTheObservationIsAllocatedAndStaysClosed() {
+        var admin = userRepository.save(admin());
+        var r = cancelledAdvance(false);
+        var businessDays = new com.hotel.backend.service.BusinessDayCloseService(reviewedDays,dateLock,entries,
+                reviewedLines,reviewedDrawers,paymentProviderEventRepository,paymentTransactionRepository,
+                paymentRefundRepository,reservationInvoiceRepository,audit,reviewedJson,"2020-01-01");
+        var debit = outgoingFor(r);
+        var prior = Instant.now().minusSeconds(86400);
+        debit.setProviderOccurredAtUtc(prior);
+        debit.setStatus(PaymentProviderEventStatus.IGNORED);
+        var day = journal.postUnmatchedProviderMovement(debit).getBusinessDate();
+        var open = businessDays.preview(day,admin);
+        assertFalse(open.closeAllowed());
+        assertTrue(open.blockers().contains("PENDING_CANCELLATION_MOVEMENTS:1"));
+        assertEquals(0,open.refundCompletedAmount().signum());
+        assertEquals(50000L,open.unreconciledFundsBalance().abs().longValueExact());
+        var request = new com.hotel.backend.dto.request.CloseBusinessDayRequest("Test original bank date");
+        assertThrows(AppException.class,()->businessDays.close(day,request,admin));
+        debit.setStatus(PaymentProviderEventStatus.PROCESSED);
+        r.setCompletionProviderEvent(debit);
+        r.setStatus(RefundStatus.SUCCEEDED);
+        r.setActualRefundAmount(r.getAmount());
+        r.setCompletedAtUtc(Instant.now());
+        var entry = journal.postRefund(r);
+        assertEquals(day,entry.getBusinessDate());
+        assertTrue(entry.getPostedAtUtc().isAfter(prior));
+        var done = businessDays.preview(day,admin);
+        assertTrue(done.closeAllowed(),done.blockers().toString());
+        assertEquals(50000L,done.refundCompletedAmount().longValueExact());
+        assertEquals(0,done.unreconciledFundsBalance().signum());
+        var closed = businessDays.close(day,request,admin);
+        assertTrue(closed.closed());
+        var another = outgoingFor(r);
+        another.setProviderOccurredAtUtc(prior);
+        var late = journal.postUnmatchedProviderMovement(another);
+        assertTrue(late.isLatePosting());
+        assertEquals(day,late.getOriginalBusinessDate());
+        assertNotEquals(day,late.getBusinessDate());
+        var immutable = businessDays.preview(day,admin);
+        assertEquals(closed.totalCredit(),immutable.totalCredit());
+        assertEquals(closed.journalEntryCount(),immutable.journalEntryCount());
+        assertEquals(0,immutable.unreconciledFundsBalance().signum());
+    }
+
+    @Test
+    void existingDeskReceiptIsLinkedButItsPaymentIsNotPostedTwice() {
+        var r = cancelledAdvance(false);
+        var id = r.getId();
+        var admin = userRepository.save(admin());
+        var issued = verifiedBankBegin(id,admin);
+        var paidAt = Instant.now();
+        reportUncertain(r,admin);
+        var open = new ManualRefundFallbackOpenRequest();
+        open.setReason("Đã có chứng từ của lần chuyển đúng người");
+        open.setRefundVersion(r.getVersion());
+        paymentRefundService.openManualFallback(id,open,admin);
+        var receipt = refundReceipt(admin);
+        paymentRefundService.attachManualTransferProof(id,receipt.getId(),admin);
+        var done = new ManualRefundCompleteRequest();
+        done.setRefundVersion(r.getVersion());
+        done.setRecipientId(issued.getRecipientId());
+        done.setRecipientVersion(issued.getRecipientVersion());
+        done.setProofAssetId(receipt.getId());
+        done.setFallbackReason(open.getReason());
+        done.setTransferredAt(LocalDateTime.ofInstant(paidAt,java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
+        paymentRefundService.completeManualTransfer(id,done,admin);
+        assertEquals(1,postedRefunds(id));
+        var reported = outgoingFor(r);
+        reported.setProviderOccurredAtUtc(paidAt);
+        reported.setRefundAttempt(r.getRefundCode()+" TK"+r.getRecipientQrVersion());
+        reported.setMerchantAccountId(bankService.configuredMerchantAccountId());
+        reported.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        paymentProviderEventRepository.saveAndFlush(reported);
+        journal.postUnmatchedProviderMovement(reported);
+        paymentRefundService.reviewDebit(id,conclusion(r,reported,ReviewBankDebitRequest.Finding.BANK_DELAY,traceNumber()),admin);
+        assertEquals(1,postedRefunds(id));
+        assertEquals(RefundCompletionMethod.MANUAL_FALLBACK,r.getCompletionMethod());
+        assertEquals(receipt.getId(),r.getProofAsset().getId());
+        assertEquals(reported.getId(),r.getCompletionProviderEvent().getId());
+        assertEquals(0,paymentRefundService.getManualDetails(id).getDebitReview().pendingAmount());
+        assertNotNull(entries.findBySourceTypeAndSourceIdAndPostingKind(FinancialSourceType.PAYMENT_PROVIDER_EVENT,
+                reported.getId(),FinancialPostingKind.REVERSAL).orElseThrow().getReversalOfEntry());
+    }
+
     @Test
     void observedCancellationDebitClearsOnItsOriginalOpenBusinessDay() {
         var r = cancelledAdvance(false);
