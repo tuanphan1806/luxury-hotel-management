@@ -1447,6 +1447,9 @@ public class PaymentRefundService {
         var response = PaymentRefundResponse.from(refund);
         response.setCancellationReceipt(CancellationPayee.view(refund));
         if (refund.getDebitReviewSequence()!=null) response.setDebitHistory(true);
+        if (refund.cancellationAllocation() && !refund.requiresCashClaim() && refund.getRecipient()!=null &&
+                refund.getStatus()!=RefundStatus.SUCCEEDED && bankEvents.blocksPayout(refund))
+            response.setDebitReviewRequired(true);
         if (refund.getPaymentTransaction() != null && (refund.requiresCashClaim() || PayoutAuthority.required(refund))) {
             response.setReceiptPayerKey(receiptKey(refund));
             response.setReceiptPayer(receiptPayer(refund));

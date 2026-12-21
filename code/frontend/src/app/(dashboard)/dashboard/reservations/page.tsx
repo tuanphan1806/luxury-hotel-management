@@ -3,7 +3,7 @@
 import CashHandover, { type CashInfo } from "@/components/refunds/CashHandover";
 import { CancellationRecipient } from "@/components/refunds/CancellationRecipient";
 import { DebitReview } from "@/components/refunds/DebitReview";
-import { keepReviewOpen, type BankDebitReview } from "@/lib/debit-review";
+import { keepReviewOpen, reviewOnTicket, type BankDebitReview } from "@/lib/debit-review";
 import { cancellationCheck, type RecipientDraft } from "@/lib/cancellation-payee";
 import { VerifyRecipient, type PayoutInfo } from "@/components/refunds/VerifyRecipient";
 import { browserSession } from '@/lib/browser-storage';
@@ -325,6 +325,7 @@ interface ReservationAuditItem {
 
 interface PendingRefund extends CashInfo {
   debitHistory?: boolean;
+  debitReviewRequired?: boolean;
   payoutReconciliationRequired?: boolean;
   cashClaimedBy?: string;
   originalPayerId?: number;
@@ -4449,8 +4450,7 @@ export default function ReservationsManagement() {
       )}
 
       {recoveryTarget && <CancellationOperationsModal booking={reservations.find(r => r.id === recoveryTarget.id) || recoveryTarget} admin={isAdmin} onClose={() => setRecoveryTarget(null)}
-        bankTickets={new Map(pendingRefunds.filter(r=>r.refundChannel==="MANUAL_BANK_TRANSFER" && (r.debitHistory ||
-          (r.cancellationReceipt && sePayReviewEvents.some(e=>e.cancellationDebit && e.paymentCode===r.refundCode))))
+        bankTickets={new Map(pendingRefunds.filter(reviewOnTicket)
           .map(r=>[r.refundId,()=>{setRecoveryTarget(null);void openManualRefundDetails(r);}]))}
         onChanged={async () => { await Promise.all([loadReservations(), loadPendingRefunds()]); }}/>}
       {cancelTarget && (

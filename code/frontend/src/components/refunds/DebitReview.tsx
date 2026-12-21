@@ -33,7 +33,7 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
   const toggle = useRef<HTMLButtonElement>(null);
   const {history,debits,credits,unclassified,pendingAmount,unallocated,wrongDestination} = review;
   const event = debits.find(e=>e.id===selected);
-  const wrong = history.some(h=>h.reference===event?.reference && h.finding==="WRONG_DESTINATION");
+  const wrong = event?.wrongDestination;
   const paid = ticket.status==="SUCCEEDED";
   const canMatch = event?.eligible && !credits.length && !wrong &&
     (!paid || ticket.completionMethod==="MANUAL_FALLBACK");

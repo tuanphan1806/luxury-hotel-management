@@ -2760,6 +2760,7 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class,()->recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),"Chưa đủ căn cứ"));
         var view = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
         assertTrue(view.wrongDestination());
+        assertTrue(view.debits().get(0).wrongDestination());
         assertNull(r.getActualRefundAmount());
         assertEquals(0,postedRefunds(r.getId()));
     }
@@ -2787,6 +2788,7 @@ class ReservationScenarioIntegrationTest {
         paymentRefundService.reviewDebit(r.getId(),conclusion(r,e,pay,first.evidence()),admin);
         var remaining = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
         assertEquals(0,remaining.pendingAmount());
+        assertFalse(remaining.debits().get(0).wrongDestination());
         assertEquals(50000L,remaining.unallocated());
         assertEquals(extra.getId(),remaining.debits().get(0).id());
         assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),conclusion(r,extra,pay,traceNumber()),admin));
@@ -2872,6 +2874,41 @@ class ReservationScenarioIntegrationTest {
         var report = dayClose.preview(original.getBusinessDate(),admin);
         assertEquals(0,report.unreconciledFundsBalance().signum());
         assertTrue(report.blockers().contains("PENDING_CANCELLATION_MOVEMENTS:2"), report.blockers().toString());
+    }
+
+    @Test
+    void preciseCreditBeforeTheDebitCannotReopenEvenWithinOneSecond() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var debit = observedConflict(r,admin);
+        var nextSecond = debit.getProviderOccurredAtUtc().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(1);
+        var reported = nextSecond.plusMillis(800);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(()->Instant.now().isAfter(reported));
+        debit.setProviderOccurredAtUtc(reported);
+        var credit = returnEvent(r,debit,r.getAmount());
+        credit.setProviderOccurredAtUtc(nextSecond.plusMillis(125));
+        paymentProviderEventRepository.flush();
+        var answer = conclusion(r,debit,ReviewBankDebitRequest.Finding.RETURNED,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),answer,admin));
+        var state = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
+        assertFalse(state.reopenAllowed());
+        assertEquals(r.getAmount().longValue(),state.unallocated());
+        assertFalse(state.credits().get(0).eligible());
+        assertNull(r.getNoPayoutVerifiedAt());
+    }
+
+    @Test
+    void debitKnownToPrecedeTheStartCannotBeClassifiedAsTheCurrentAttempt() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var debit = observedConflict(r,admin);
+        var time = Instant.now().minusSeconds(2).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        r.setPayoutStartedAt(time.plusMillis(800));
+        debit.setProviderOccurredAtUtc(time.plusMillis(125));
+        paymentProviderEventRepository.flush();
+        var answer = conclusion(r,debit,ReviewBankDebitRequest.Finding.NOT_DEBITED,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),answer,admin));
+        assertNull(r.getNoPayoutVerifiedAt());
     }
 
     @Test

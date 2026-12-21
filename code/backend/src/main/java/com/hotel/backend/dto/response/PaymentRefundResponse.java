@@ -71,6 +71,8 @@ public class PaymentRefundResponse {
     private String refundCode;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private Boolean debitHistory;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean debitReviewRequired;
     private Long expectedAmount;
     private String refundTransactionId;
     private String bankReferenceCode;

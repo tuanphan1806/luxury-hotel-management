@@ -1,9 +1,22 @@
 import { describe, it, expect } from "vitest";
-import { debitDecision, singleDebit, keepReviewOpen, type Movement, type BankDebitReview } from "./debit-review";
+import { debitDecision, singleDebit, keepReviewOpen, reviewOnTicket, type Movement, type BankDebitReview } from "./debit-review";
 
 const first: Movement = { id:"one", version:4, amount:500000, eligible:true };
 const other = { ...first, id:"two" };
 describe("cancellation QR review", () => {
+  it("keeps the normal verification path for a later transfer without a bank event", () => {
+    const row = { refundChannel:"MANUAL_BANK_TRANSFER", debitHistory:true, status:"REQUESTED" };
+    expect(reviewOnTicket(row)).toBeFalsy();
+    expect(reviewOnTicket({...row,status:"FAILED"})).toBe(true);
+    expect(reviewOnTicket({...row,debitReviewRequired:true})).toBe(true);
+    expect(reviewOnTicket({...row,refundChannel:"CASH_AT_COUNTER",status:"FAILED"})).toBeFalsy();
+  });
+  it("applies a wrong destination only to the exact movement even for repeated references", () => {
+    const old = {...first,reference:"REF-100",wrongDestination:true};
+    expect(debitDecision(old,"BANK_DELAY","FINAL-402")).toBeNull();
+    expect(debitDecision({...other,reference:old.reference},"BANK_DELAY","FINAL-402")?.eventId).toBe("two");
+    expect(debitDecision(old,"RETURNED","FINAL-403")?.eventId).toBe("one");
+  });
   it("keeps a verified unpaid refund open across refresh until the operator acts", () => {
     const next: BankDebitReview = { snapshot:"v10", reopenAllowed:true, unclassified:false, pendingAmount:500000,
       unallocated:0, debits:[],credits:[],history:[], wrongDestination:false };

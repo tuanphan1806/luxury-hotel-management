@@ -70,10 +70,23 @@ public class CancellationDebitReview {
                     e.getStatus() == PaymentProviderEventStatus.IGNORED) && journal.unallocated(e);
     }
 
+    // A whole-second bank timestamp cannot establish ordering within that second.
+    // When the bank supplies a fraction, preserve it in both display eligibility and posting checks.
+    private static boolean precedes(Instant eventTime, Instant earlier) {
+        return eventTime.getEpochSecond()<earlier.getEpochSecond() ||
+                (eventTime.getNano()!=0 && eventTime.isBefore(earlier));
+    }
+
+    private boolean matchesReturn(PaymentRefund r, PaymentProviderEvent credit, Movements m) {
+        if (!attempt(r).equals(credit.getRefundAttempt()) || !bankRecord(credit) || m.out.size()!=1) return false;
+        var outgoing = m.out.get(0);
+        return current(r,outgoing,m) && !precedes(credit.getProviderOccurredAtUtc(),outgoing.getProviderOccurredAtUtc());
+    }
+
     private boolean current(PaymentRefund r, PaymentProviderEvent e, Movements m) {
         if (r.getPayoutStartedAt() == null || r.getRecipientQrVersion() == null ||
                 r.getBankPayoutUserId() == null || !Objects.equals(r.getAmount(),e.getAmount())
-                || !bankRecord(e) || e.getProviderOccurredAtUtc().getEpochSecond() < r.getPayoutStartedAt().getEpochSecond())
+                || !bankRecord(e) || precedes(e.getProviderOccurredAtUtc(),r.getPayoutStartedAt()))
             return false;
         if (e.getRefundAttempt() != null) return attempt(r).equals(e.getRefundAttempt());
         // For pre-upgrade observations there is no signed revision in storage.
@@ -81,10 +94,10 @@ public class CancellationDebitReview {
         return m.out.size()==1 && m.history.stream().noneMatch(d -> "REOPEN".equals(d.getFinding()));
     }
 
-    private BankDebitReview.Movement line(PaymentProviderEvent e, boolean eligible) {
+    private BankDebitReview.Movement line(PaymentProviderEvent e, boolean eligible, boolean wrongDestination) {
         return new BankDebitReview.Movement(e.getId(),e.getVersion(),e.getBankReferenceCode(),
                 e.getAmount(),e.getProviderOccurredAtUtc(),e.getReceivedAtUtc(),e.getRefundAttempt(),
-                eligible,e.getRefundAttempt()==null);
+                eligible,e.getRefundAttempt()==null,wrongDestination);
     }
 
     BankDebitReview view(PaymentRefund r, boolean admin) {
@@ -104,17 +117,15 @@ public class CancellationDebitReview {
         boolean reopen = !pending && r.getStatus()==RefundStatus.FAILED && r.getNoPayoutVerifiedAt()!=null
                 && !r.isPayoutReconciliationRequired() && !r.isVoidedByRestoration();
         long out = m.out.stream().mapToLong(e -> Objects.requireNonNullElse(e.getAmount(),0L)).sum();
-        long in = m.in.stream().filter(c -> attempt(r).equals(c.getRefundAttempt()) && bankRecord(c) &&
-                m.out.stream().anyMatch(e -> current(r,e,m) &&
-                        c.getProviderOccurredAtUtc().getEpochSecond()>=e.getProviderOccurredAtUtc().getEpochSecond()))
+        long in = m.in.stream().filter(c -> matchesReturn(r,c,m))
                 .mapToLong(e -> Objects.requireNonNullElse(e.getAmount(),0L)).sum();
         var evidence = r.getPayoutEvidence();
         var captured = evidence==null ? null : evidence.cancellation();
         return new BankDebitReview(m.snapshot, captured==null ? null : captured.holder(),
                 captured==null ? null : evidence.receiver(), captured==null ? null : evidence.mandate(),
                 captured==null ? null : captured.uncertainAt(),wrong,reopen,pending,r.disbursedAmount()>0 ? 0 : r.getAmount(),
-                out-in, m.out.stream().map(e -> line(e,current(r,e,m))).toList(),
-                m.in.stream().map(e -> line(e,bankRecord(e) && attempt(r).equals(e.getRefundAttempt()))).toList(),
+                out-in, m.out.stream().map(e -> line(e,current(r,e,m),wrong(m.history,e.getId()))).toList(),
+                m.in.stream().map(e -> line(e,matchesReturn(r,e,m),false)).toList(),
                 history);
     }
 
@@ -192,8 +203,7 @@ public class CancellationDebitReview {
 
     private void requireCredits(PaymentRefund r, PaymentProviderEvent out, Movements m) {
         if (m.in.isEmpty() || m.out.size()!=1 ||
-                m.in.stream().anyMatch(c -> !bankRecord(c) || !attempt(r).equals(c.getRefundAttempt()) ||
-                        c.getProviderOccurredAtUtc().getEpochSecond()<out.getProviderOccurredAtUtc().getEpochSecond()) ||
+                m.in.stream().anyMatch(c -> !matchesReturn(r,c,m)) ||
                 m.in.stream().mapToLong(PaymentProviderEvent::getAmount).reduce(0L,Math::addExact)!=out.getAmount())
             throw invalid("Tiền về chưa đủ hoặc chưa khớp đúng lần chi. Giữ chờ đối soát.");
     }
