@@ -39,11 +39,13 @@ test('REG14 · verify unpaid and release a disabled owner without erasing the or
    expectedCashAmount:0,cashIncomeAmount:0,cashRefundAmount:0});
  await next.close();
  expect(await s.read(newShift)).toMatchObject({status:'CLOSED',expectedCashAmount:0,
+   countedCashAmount:null,varianceAmount:null,
    cashIncomeAmount:0,cashRefundAmount:0});
- expect(sql('SELECT expected_cash_amount,counted_cash_amount IS NULL,variance_amount IS NULL FROM cashier_shifts WHERE id='+next.close.shiftId)).toBe('0|f|f');
+ expect(sql('SELECT expected_cash_amount,counted_cash_amount IS NULL,variance_amount IS NULL FROM cashier_shifts WHERE id='+next.close.shiftId)).toBe('0|t|t');
  const detail=await s.read<Record<string,number>>(newShift);
  expect((await list()).find(row=>row.id===next.close.shiftId)).toMatchObject({
    status:'CLOSED',expectedCashAmount:0,cashIncomeAmount:0,cashRefundAmount:0,
+   countedCashAmount:null,varianceAmount:null,
    transferIncomeAmount:detail.transferIncomeAmount,transferRefundAmount:detail.transferRefundAmount,
    totalIncomeAmount:detail.totalIncomeAmount,totalRefundAmount:detail.totalRefundAmount,netAmount:detail.netAmount});
  expect(await s.close()).toMatchObject({grossPaidAmount:s.paid,completedRefundAmount:37000,netPaidAmount:s.paid-37000});
