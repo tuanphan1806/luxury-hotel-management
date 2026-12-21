@@ -55,6 +55,11 @@ interface CurrentUserProfile {
   type?: string;
 }
 
+interface DepositRecovery {
+  state: "NO_STOCK" | "EXPIRED" | "RESUME" | "RETRY" | "RECEIVED" | "CHECK";
+  transactionId?: string;
+}
+
 interface PendingReservationSession {
   id: number;
   reservationCode: string;
@@ -238,6 +243,13 @@ function BookingFormContent() {
   const [agree, setAgree] = useState(false);
   const [paymentPlan, setPaymentPlan] = useState<"DEPOSIT_50" | "PREPAY_100">("DEPOSIT_50");
   const [paymentError, setPaymentError] = useState("");
+  const [recovery, setRecovery] = useState<DepositRecovery>();
+  const recoveryRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!recovery) return;
+    recoveryRef.current?.focus({ preventScroll: true });
+    recoveryRef.current?.scrollIntoView({ block: "center" });
+  }, [recovery]);
   const [pendingReservation, setPendingReservation] = useState<PendingReservationSession | null>(null);
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
 
@@ -640,6 +652,23 @@ function BookingFormContent() {
     return "";
   };
 
+  const checkDeposit = async (reservation: PendingReservationSession) => {
+    setIsSubmitting(true);
+    setPaymentError("");
+    try {
+      const client = reservation.guest ? publicApiClient : apiClient;
+      const { data } = await client.get(`/api/reservations/${reservation.id}?depositRecovery=true`, {
+        headers: reservation.guest ? { "X-Guest-Token": reservation.guestToken } : {},
+      });
+      const result = data?.data ?? data;
+      setRecovery(result?.state ? result : { state: "CHECK" });
+    } catch {
+      setRecovery({ state: "CHECK" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleRequestBooking = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     if (!agree) {
@@ -717,12 +746,12 @@ function BookingFormContent() {
     setIsConfirmationOpen(false);
     setIsSubmitting(true);
     let reservationCreateScope: string | null = null;
+    let reservation = pendingReservation;
     try {
       // Tạo PAYMENT_PENDING trước; backend chỉ khóa tồn phòng ở bước
       // /payments/create, ngay khi mã QR thực sự được phát hành.
       const checkInDateTime = toBackendLocalDateTime(bookingData.checkInDate);
       const checkOutDateTime = toBackendLocalDateTime(bookingData.checkOutDate);
-      let reservation = pendingReservation;
       if (!reservation) {
         const reservationClient = isGuestBooking ? publicApiClient : apiClient;
         if (pricingQuoteMode !== "v2" || !pricingQuote) {
@@ -824,8 +853,15 @@ function BookingFormContent() {
         window.location.assign(paymentResultUrl);
       }
     } catch (error: unknown) {
-      console.error("Booking error:", error);
       const errorCode = getApiErrorCode(error);
+      if (reservation) {
+        await checkDeposit(reservation);
+        return;
+      }
+      if (errorCode === 5011) {
+        setRecovery({ state: "NO_STOCK" });
+        return;
+      }
       if (
         !pendingReservation
         && (errorCode === 5082 || errorCode === 5083)
@@ -1303,14 +1339,6 @@ function BookingFormContent() {
                   {paymentError}
                 </p>
               )}
-              {pendingReservation && (
-                <p className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs font-medium leading-5 text-sky-900">
-                  {localize(
-                    `Phiên ${pendingReservation.reservationCode} đã được tạo. Thử lại thanh toán sẽ dùng đúng phiên này, không tạo trùng đơn.`,
-                    `Reservation ${pendingReservation.reservationCode} was created. Retrying payment reuses this reservation and will not create a duplicate.`
-                  )}
-                </p>
-              )}
             </div>
             </div>
 
@@ -1554,22 +1582,51 @@ function BookingFormContent() {
               </div>
             </div>
 
-            <button 
-              type="button"
-              onClick={handleRequestBooking}
-              disabled={isBookingActionDisabled}
-              className="mt-2 w-full rounded-lg bg-[#80632F] py-3 text-sm font-bold uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-[#735630] disabled:cursor-wait disabled:opacity-60"
-            >
-              {pricingQuoteMode === "checking" && !pendingReservation
-                ? localize("Đang kiểm tra giá...", "Checking price...")
-                : isSubmitting
-                  ? localize("Đang xử lý...", "Processing...")
-                  : localize("Đặt phòng", "Book now")}
-            </button>
-
-            <p className="text-center text-[10px] text-text-light font-medium">
-              {localize("Thanh toán thành công sẽ tạo đơn DRAFT; đơn chỉ được CONFIRMED sau khi khách sạn xác nhận.", "A successful payment creates a DRAFT reservation; it becomes CONFIRMED only after hotel approval.")}
-            </p>
+            {recovery && (
+              <div ref={recoveryRef} tabIndex={-1} role="alert" className="scroll-mt-24 space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm leading-6 text-slate-900">
+                {pendingReservation && <strong className="block">{pendingReservation.reservationCode}</strong>}
+                {recovery.state === "NO_STOCK" ? localize(
+                  "Hạng phòng đã hết chỗ trong thời gian bạn chọn. Đơn chưa giữ phòng và chưa ghi nhận tiền. Hãy chọn ngày hoặc hạng khác.",
+                  "This room type is sold out for your dates. No room is held and no payment is recorded. Choose other dates or another room type.",
+                ) : recovery.state === "EXPIRED" ? localize(
+                  "Phiên giữ phòng đã hết hiệu lực. Không chuyển tiền theo mã cũ. Nếu đã chuyển, hãy kiểm tra lại đơn hoặc liên hệ lễ tân.",
+                  "The hold expired. Do not pay the old QR. If you transferred money, check the booking or contact reception.",
+                ) : recovery.state === "RECEIVED" ? localize(
+                  "Đã ghi nhận tiền. Vui lòng theo dõi trạng thái đơn và khoản hoàn nếu có. Không thanh toán thêm.",
+                  "Payment received. Track the booking and any refund. Do not pay again.",
+                ) : recovery.state === "RESUME" ? localize(
+                  "Đơn vẫn đang giữ phòng. Mở lại mã QR hiện có để kiểm tra trạng thái. Nếu đã chuyển tiền, không chuyển lại.",
+                  "Your room is still held. Open the existing QR to check the status. Do not send another transfer.",
+                ) : recovery.state === "RETRY" ? localize(
+                  "Chưa tạo được mã QR. Đơn chưa giữ phòng, chưa có lệnh thu và chưa ghi nhận tiền. Bạn có thể tạo mã cho chính đơn này.",
+                  "The QR could not be created. No hold, payment request or receipt was recorded. You can request a QR for this booking.",
+                ) : localize(
+                  "Chưa xác định được kết quả. Kiểm tra lại chính đơn này hoặc liên hệ lễ tân. Không chuyển tiền thêm.",
+                  "Result unknown. Check this booking or contact reception. Do not transfer again.",
+                )}
+                {(recovery.state === "NO_STOCK" || recovery.state === "EXPIRED") &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href="/rooms">{localize("Đổi ngày hoặc hạng phòng", "Change dates or room type")}</Link>}
+                {recovery.state === "RESUME" && recovery.transactionId &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href={`/booking/payment-result?transactionId=${encodeURIComponent(recovery.transactionId)}`}>{localize("Mở lại mã QR", "Open existing QR")}</Link>}
+                {pendingReservation && recovery.state === "RECEIVED" &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href={pendingReservation.guest ? "/booking/lookup" : "/my-bookings"}>{localize("Theo dõi đơn", "View booking")}</Link>}
+                {pendingReservation && ["CHECK", "EXPIRED", "RESUME"].includes(recovery.state) &&
+                  <button type="button" disabled={isSubmitting} onClick={() => void checkDeposit(pendingReservation)}
+                    className="block min-h-11 font-bold underline">{localize("Kiểm tra trạng thái đơn", "Check booking status")}</button>}
+              </div>
+            )}
+            {(!recovery || recovery.state === "RETRY") && <>
+              <button type="button" onClick={handleRequestBooking} disabled={isBookingActionDisabled}
+                className="mt-2 min-h-11 w-full rounded-lg bg-[#80632F] py-3 text-sm font-bold uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-[#735630] disabled:cursor-wait disabled:opacity-60">
+                {pricingQuoteMode === "checking" && !pendingReservation
+                  ? localize("Đang kiểm tra giá...", "Checking price...")
+                  : isSubmitting ? localize("Đang xử lý...", "Processing...")
+                  : recovery ? localize("Tạo lại mã QR", "Retry QR creation") : localize("Đặt phòng", "Book now")}
+              </button>
+              <p className="text-center text-xs text-text-light">
+                {localize("Sau khi nhận tiền, khách sạn sẽ kiểm tra và xác nhận đơn.", "The hotel will review and confirm your booking after payment.")}
+              </p>
+            </>}
           </div>
 
         </div>

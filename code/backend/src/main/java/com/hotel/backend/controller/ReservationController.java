@@ -1,5 +1,7 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.response.DepositRecovery;
+import com.hotel.backend.entity.User;
 import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
@@ -243,6 +245,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     // ── Customer/Staff: xem chi tiết đặt phòng ───────────────────────────────
     @Operation(summary = "Get detail Reservation", description = "API retrieve reservation detail by id")
+    @GetMapping(value = "/{id}", params = "depositRecovery")
+    public ApiResponse<DepositRecovery> depositRecovery(
+            @PathVariable Long id,
+            @RequestHeader(value = "X-Guest-Token", required = false) String guestToken,
+            @AuthenticationPrincipal User currentUser) {
+        return ApiResponse.success(reservationService.depositRecovery(id, currentUser, guestToken));
+    }
+
     @GetMapping("/{id}")
     // @PreAuthorize("hasAuthority('reservation:read')")
     public ApiResponse<ReservationResponse> getReservation(

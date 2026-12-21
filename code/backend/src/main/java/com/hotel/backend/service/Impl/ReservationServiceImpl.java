@@ -1147,6 +1147,52 @@ public class ReservationServiceImpl implements ReservationService {
     }
 
     @Override
+    @Transactional
+    public DepositRecovery depositRecovery(Long reservationId, User currentUser, String guestToken) {
+        // Serialize with QR issuance. A public availability count alone cannot tell
+        // whether this booking is the one currently holding the last room.
+        var booking = reservationRepository.findByIdForUpdate(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        ensureCanAccessReservation(currentUser, booking, guestToken);
+        var payments = paymentTransactionRepository.findByReservationId(reservationId);
+        if (payments.stream().anyMatch(t -> (t.getReceivedAmount() != null && t.getReceivedAmount() > 0)
+                || (t.getAcceptedAmount() != null && t.getAcceptedAmount() > 0)
+                || t.getStatus() == PaymentStatus.SUCCESS || t.getStatus() == PaymentStatus.REFUND_PENDING
+                || t.getStatus() == PaymentStatus.REFUNDED)) {
+            return DepositRecovery.of(DepositRecovery.State.RECEIVED);
+        }
+        var now = LocalDateTime.now();
+        var holds = roomHoldRepository.findByReservationId(reservationId);
+        if (booking.getStatus() != ReservationStatus.PAYMENT_PENDING) {
+            return DepositRecovery.of(booking.getStatus() == ReservationStatus.CANCELLED
+                    ? DepositRecovery.State.EXPIRED : DepositRecovery.State.CHECK);
+        }
+        var lines = reservationRoomTypeRepository.findDetailsByReservationId(reservationId);
+        if (lines.isEmpty()) return DepositRecovery.of(DepositRecovery.State.CHECK);
+        if (!payments.isEmpty() || !holds.isEmpty()) {
+            if (payments.size() != 1 || holds.size() != lines.size()) {
+                return DepositRecovery.of(DepositRecovery.State.CHECK);
+            }
+            var qr = payments.get(0);
+            if (qr.getPurpose() != PaymentPurpose.DEPOSIT || qr.getProvider() != PaymentProvider.SEPAY) {
+                return DepositRecovery.of(DepositRecovery.State.CHECK);
+            }
+            if (qr.getStatus() == PaymentStatus.CANCELLED || !qr.hasLiveExpiry()
+                    || holds.stream().anyMatch(h -> h.getStatus() != HoldStatus.ACTIVE
+                            || !h.getExpiresAt().isAfter(now))) {
+                return DepositRecovery.of(DepositRecovery.State.EXPIRED);
+            }
+            return qr.getStatus() == PaymentStatus.PENDING
+                    ? new DepositRecovery(DepositRecovery.State.RESUME, qr.getId())
+                    : DepositRecovery.of(DepositRecovery.State.CHECK);
+        }
+        if (!booking.getCheckIn().isAfter(now)) return DepositRecovery.of(DepositRecovery.State.EXPIRED);
+        boolean available = lines.stream().allMatch(line -> hasAvailability(
+                line.getRoomType(), line.getQuantity(), booking.getCheckIn(), availabilityEnd(booking), reservationId));
+        return DepositRecovery.of(available ? DepositRecovery.State.RETRY : DepositRecovery.State.NO_STOCK);
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public ReservationResponse lookupGuestReservation(String guestToken) {
         if (!hasText(guestToken)) {

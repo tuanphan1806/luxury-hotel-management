@@ -13,6 +13,7 @@ import com.hotel.backend.repository.*;
 import com.hotel.backend.scheduled.RoomHoldExpiryScheduler;
 import com.hotel.backend.service.PaymentRefundService;
 import com.hotel.backend.service.PaymentService;
+import com.hotel.backend.dto.response.DepositRecovery;
 import com.hotel.backend.service.RefundRecipientService;
 import com.hotel.backend.service.ReservationService;
 import com.hotel.backend.service.CheckoutProjectionPort;
@@ -352,6 +353,31 @@ class ReservationScenarioIntegrationTest {
         assertEquals(HoldStatus.ACTIVE, holdOf(first.getId()).getStatus());
         assertThrows(RuntimeException.class, () -> reservationService.activatePaymentHolds(
                 second.getId(), LocalDateTime.now().plusMinutes(5)));
+    }
+
+    @Test
+    void depositRecoveryDistinguishesOwnerOfLastRoomFromUnpaidBookingWithoutHold() {
+        var type = roomType(2);
+        room(type);
+        var start = LocalDateTime.now().plusDays(1);
+        var owner = customer();
+        var other = customer();
+        var first = reservationService.createReservation(owner, onlineRequest(type, 1, 1, start, start.plusHours(2)));
+        var second = reservationService.createReservation(other, onlineRequest(type, 1, 1, start, start.plusHours(2)));
+        assertEquals(DepositRecovery.State.RETRY, reservationService.depositRecovery(second.getId(), other, null).state());
+        var request = new PaymentRequest();
+        request.setBookingId(first.getId());
+        request.setProvider(PaymentProvider.SEPAY);
+        request.setPurpose(PaymentPurpose.DEPOSIT);
+        var qr = paymentService.createPayment(request, new org.springframework.mock.web.MockHttpServletRequest(), owner, null);
+        reloadPersistenceContext();
+        assertEquals(new DepositRecovery(DepositRecovery.State.RESUME, qr.getTransactionId()),
+                reservationService.depositRecovery(first.getId(), owner, null));
+        assertEquals(DepositRecovery.State.NO_STOCK, reservationService.depositRecovery(second.getId(), other, null).state());
+        assertNull(holdOfOrNull(second.getId()));
+        assertTrue(paymentTransactionRepository.findByReservationId(second.getId()).isEmpty());
+        assertThrows(com.hotel.backend.exception.AppException.class,
+                () -> reservationService.depositRecovery(first.getId(), other, null));
     }
 
     @Test
