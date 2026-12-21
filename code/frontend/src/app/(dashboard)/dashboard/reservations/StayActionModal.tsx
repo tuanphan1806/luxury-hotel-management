@@ -117,7 +117,7 @@ export default function StayActionModal({ stay, mode, onClose, onComplete }: Pro
             <p>{t("Gia hạn không tự thu tiền hay trả phòng.", "No payment or checkout will be made.")}</p>
           </div>}
         </> : <>
-          <p>{t("Đơn sẽ bị hủy và phòng được giải phóng. Khách được thông báo lý do.", "The booking will be cancelled, the rooms released and the guest notified.")}</p>
+          <p>{t("Đơn sẽ bị hủy và phòng được giải phóng. Hệ thống sẽ gửi thông báo cho khách.", "The booking will be cancelled, the rooms released and the guest notified.")}</p>
           {needsChannel && <label className="block font-semibold">{t("Kênh hoàn", "Refund method")} · {formatVND(stay.paidAmount ?? 0)}
             <select className="mt-1 min-h-11 w-full rounded-lg border px-3" disabled={busy || unknown} value={channel} onChange={e => setChannel(e.target.value)}>
               <option value="">{t("Chọn kênh hoàn", "Select method")}</option>

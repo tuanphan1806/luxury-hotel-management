@@ -1609,7 +1609,9 @@ function BookingFormContent() {
                 {recovery.state === "RESUME" && recovery.transactionId &&
                   <Link className="flex min-h-11 items-center font-bold underline" href={`/booking/payment-result?transactionId=${encodeURIComponent(recovery.transactionId)}`}>{localize("Mở lại mã QR", "Open existing QR")}</Link>}
                 {pendingReservation && recovery.state === "RECEIVED" &&
-                  <Link className="flex min-h-11 items-center font-bold underline" href={pendingReservation.guest ? "/booking/lookup" : "/my-bookings"}>{localize("Theo dõi đơn", "View booking")}</Link>}
+                  <Link className="flex min-h-11 items-center font-bold underline" href={pendingReservation.guest && pendingReservation.guestToken
+                    ? `/booking/lookup#token=${encodeURIComponent(pendingReservation.guestToken)}`
+                    : "/my-bookings"}>{localize("Theo dõi đơn", "View booking")}</Link>}
                 {pendingReservation && ["CHECK", "EXPIRED", "RESUME"].includes(recovery.state) &&
                   <button type="button" disabled={isSubmitting} onClick={() => void checkDeposit(pendingReservation)}
                     className="block min-h-11 font-bold underline">{localize("Kiểm tra trạng thái đơn", "Check booking status")}</button>}
