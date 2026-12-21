@@ -110,11 +110,11 @@ export default function StayActionModal({ stay, mode, onClose, onComplete }: Pro
               [t("Tổng cũ", "Previous total"), quote.oldTotal],
               [t("Chênh lệch tiền ở", "Stay adjustment"), quote.pricingDelta],
               [t("Chênh lệch dịch vụ", "Service adjustment"), quote.serviceDelta],
-              [t("Tổng mới", "New total"), quote.newTotal],
+              [t("Tổng theo giờ trả mới", "Total at new checkout time"), quote.newTotal],
               [t("Đã thanh toán", "Paid"), quote.paid],
-              [t("Còn thanh toán", "Balance due"), quote.remaining],
+              [t("Còn dự kiến nếu ở đến giờ mới", "Estimated balance at new checkout"), quote.remaining],
             ].map(([name, amount]) => <p key={name} className="flex justify-between gap-2"><span>{name}</span><strong>{formatVND(Number(amount))}</strong></p>)}
-            <p>{t("Gia hạn không tự thu tiền hay trả phòng.", "No payment or checkout will be made.")}</p>
+            <p>{t("Gia hạn không tự thu tiền hay trả phòng. Khi trả phòng, hệ thống tính lại theo thời gian ở thực tế.", "No payment or checkout will be made. The final charge is calculated at checkout using the actual stay.")}</p>
           </div>}
         </> : <>
           <p>{t("Đơn sẽ bị hủy và phòng được giải phóng. Hệ thống sẽ gửi thông báo cho khách.", "The booking will be cancelled, the rooms released and the guest notified.")}</p>

@@ -33,6 +33,7 @@ interface ReconciliationRequest {
   reservationId: number;
   reservationCode: string;
   status: "PENDING" | "APPROVED" | "REJECTED" | "RESOLVED_AUTOMATICALLY" | "CANCELLED";
+  correctionDetail?: { paymentProviderEventId?: string; paymentTransactionId?: string } | null;
   mismatchSnapshot: ReconciliationSnapshot;
   reasonCode: string;
   reasonNote: string;
@@ -63,6 +64,7 @@ export default function ReconciliationRequestsPage() {
   const { localize } = useLanguage();
   const { role, isAdmin } = useDashboardRole();
   const [requests, setRequests] = useState<PageResult<ReconciliationRequest> | null>(null);
+  const [outcome, setOutcome] = useState("");
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -108,7 +110,14 @@ export default function ReconciliationRequestsPage() {
       const response = await apiClient.get(
         `/api/admin/checkout-reconciliation-requests?status=PENDING&page=${page}&size=20`,
       );
-      setRequests(unwrap<PageResult<ReconciliationRequest>>(response));
+      const result = unwrap<PageResult<ReconciliationRequest>>(response);
+      // Resolving the last item on a page can shrink the pending queue.
+      if (page > 0 && page >= result.totalPages) {
+        setRequests(null);
+        setPage(Math.max(0, result.totalPages - 1));
+        return;
+      }
+      setRequests(result);
     } catch (requestError: unknown) {
       setRequests(null);
       setError(getApiErrorMessage(requestError, localize("Không thể tải khu vực ngoại lệ đối soát.", "Unable to load reconciliation exceptions.")));
@@ -121,6 +130,7 @@ export default function ReconciliationRequestsPage() {
 
   const openResolution = (request: ReconciliationRequest) => {
     setLinks(null);
+    setOutcome("");
     setSelected(request);
     setResolution({
       decision: "",
@@ -163,16 +173,31 @@ export default function ReconciliationRequestsPage() {
     setLoading(true);
     setResolutionError("");
     try {
-      await apiClient.patch(
+      const response = await apiClient.patch(
         `/api/admin/checkout-reconciliation-requests/${selected.id}/resolve`,
         payload,
         { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } },
       );
+      const saved = unwrap<ReconciliationRequest>(response);
+      const sameLink = recoverPayment && saved.correctionDetail?.paymentProviderEventId === payload.paymentProviderEventId
+        && saved.correctionDetail?.paymentTransactionId === payload.paymentTransactionId;
+      const message = saved.status === "RESOLVED_AUTOMATICALLY"
+        ? localize("Hệ thống đã tự đóng yêu cầu sau khi đối soát khớp.", "The request was closed automatically after reconciliation.")
+        : saved.status === "REJECTED"
+          ? localize("Yêu cầu đã bị từ chối.", "The request was rejected.")
+          : saved.status === "APPROVED"
+            ? sameLink
+              ? localize("Đã liên kết báo có đã chọn với lệnh thu.", "The selected receipt is linked to the payment request.")
+              : localize("Yêu cầu đã được duyệt. Hãy kiểm tra lại chứng từ đã liên kết.", "Already approved. Check which receipt was linked.")
+            : saved.status === "CANCELLED"
+              ? localize("Yêu cầu đã được hủy.", "The request was cancelled.")
+              : localize("Yêu cầu vẫn đang chờ. Hãy kiểm tra lại.", "Still pending. Check the request again.");
+      setOutcome(`${selected.reservationCode} · ${message}`);
       clearIdempotencyKey(scope);
       setSelected(null);
       await loadRequests();
     } catch (requestError: unknown) {
-      setResolutionError(getApiErrorMessage(requestError, localize("Không thể xử lý ngoại lệ.", "Unable to resolve the exception.")));
+      setResolutionError(getApiErrorMessage(requestError, localize("Chưa xác nhận được kết quả. Đóng và tải lại danh sách để kiểm tra.", "Result uncertain. Close and reload the list to verify.")));
     } finally {
       setLoading(false);
     }
@@ -194,6 +219,7 @@ export default function ReconciliationRequestsPage() {
         {localize("Yêu cầu tự đóng khi số liệu đã khớp sau khi thu tiền, hoàn tiền hoặc điều chỉnh phí.", "Requests close automatically when payments, refunds or fee corrections reconcile the balance.")}
       </div>
 
+      {outcome && <p role="status" className="rounded-xl border border-sky-200 bg-white p-4 text-sm font-semibold text-sky-900">{outcome}</p>}
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm font-semibold text-rose-700">{error}</p>}
       <section className="overflow-hidden rounded-xl border border-[#0F2A43]/10 bg-white shadow-sm">
         <div className="flex items-center justify-between border-b border-[#0F2A43]/10 px-5 py-4">
@@ -213,7 +239,7 @@ export default function ReconciliationRequestsPage() {
             ))}
           </div>
         )}
-        {!loading && !error && requests && !requests.content.length && <div className="px-6 py-16 text-center"><p className="font-serif text-xl font-bold text-[#0F2A43]">{localize("Không có ngoại lệ đang chờ", "No pending exceptions")}</p><p className="mt-2 text-sm text-[#66727C]">{localize("Bạn có thể xử lý các chênh lệch thông thường ngay khi đối soát trả phòng.", "Routine mismatches are handled directly on the checkout screen.")}</p></div>}
+        {!loading && !error && requests && requests.totalElements === 0 && <div className="px-6 py-16 text-center"><p className="font-serif text-xl font-bold text-[#0F2A43]">{localize("Không có ngoại lệ đang chờ", "No pending exceptions")}</p><p className="mt-2 text-sm text-[#66727C]">{localize("Bạn có thể xử lý các chênh lệch thông thường ngay khi đối soát trả phòng.", "Routine mismatches are handled directly on the checkout screen.")}</p></div>}
         {requests && requests.totalPages > 1 && <div className="flex items-center justify-between border-t px-5 py-4 text-xs"><span>{localize("Trang", "Page")} {requests.number + 1}/{requests.totalPages}</span><div className="flex gap-2"><button type="button" disabled={requests.first || loading} onClick={() => setPage((value) => Math.max(0, value - 1))} className="min-h-9 rounded-lg border px-3 font-bold disabled:opacity-40">{localize("Trước", "Previous")}</button><button type="button" disabled={requests.last || loading} onClick={() => setPage((value) => value + 1)} className="min-h-9 rounded-lg border px-3 font-bold disabled:opacity-40">{localize("Sau", "Next")}</button></div></div>}
       </section>
 
