@@ -2912,6 +2912,54 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
+    void reviewedSourceDoesNotCloseOrAuthorizeAnotherEqualCancellationDeposit() {
+        var type=roomType(2);
+        room(type);
+        var customer=customer();
+        var booking=confirmedReservation(customer,type,1,1);
+        long part=depositAmount(booking);
+        var last=successfulPayment(booking,part,PaymentPurpose.FINAL_PAYMENT);
+        var request=cancellation("Hai nguồn cùng đích gốc",true);
+        var target=request.getRefundRecipient();
+        var pending=reservationService.cancelReservation(booking.getId(),request,customer,null);
+        assertEquals(ReservationStatus.CANCELLATION_PENDING,pending.getStatus());
+        reservationService.approveCancellation(booking.getId(),request);
+        reloadPersistenceContext();
+        var rows=paymentRefundRepository.findByReservationId(booking.getId());
+        assertEquals(2,rows.size());
+        var a=rows.stream().filter(r->r.getPaymentTransaction().getId().equals(last.getId())).findFirst().orElseThrow();
+        var b=rows.stream().filter(r->r!=a).findFirst().orElseThrow();
+        assertEquals(part,a.getAmount());
+        assertEquals(part,b.getAmount());
+        var admin=userRepository.save(admin());
+        paymentRefundService.verifyPayout(a.getId(),depositCheck(a,"CUSTOMER TEST",null,null,"BANK_RECORD",false),admin);
+        paymentRefundService.verifyPayout(b.getId(),depositCheck(b,PAYER,"CUSTOMER TEST",
+                "Sổ ủy quyền 21/12 mục 5","BANK_RECORD",false),admin);
+        var start = paymentRefundService.beginBankPayout(b.getId(),b.getVersion(),admin,BANK_SCREEN);
+        reportUncertain(b,admin);
+        var e = outgoingFor(b);
+        e.setMerchantAccountId(bankService.configuredMerchantAccountId());
+        e.setRefundAttempt(b.getRefundCode()+" TK"+b.getRecipientQrVersion());
+        e.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        paymentProviderEventRepository.saveAndFlush(e);
+        journal.postUnmatchedProviderMovement(e);
+        var other = paymentRefundService.getManualDetails(a.getId());
+        assertNull(other.getDebitReview());
+        assertEquals(part,other.getAmount());
+        assertTrue(start.getCancellationReceipt().proxy());
+        var pay = conclusion(b,e,ReviewBankDebitRequest.Finding.BANK_DELAY,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(a.getId(),pay,admin));
+        var resolved=paymentRefundService.reviewDebit(b.getId(),pay,admin);
+        assertEquals(PAYER,resolved.getCancellationReceipt().holder());
+        assertEquals("CUSTOMER TEST",resolved.getCancellationReceipt().deliveredTo());
+        assertEquals(1,postedRefunds(b.getId()));
+        assertEquals(0,postedRefunds(a.getId()));
+        assertEquals(0,a.disbursedAmount());
+        assertEquals(part,b.disbursedAmount());
+        assertTrue(paymentRefundService.getManualDetails(a.getId()).isPayoutStartRequired());
+    }
+
+    @Test
     void negativeBankAnswerDoesNotAuthorizeAnotherAttemptOnItsOwn() {
         var r = cancelledAdvance(false);
         var manager = userRepository.save(admin());
