@@ -102,14 +102,14 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
         {review.reported && <p>{t("Báo chưa rõ kết quả","Uncertain outcome reported")} · {time(review.reported)}</p>}
         {ticket.payoutStartedAt && <p>{t("Bắt đầu chuyển","Started")} · {time(ticket.payoutStartedAt)}</p>}
         {[...debits,...credits].map(e=><p key={e.id} className="border-t py-1">
-          {e.reference} · {e.legacy?t("Giao dịch cũ, kiểm tra đúng lần chuyển","Legacy record, verify the original attempt"):e.attempt}
+          {e.reference} · {e.legacy?t("Giao dịch cũ, kiểm tra đúng lần chuyển","Legacy record, verify the original attempt"):e.attempt==="NO_REVISION"?t("Chưa xác định phiên bản","Version unclear"):e.attempt}
           <br/>{t("Phát sinh","Occurred")} · {time(e.occurred)}<br/>{t("Nhận tin","Received")} · {time(e.received)} (GMT+7)
         </p>)}
       </details>
       {!admin && <p>{t("Liên hệ quản lý để đối soát.","Contact a manager for review.")}</p>}
     </>}
     {history.length>0 && <>
-      <p className="font-semibold">{labels[history[history.length-1].finding]}</p>
+      <p className="font-semibold">{t("Lần xử lý gần nhất","Last action")} · {labels[history[history.length-1].finding]}</p>
       <details><summary className="cursor-pointer py-2 font-semibold underline">{t("Lịch sử đối soát","Review history")} ({history.length})</summary>
         <ol>{history.map((h,i)=><li className="border-t py-2" key={i}>
           <b>{labels[h.finding]}</b> · {formatVND(h.amount)} · {h.reference}
@@ -150,14 +150,14 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
           <label className="block">{t("Kết quả đã kiểm tra","Verified result")}
             <select className={control+" text-sm"} value={finding} onChange={e=>{setFinding(e.target.value as Finding); setReference("");}}>
               {choice!=="pending" && <option value="">{t("Chọn kết quả ngân hàng","Select bank finding")}</option>}
-              {choice==="paid" && <option value="BANK_DELAY">{t("Ghi nhận muộn, đúng đích và đủ tiền","Late posting, correct destination and full amount")}</option>}
-              {choice==="unpaid" && canReject && <option value="NOT_DEBITED">{t("Báo nợ sai, lệnh đã bị từ chối","False debit, order finally rejected")}</option>}
-              {choice==="unpaid" && canReturn && <option value="RETURNED">{labels.RETURNED}</option>}
+              {choice==="paid" && <option value="BANK_DELAY">{t("Đúng đích, đủ tiền","Paid in full to recipient")}</option>}
+              {choice==="unpaid" && canReject && <option value="NOT_DEBITED">{t("Từ chối, không trích","Rejected, no debit")}</option>}
+              {choice==="unpaid" && canReturn && <option value="RETURNED">{t("Đã về đủ tiền","Returned in full")}</option>}
               {choice==="pending" && <option value="PENDING">{t("Đang xác minh","Awaiting verification")}</option>}
-              {choice==="pending" && event?.eligible && !paid && <option value="WRONG_DESTINATION">{labels.WRONG_DESTINATION}</option>}
+              {choice==="pending" && event?.eligible && !paid && <option value="WRONG_DESTINATION">{t("Đã xác minh sai đích","Wrong recipient")}</option>}
             </select>
           </label>
-          {finding==="BANK_DELAY" && <p>{t("Đã kiểm tra đúng lần chi, số tiền, tài khoản đích thực tế và người có quyền tại lúc chuyển.","Original transfer, amount, actual destination account and recipient authority at transfer checked.")}</p>}
+          {finding==="BANK_DELAY" && <p>{t("Ngân hàng ghi nhận muộn. Đã kiểm tra đúng lần chi, số tiền, tài khoản đích thực tế và người có quyền tại lúc chuyển.","Late bank posting. Original transfer, amount, actual destination and recipient authority checked.")}</p>}
           <label className="block">{finding==="PENDING"?t("Thông tin đã thu thập","Progress note"):t("Mã kết quả tra soát","Final bank result reference")}
             <input value={reference} className={control} maxLength={finding==="PENDING"?160:80} autoComplete="off"
               onChange={e=>setReference(e.target.value)}/>

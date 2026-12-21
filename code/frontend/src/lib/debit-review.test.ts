@@ -1,9 +1,18 @@
 import { describe, it, expect } from "vitest";
-import { debitDecision, singleDebit, type Movement } from "./debit-review";
+import { debitDecision, singleDebit, keepReviewOpen, type Movement, type BankDebitReview } from "./debit-review";
 
 const first: Movement = { id:"one", version:4, amount:500000, eligible:true };
 const other = { ...first, id:"two" };
 describe("cancellation QR review", () => {
+  it("keeps a verified unpaid refund open across refresh until the operator acts", () => {
+    const next: BankDebitReview = { snapshot:"v10", reopenAllowed:true, unclassified:false, pendingAmount:500000,
+      unallocated:0, debits:[],credits:[],history:[], wrongDestination:false };
+    expect(keepReviewOpen(next,"v10")).toBe(true);
+    expect(keepReviewOpen({...next,reopenAllowed:false,unclassified:true},"v10")).toBe(true);
+    expect(keepReviewOpen({...next,reopenAllowed:false},"v9")).toBe(true);
+    expect(keepReviewOpen(undefined,"v9")).toBe(false);
+    expect(keepReviewOpen({...next,reopenAllowed:false},"v10")).toBe(false);
+  });
   it("requires an explicit transaction whenever more than one debit is open", () => {
     expect(singleDebit([])).toBe("");
     expect(singleDebit([first,other])).toBe("");

@@ -18,6 +18,12 @@ export interface BankDebitReview {
     amount:number; revision?:number; operator?:number; started?:string; occurred?:string}[];
 }
 
+// FAILED is still an open debt after an unsuccessful transfer. Keep its ticket
+// mounted on a no-change poll, including the manager's reopen action.
+export function keepReviewOpen(next: BankDebitReview | undefined, current?: string) {
+  return !!next && (next.unclassified || next.reopenAllowed || next.snapshot!==current);
+}
+
 export function singleDebit(rows: Movement[]) {
   return rows.length === 1 ? rows[0].id : "";
 }

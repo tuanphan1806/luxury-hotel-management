@@ -3,7 +3,7 @@
 import CashHandover, { type CashInfo } from "@/components/refunds/CashHandover";
 import { CancellationRecipient } from "@/components/refunds/CancellationRecipient";
 import { DebitReview } from "@/components/refunds/DebitReview";
-import type { BankDebitReview } from "@/lib/debit-review";
+import { keepReviewOpen, type BankDebitReview } from "@/lib/debit-review";
 import { cancellationCheck, type RecipientDraft } from "@/lib/cancellation-payee";
 import { VerifyRecipient, type PayoutInfo } from "@/components/refunds/VerifyRecipient";
 import { browserSession } from '@/lib/browser-storage';
@@ -2505,7 +2505,7 @@ export default function ReservationsManagement() {
         const response = await apiClient.get(`/api/payments/refund/${manualRefundTarget.refundId}/manual-details`, { headers: { "X-Payout-Screen": qrPage() } });
         if (!active || manualOpenSequence.current !== sequence) return;
         const details = toData<ManualRefundDetails>(response);
-        if (details.debitReview && (details.debitReview.unclassified || details.debitReview.snapshot !== reviewState?.snapshot)) {
+        if (details.debitReview && keepReviewOpen(details.debitReview,reviewState?.snapshot)) {
           if (details.debitReview.snapshot !== reviewState?.snapshot) {
             setManualRefundDetails(details);
             setRecipientDraft(null);
