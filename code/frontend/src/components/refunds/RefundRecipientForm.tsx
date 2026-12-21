@@ -269,7 +269,7 @@ function RecipientFields({
 
   if (locked || !isEditing) {
     return (
-      <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4" aria-labelledby={titleId}>
+      <section data-keep-clear-on-mobile className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4" aria-labelledby={titleId}>
         <div className="flex flex-wrap items-center justify-between gap-3 [overflow-wrap:anywhere]">
           <div>
             <h4 id={titleId} className="text-sm font-bold text-emerald-900">
@@ -293,7 +293,7 @@ function RecipientFields({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="rounded-xl border border-amber-200 bg-amber-50/65 p-4 sm:p-5" aria-labelledby={titleId} noValidate>
+    <form data-keep-clear-on-mobile onSubmit={handleSubmit} className="rounded-xl border border-amber-200 bg-amber-50/65 p-4 sm:p-5" aria-labelledby={titleId} noValidate>
       <div>
         <h4 id={titleId} className="text-base font-bold text-[#0F2A43]">
           {correctionRequested ? localize("Sửa tài khoản nhận hoàn", "Correct refund account") : localize("Bổ sung tài khoản nhận hoàn", "Add refund account")}

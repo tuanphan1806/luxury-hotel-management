@@ -89,6 +89,7 @@ function PaymentResultContent() {
 
   React.useEffect(() => {
     paymentRef.current = null;
+    setStaffRoomFolio(false);
     setBooking(undefined);
     setPollAttempt(0);
     setNowMs(Date.now());
@@ -494,7 +495,7 @@ function PaymentResultContent() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#F1F0EA] px-3 py-8 sm:px-6 sm:py-14">
-      <section className={`payment-receipt-print-root w-full overflow-hidden rounded-2xl border border-[#0F2A43]/10 bg-white shadow-[0_24px_70px_rgba(15,42,67,0.14)] ${showSepayInstructions ? "max-w-5xl" : "max-w-xl"}`}>
+      <section data-keep-clear-on-mobile className={`payment-receipt-print-root w-full overflow-hidden rounded-2xl border border-[#0F2A43]/10 bg-white shadow-[0_24px_70px_rgba(15,42,67,0.14)] ${showSepayInstructions ? "max-w-5xl" : "max-w-xl"}`}>
         <header className={`relative flex flex-col items-center gap-4 px-5 py-6 text-center text-white sm:flex-row sm:px-8 sm:py-7 sm:text-left ${bannerClass}`}>
           <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/25 bg-white/10" aria-hidden="true">
             {isLoading ? (
@@ -786,8 +787,8 @@ function PaymentResultContent() {
                 {localize("Kiểm tra lại thanh toán", "Check payment again")}
               </button>
             )}
-            <Link href={staffRoomFolio && payment ? `/dashboard/reservations?roomFolioId=${payment.bookingId}` : "/"} className="flex min-h-11 flex-1 items-center justify-center rounded-lg bg-[#0F2A43] px-5 text-center text-xs font-bold text-white hover:bg-[#091E30] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
-              {staffRoomFolio ? localize("Về phiếu phòng", "Back to folio") : localize("Về trang chủ", "Back to home")}
+            <Link href={staffRoomFolio && current ? `/dashboard/reservations?roomFolioId=${current.bookingId}` : "/"} className="flex min-h-11 flex-1 items-center justify-center rounded-lg bg-[#0F2A43] px-5 text-center text-xs font-bold text-white hover:bg-[#091E30] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
+              {staffRoomFolio && current ? localize("Về phiếu phòng", "Back to folio") : localize("Về trang chủ", "Back to home")}
             </Link>
           </div>
             {abandonError && <p className="text-center text-xs font-semibold text-rose-700" role="alert">{abandonError}</p>}

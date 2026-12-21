@@ -98,7 +98,7 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
   const { localize, localeTag } = useLanguage();
   const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 font-bold disabled:opacity-50";
   return (
-    <section className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-[#0F2A43] [overflow-wrap:anywhere]" aria-labelledby="sepay-review-title">
+    <section data-keep-clear-on-mobile className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-[#0F2A43] [overflow-wrap:anywhere]" aria-labelledby="sepay-review-title">
       <h2 id="sepay-review-title" className="text-lg font-bold">{localize("Giao dịch ngân hàng cần đối soát", "Bank transactions requiring review")}</h2>
       <p className="mt-1 text-sm">{localize("Tìm trên toàn bộ danh sách chờ SePay. Kiểm tra chứng từ và thời điểm trước khi ghép.", "Search all pending SePay reviews. Check the receipt and time before matching.")}</p>
       <div className="my-3 flex flex-wrap items-end gap-2">

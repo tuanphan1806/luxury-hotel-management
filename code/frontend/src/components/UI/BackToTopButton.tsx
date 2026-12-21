@@ -17,10 +17,11 @@ export default function BackToTopButton() {
       frame = 0;
       const scrollable = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const scrolled = window.scrollY > Math.min(520, window.innerHeight * 0.7);
-      const controls = scrolled && mobile.matches
-        ? document.querySelector("[data-keep-clear-on-mobile]")?.getBoundingClientRect()
-        : null;
-      const controlsInView = controls && controls.top < window.innerHeight && controls.bottom > 0;
+      const controlsInView = scrolled && mobile.matches
+        && Array.from(document.querySelectorAll("[data-keep-clear-on-mobile]")).some((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.top < window.innerHeight && rect.bottom > 0 && rect.height > 0;
+        });
       setVisible(scrolled && !controlsInView);
       setProgress(Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100)));
     };

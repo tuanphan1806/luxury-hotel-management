@@ -108,7 +108,7 @@ export default function RefundProgressCard({ refunds = [], guestToken, reservati
     : "—";
 
   return (
-    <section data-refund-progress tabIndex={-1} className="scroll-mt-28 rounded-xl border border-[#0F2A43]/10 bg-white p-4 sm:p-5" aria-labelledby={titleId}>
+    <section data-keep-clear-on-mobile data-refund-progress tabIndex={-1} className="scroll-mt-28 rounded-xl border border-[#0F2A43]/10 bg-white p-4 sm:p-5" aria-labelledby={titleId}>
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <p className="text-xs font-bold text-[#80632F]">{localize("Hoàn tiền", "Refund")}</p>
