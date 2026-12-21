@@ -182,6 +182,10 @@ public class FinancialJournalService {
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                     ? refund.getPaymentTransaction().getReservation() : null;
+        // A later review must clear suspense on the observed business day.
+        // Completion and the immutable posting timestamp still record the actual decision time.
+        FinancialJournalEntry observed = cashAlreadyObserved && refund.cancellationAllocation()
+                ? observedMovement(completionEvent) : null;
         return createEntry(new EntryDraft(
                 sourceType, sourceId, postingKind,
                 firstNonNull(refund.getCompletedAtUtc(), clock.instant()),
@@ -193,7 +197,12 @@ public class FinancialJournalService {
                 null,
                 completionEvent,
                 detail,
-                lines));
+                lines), observed, null);
+    }
+
+    FinancialJournalEntry observedMovement(PaymentProviderEvent event) {
+        return existing(FinancialSourceType.PAYMENT_PROVIDER_EVENT, event.getId(),
+                FinancialPostingKind.PROVIDER_CASH_OBSERVED);
     }
 
     @Transactional
@@ -320,10 +329,23 @@ public class FinancialJournalService {
     }
 
     private FinancialJournalEntry createEntry(EntryDraft draft) {
+        return createEntry(draft, null, null);
+    }
+
+    private FinancialJournalEntry createEntry(EntryDraft draft, FinancialJournalEntry observed,
+                                               FinancialJournalEntry reversed) {
         FinancialJournalEntry existing = existing(
                 draft.sourceType(), draft.sourceId(), draft.postingKind());
         if (existing != null) return existing;
-        PostingDate postingDate = resolvePostingDate(draft.occurredAtUtc(), draft.providerDriven());
+        PostingDate postingDate;
+        if (observed == null) {
+            postingDate = resolvePostingDate(draft.occurredAtUtc(), draft.providerDriven());
+        } else {
+            LocalDate date = observed.getBusinessDate();
+            lockBusinessDate(date);
+            if (closeRepository.existsByBusinessDate(date)) throw new AppException(ErrorCode.BUSINESS_DAY_CLOSED);
+            postingDate = new PostingDate(date, observed.getOriginalBusinessDate(), observed.isLatePosting());
+        }
         // A concurrent retry may have posted the same source while this call was
         // waiting for the per-business-date mutex. Recheck under that mutex so
         // retries return the canonical entry instead of surfacing a unique-key
@@ -360,6 +382,7 @@ public class FinancialJournalService {
                         .paymentTransaction(draft.payment())
                         .refund(draft.refund())
                         .invoice(draft.invoice())
+                        .reversalOfEntry(reversed)
                         .providerEvent(draft.providerEvent())
                         .createdAtUtc(now)
                         .build());

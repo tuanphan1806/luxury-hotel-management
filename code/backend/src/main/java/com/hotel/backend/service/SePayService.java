@@ -1,6 +1,7 @@
 package com.hotel.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hotel.backend.entity.PaymentRefund;
 import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentPurpose;
@@ -254,13 +255,19 @@ public class SePayService {
                         String.valueOf(transferAmount))));
     }
 
+    private boolean cancellationDebit(PaymentProviderEvent e) {
+        return "out".equalsIgnoreCase(e.getTransferType()) && hasText(e.getPaymentCode())
+                && refundRepository.findByRefundCode(e.getPaymentCode())
+                    .filter(PaymentRefund::cancellationAllocation).isPresent();
+    }
+
     @Transactional(readOnly = true)
     public List<SePayReviewEventResponse> getReviewQueue() {
         return providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
                         PaymentProvider.SEPAY,
                         PaymentProviderEventStatus.REVIEW_REQUIRED)
                 .stream()
-                .map(SePayReviewEventResponse::from)
+                .map(e -> SePayReviewEventResponse.from(e, cancellationDebit(e)))
                 .toList();
     }
 
@@ -270,7 +277,7 @@ public class SePayService {
                 .filter(item -> item.getProvider() == PaymentProvider.SEPAY)
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy sự kiện SePay"));
-        return SePayReviewEventResponse.from(event);
+        return SePayReviewEventResponse.from(event, cancellationDebit(event));
     }
 
     @Transactional(readOnly = true)
@@ -477,6 +484,10 @@ public class SePayService {
             SePayEventIgnoreRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Báo nợ hoàn cọc phải được quản lý đối soát trên đúng phiếu hoàn.");
+        }
         event.setStatus(PaymentProviderEventStatus.IGNORED);
         event.setReviewedBy(reviewerName(reviewer));
         event.setReviewedAtUtc(Instant.now());

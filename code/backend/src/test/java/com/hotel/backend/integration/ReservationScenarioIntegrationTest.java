@@ -2552,6 +2552,63 @@ class ReservationScenarioIntegrationTest {
         assertEquals(500000L,paymentRefundService.cashStatus(id,BANK_SCREEN,staff).getAvailableCash());
     }
 
+    @Autowired com.hotel.backend.service.SePayService bankService;
+    @Autowired com.hotel.backend.service.FinancialJournalService journal;
+    @Autowired FinancialJournalEntryRepository entries;
+
+    private PaymentProviderEvent observedConflict(PaymentRefund r, User manager) {
+        var issued = verifiedBankBegin(r.getId(),manager);
+        reportUncertain(r,manager);
+        var debit = outgoingFor(r);
+        debit.setMerchantAccountId(bankService.configuredMerchantAccountId());
+        assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),debit,r.getAmount(),issued.getTransferContent()));
+        debit.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        paymentProviderEventRepository.saveAndFlush(debit);
+        journal.postUnmatchedProviderMovement(debit);
+        return debit;
+    }
+
+    @Test
+    void cancellationDebitCannotDisappearFromReviewByIgnoringIt() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var debit = observedConflict(r,manager);
+        var request = new SePayEventIgnoreRequest();
+        request.setReason("Đã kiểm tra thủ công");
+        assertThrows(AppException.class, () -> bankService.ignoreReviewEvent(debit.getId(),request,manager));
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED,debit.getStatus());
+        assertThrows(AppException.class, () -> bankService.ignoreReviewEvent(debit.getId(),request,userRepository.save(staff())));
+        assertEquals(0,postedRefunds(r.getId()));
+    }
+
+    @Test
+    void previouslyIgnoredDebitWithAnOpenPostingStillBlocksUnpaid() {
+        var r = cancelledAdvance(false);
+        var debit = observedConflict(r,userRepository.save(admin()));
+        debit.setStatus(PaymentProviderEventStatus.IGNORED);
+        paymentProviderEventRepository.saveAndFlush(debit);
+        assertThrows(AppException.class, () -> recovery.verifyNoPayout(r.getReservation().getId(),r.getId(),
+                "Không được bỏ qua khoản treo","admin"));
+        assertNull(r.getNoPayoutVerifiedAt());
+    }
+
+    @Test
+    void observedCancellationDebitClearsOnItsOriginalOpenBusinessDay() {
+        var r = cancelledAdvance(false);
+        var debit = outgoingFor(r);
+        debit.setProviderOccurredAtUtc(Instant.now().minusSeconds(86400));
+        var original = journal.postUnmatchedProviderMovement(debit);
+        r.setCompletionProviderEvent(debit);
+        r.setStatus(RefundStatus.SUCCEEDED);
+        r.setActualRefundAmount(r.getAmount());
+        r.setCompletedAtUtc(Instant.now());
+        r.setCompletionMethod(RefundCompletionMethod.SEPAY_WEBHOOK);
+        var classified = journal.postRefund(r);
+        assertEquals(FinancialPostingKind.REFUND_ALLOCATED,classified.getPostingKind());
+        assertEquals(original.getBusinessDate(),classified.getBusinessDate());
+        assertTrue(classified.getPostedAtUtc().isAfter(debit.getProviderOccurredAtUtc()));
+    }
+
     private PaymentRefund heldCancellation() {
         var type = IntegrationPricingFixture.persist(roomTypeRepository, roomRateProfileRepository,
                 stayPolicyVersionRepository, RoomType.builder().typeName("Cash " + suffix())

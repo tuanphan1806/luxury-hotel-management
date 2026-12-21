@@ -124,7 +124,7 @@ public class PaymentRefundService {
     boolean hasOutgoingEvidence(PaymentRefund refund) {
         // Replay can add RF between READ COMMITTED queries. Check the old
         // (unidentified) form first so the transition cannot hide both.
-        return bankEvents.legacyPayoutHold(refund) || bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        return bankEvents.legacyPayoutHold(refund) || bankEvents.blocksPayout(refund);
     }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
@@ -1511,7 +1511,7 @@ public class PaymentRefundService {
                 ? refund.getPaymentTransaction().getReservation() : null;
         boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
-                && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+                && bankEvents.blocksPayout(refund);
         boolean receiptOnly = CancellationPayee.recordingExistingTransfer(refund)
                 && !bankReportedDebit && !legacyHold && !checkoutAmountChanged(refund);
         boolean reconcile = refund.needsRecipientConfirmation() || refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold

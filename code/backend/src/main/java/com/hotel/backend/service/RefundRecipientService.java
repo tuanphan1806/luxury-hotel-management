@@ -260,12 +260,12 @@ public class RefundRecipientService {
     }
 
     boolean canEditRecipient(PaymentRefund refund) {
-        if (PayoutAuthority.required(refund) && bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode())) return false;
+        if (PayoutAuthority.required(refund) && bankEvents.blocksPayout(refund)) return false;
         if (!EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) || refund.isRecipientLocked()) return false;
         boolean checkBankDebit = refund.isWaitingForRecipientCorrection()
                 || (refund.getCancellationId() != null && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO);
         return !bankEvents.legacyPayoutHold(refund)
-                && (!checkBankDebit || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode()));
+                && (!checkBankDebit || !bankEvents.blocksPayout(refund));
     }
 
     @Transactional(readOnly = true)

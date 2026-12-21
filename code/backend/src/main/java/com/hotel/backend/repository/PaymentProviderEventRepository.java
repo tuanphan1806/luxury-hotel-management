@@ -75,6 +75,23 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
         return started != null && amount != null && hasIncompleteLegacyDebit(amount, started);
     }
 
+    // A general review dismissal is not a reversal. Only a documented correction
+    // of the observed posting may release an outgoing cancellation debit.
+    @Query("""
+        select e from PaymentProviderEvent e where e.paymentCode = :code and lower(e.transferType) = 'out'
+        and (e.status <> com.hotel.backend.constant.PaymentProviderEventStatus.IGNORED or exists
+          (select j.id from FinancialJournalEntry j where j.providerEvent = e and
+           j.postingKind = com.hotel.backend.constant.FinancialPostingKind.PROVIDER_CASH_OBSERVED))
+        and not exists (select v.id from FinancialJournalEntry v where v.providerEvent = e and
+           v.postingKind = com.hotel.backend.constant.FinancialPostingKind.REVERSAL and v.reversalOfEntry.providerEvent = e)
+        """)
+    List<PaymentProviderEvent> cancellationDebits(@Param("code") String code);
+
+    default boolean blocksPayout(PaymentRefund refund) {
+        return refund.cancellationAllocation() ? !cancellationDebits(refund.getRefundCode()).isEmpty()
+                : hasOutgoingRefundEvidence(refund.getRefundCode());
+    }
+
     default boolean hasOutgoingRefundEvidence(String refundCode) {
         return existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refundCode, "out",
                 EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED)));
