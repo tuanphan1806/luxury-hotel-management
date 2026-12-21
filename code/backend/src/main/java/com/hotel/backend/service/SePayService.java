@@ -283,6 +283,48 @@ public class SePayService {
         return SePayReviewEventResponse.from(event, cancellationDebit(event));
     }
 
+    public record CheckoutLink(String eventId, String bankReference, String providerEventId,
+                               Instant occurredAtUtc, Long amount, String transactionId, String transactionReference) {}
+
+    @Transactional(readOnly = true)
+    public List<CheckoutLink> checkoutLinks(Long reservationId) {
+        var targets = transactionRepository.findByReservationId(reservationId).stream()
+                .filter(t -> t.getProvider() == PaymentProvider.SEPAY
+                        && t.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                        && (t.getStatus() == PaymentStatus.PENDING || t.getStatus() == PaymentStatus.CANCELLED))
+                .toList();
+        if (targets.isEmpty()) return List.of();
+        return providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
+                        PaymentProvider.SEPAY, PaymentProviderEventStatus.REVIEW_REQUIRED).stream()
+                .filter(e -> !cancellationDebit(e))
+                .flatMap(e -> targets.stream().filter(t -> isCheckoutLink(e, t, reservationId))
+                        .map(t -> new CheckoutLink(e.getId(),
+                                hasText(e.getBankReferenceCode()) ? e.getBankReferenceCode() : e.getProviderReference(),
+                                e.getProviderEventId(), e.getProviderOccurredAtUtc(), e.getAmount(),
+                                t.getId(), t.getTxnRef())))
+                .toList();
+    }
+
+    private boolean isCheckoutLink(PaymentProviderEvent event, PaymentTransaction target, Long reservationId) {
+        return reservationId.equals(target.getReservation().getId())
+                && target.getProvider() == PaymentProvider.SEPAY
+                && target.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                && target.getCreatedAt() != null && target.effectiveExpiryUtc() != null
+                && event.getProvider() == PaymentProvider.SEPAY
+                && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED
+                && event.getPaymentTransaction() == null
+                && "in".equalsIgnoreCase(event.getTransferType())
+                && hasText(event.getMerchantAccountId())
+                && event.getMerchantAccountId().equals(configuredMerchantAccountId())
+                && (!hasText(event.getPaymentCode()) || event.getPaymentCode().equalsIgnoreCase(target.getTxnRef()))
+                && event.getAmount() != null && event.getAmount() > 0
+                && event.getAmount().equals(target.effectiveExpectedAmount())
+                && (target.getStatus() == PaymentStatus.PENDING
+                    ? canAcceptSuccessfulPayment(target, event.getProviderOccurredAtUtc())
+                    : target.getStatus() == PaymentStatus.CANCELLED
+                        && canResumeTimedOutSettlement(target, event.getProviderOccurredAtUtc()));
+    }
+
     @Transactional(readOnly = true)
     public List<PaymentResponse> getManualRecoveryCandidates() {
         return transactionRepository.findManualRecoveryCandidates(
@@ -385,6 +427,18 @@ public class SePayService {
             String eventId,
             ManualPaymentReconciliationRequest request,
             User reviewer) {
+        return applyManualReconciliation(eventId, request, reviewer, null);
+    }
+
+    // Only the exception queue requires a full, same-reservation correction.
+    @Transactional
+    public void linkCheckoutPayment(String eventId, ManualPaymentReconciliationRequest request,
+                                    User reviewer, Long reservationId) {
+        applyManualReconciliation(eventId, request, reviewer, java.util.Objects.requireNonNull(reservationId));
+    }
+
+    private SePayReviewEventResponse applyManualReconciliation(
+            String eventId, ManualPaymentReconciliationRequest request, User reviewer, Long reservationId) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
         if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Đối chiếu tiền về trên đúng phiếu hoàn.");
@@ -414,6 +468,9 @@ public class SePayService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Event SePay chỉ được đối soát với payment SePay");
         }
+        if (reservationId != null && !reservationId.equals(snapshot.getReservation().getId())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Giao dịch không thuộc đơn đang đối soát.");
+        }
         entityManager.detach(snapshot);
         reservationRepository.findByIdForUpdate(snapshot.getReservation().getId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
@@ -428,6 +485,10 @@ public class SePayService {
                     "Payment không còn ở trạng thái cho phép khôi phục; không được ghi đè giao dịch đã chốt");
         }
 
+        if (reservationId != null && !isCheckoutLink(event, transaction, reservationId)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Báo có không còn phù hợp với lệnh thu của đơn. Hãy tải lại và đối chiếu chứng từ.");
+        }
         String oldPaymentStatus = transaction.getStatus().name();
         String oldReservationStatus = transaction.getReservation().getStatus().name();
         String correlationId = UUID.randomUUID().toString();
@@ -454,6 +515,10 @@ public class SePayService {
                 "SEPAY",
                 event.getProviderOccurredAt(),
                 "sepay_admin_reconciliation");
+        if (reservationId != null && (event.getStatus() != PaymentProviderEventStatus.PROCESSED
+                || !event.getAmount().equals(transaction.getAcceptedAmount()))) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Không thể ghi nhận đủ khoản này cho đơn. Hãy đối chiếu lại.");
+        }
         event.setReviewNote(event.getReviewNote() + "; outcome=" + outcome);
         providerEventRepository.save(event);
 

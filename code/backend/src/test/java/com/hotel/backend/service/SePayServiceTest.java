@@ -319,6 +319,41 @@ class SePayServiceTest {
     }
 
     @Test
+    void checkoutOnlyOffersUnlinkedOnTimeReceiptsForThisRoomBill() {
+        var stay = Reservation.builder().status(ReservationStatus.CHECKED_IN).build();
+        stay.setId(501L);
+        var time = Instant.parse("2026-07-15T03:30:00Z");
+        var payment = PaymentTransaction.builder().id("p").reservation(stay).txnRef(PAYMENT_CODE)
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT)
+                .createdAt(LocalDateTime.parse("2026-07-15T10:29:30")).expiresAtUtc(time.plusSeconds(100))
+                .status(PaymentStatus.PENDING).expectedAmount(70_000L).build();
+        var receipt = PaymentProviderEvent.builder().id("e").provider(PaymentProvider.SEPAY)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).transferType("in")
+                .providerOccurredAtUtc(time).amount(70_000L).status(PaymentProviderEventStatus.REVIEW_REQUIRED).build();
+        when(transactionRepository.findByReservationId(501L)).thenReturn(java.util.List.of(payment));
+        when(providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
+                PaymentProvider.SEPAY, PaymentProviderEventStatus.REVIEW_REQUIRED)).thenReturn(java.util.List.of(receipt));
+        assertEquals("e", sePayService.checkoutLinks(501L).get(0).eventId());
+        receipt.setAmount(41_000L);
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setAmount(70_000L);
+        receipt.setProviderOccurredAtUtc(time.plusSeconds(100));
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setProviderOccurredAtUtc(time);
+        receipt.setPaymentTransaction(payment);
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setPaymentTransaction(null);
+        receipt.setTransferType("out");
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setTransferType("in");
+        when(providerEventRepository.findByIdForUpdate("e")).thenReturn(Optional.of(receipt));
+        when(transactionRepository.findById("p")).thenReturn(Optional.of(payment));
+        assertThrows(com.hotel.backend.exception.AppException.class, () ->
+                sePayService.linkCheckoutPayment("e", manualRequest("p"), adminReviewer(), 502L));
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, receipt.getStatus());
+    }
+
+    @Test
     void manualReconciliationUsesServerEventAndCanonicalPaymentStateMachine() {
         Reservation reservation = Reservation.builder()
                 .reservationCode("RSV-MANUAL-501")

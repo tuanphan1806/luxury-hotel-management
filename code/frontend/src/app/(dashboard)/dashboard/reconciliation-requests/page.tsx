@@ -8,6 +8,16 @@ import { checkoutIssue, checkoutReason, formatVND } from "@/lib/checkout-reconci
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 
+interface CheckoutLink {
+  eventId: string;
+  bankReference?: string;
+  providerEventId: string;
+  occurredAtUtc: string;
+  amount: number;
+  transactionId: string;
+  transactionReference: string;
+}
+
 interface ReconciliationSnapshot {
   requiredAmount: number;
   acceptedAmount: number;
@@ -66,6 +76,28 @@ export default function ReconciliationRequestsPage() {
   });
   const [resolutionError, setResolutionError] = useState("");
 
+  const [links, setLinks] = useState<CheckoutLink[] | null>(null);
+  const [linkError, setLinkError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const linkRequest = resolution.decision === "RECOVER_PAYMENT" ? selected?.id : undefined;
+  useEffect(() => {
+    if (!isAdmin || !linkRequest) return;
+    const abort = new AbortController();
+    setLinks(null);
+    setLinkError("");
+    setResolution(current => ({ ...current, paymentProviderEventId: "", paymentTransactionId: "" }));
+    apiClient.get(`/api/admin/checkout-reconciliation-requests/${linkRequest}/links`, { signal: abort.signal })
+      .then(response => {
+        if (!abort.signal.aborted) setLinks(unwrap<CheckoutLink[]>(response));
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setLinkError(localize("Không tải được báo có. Hãy tải lại.", "Unable to load receipts. Refresh to retry."));
+      });
+    return () => abort.abort();
+  }, [isAdmin, linkRequest, revision, localize]);
+  const choice = links?.find(item => item.eventId === resolution.paymentProviderEventId
+    && item.transactionId === resolution.paymentTransactionId);
+
   const loadRequests = useCallback(async () => {
     if (!isAdmin) return;
     setLoading(true);
@@ -87,6 +119,7 @@ export default function ReconciliationRequestsPage() {
   useEffect(() => { void loadRequests(); }, [loadRequests]);
 
   const openResolution = (request: ReconciliationRequest) => {
+    setLinks(null);
     setSelected(request);
     setResolution({
       decision: "",
@@ -109,8 +142,8 @@ export default function ReconciliationRequestsPage() {
     }
 
     const recoverPayment = resolution.decision === "RECOVER_PAYMENT";
-    if (recoverPayment && (!resolution.paymentProviderEventId.trim() || !resolution.paymentTransactionId.trim())) {
-      setResolutionError(localize("Nhập mã sự kiện SePay và mã giao dịch thanh toán cần liên kết.", "Enter a real SePay event and target payment."));
+    if (recoverPayment && !choice) {
+      setResolutionError(localize("Chọn báo có và lệnh thu sau khi đối chiếu chứng từ.", "Verify the receipt and choose its payment request."));
       return;
     }
 
@@ -188,13 +221,40 @@ export default function ReconciliationRequestsPage() {
           <header className="border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-6 py-5"><p className="text-xs font-bold uppercase text-[#80632F]">{selected.reservationCode}</p><h2 id="reconciliation-resolution-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Kiểm tra ngoại lệ đối soát", "Review reconciliation exception")}</h2></header>
           <div className="lux-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
             <fieldset><legend className="text-sm font-bold text-[#0F2A43]">{localize("Quyết định", "Decision")}</legend><div className="mt-2 grid gap-2 sm:grid-cols-2"><label className={`cursor-pointer rounded-lg border p-3 text-sm font-bold transition ${resolution.decision === "RECOVER_PAYMENT" ? "border-emerald-500 bg-emerald-50" : "hover:border-[#B8944F]"}`}><input type="radio" name="resolution-decision" checked={resolution.decision === "RECOVER_PAYMENT"} onChange={() => setResolution((current) => ({ ...current, decision: "RECOVER_PAYMENT", reasonCode: "PROVIDER_EVENT_RECOVERED" }))} className="mr-2" />{localize("Liên kết sự kiện SePay đã ghi nhận", "Recover real event")}</label><label className={`cursor-pointer rounded-lg border p-3 text-sm font-bold transition ${resolution.decision === "REJECT" ? "border-rose-500 bg-rose-50" : "hover:border-[#B8944F]"}`}><input type="radio" name="resolution-decision" checked={resolution.decision === "REJECT"} onChange={() => setResolution((current) => ({ ...current, decision: "REJECT", reasonCode: "INSUFFICIENT_EVIDENCE" }))} className="mr-2" />{localize("Từ chối / trả lại", "Reject / return")}</label></div></fieldset>
-            {resolution.decision === "RECOVER_PAYMENT" && <div className="grid gap-3"><p className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs leading-5 text-sky-900">{localize("Chỉ liên kết sự kiện SePay với giao dịch đã có. Bạn không thể nhập hoặc sửa số tiền tại đây.", "Only link an existing SePay event and payment. Amounts cannot be entered or edited here.")}</p><label className="block text-sm font-bold text-[#0F2A43]">{localize("Mã sự kiện SePay", "SePay provider event ID")} *<input value={resolution.paymentProviderEventId} onChange={(event) => setResolution((current) => ({ ...current, paymentProviderEventId: event.target.value }))} className="mt-2 min-h-11 w-full rounded-lg border px-3 font-mono text-sm" /></label><label className="block text-sm font-bold text-[#0F2A43]">{localize("Mã giao dịch thanh toán", "Payment transaction ID")} *<input value={resolution.paymentTransactionId} onChange={(event) => setResolution((current) => ({ ...current, paymentTransactionId: event.target.value }))} className="mt-2 min-h-11 w-full rounded-lg border px-3 font-mono text-sm" /></label></div>}
+            {resolution.decision === "RECOVER_PAYMENT" && (
+              <div className="grid gap-3">
+                <p className="text-sm leading-5 text-slate-700">{localize(
+                  "Đối chiếu giờ chuyển, tham chiếu ngân hàng và lệnh thu với chứng từ. Không liên kết chỉ vì trùng số tiền.",
+                  "Check the transfer time, bank reference and payment request against the receipt. An amount alone is insufficient.",
+                )}</p>
+                {linkError ? <p role="alert">{linkError}</p> : !links ? <p role="status">{localize("Đang tìm báo có…", "Looking up receipts…")}</p>
+                  : !links.length ? <p role="status">{localize("Chưa có báo có phù hợp với lệnh thu của đơn. Giữ yêu cầu chờ và kiểm tra lại chứng từ.", "No matching receipt for this booking. Leave the request pending and check the evidence.")}</p>
+                  : <fieldset className="grid max-h-56 gap-2 overflow-y-auto" disabled={loading}>
+                    <legend className="mb-2 font-semibold">{localize("Báo có và lệnh thu", "Receipt and payment request")}</legend>
+                    {links.map(item => (
+                      <label key={item.eventId + item.transactionId} className="flex cursor-pointer items-center gap-3 rounded-lg border p-3 text-sm">
+                        <input type="radio" name="checkout-link" checked={choice === item} onChange={() => {
+                          setResolutionError("");
+                          setResolution(current => ({ ...current, paymentProviderEventId: item.eventId, paymentTransactionId: item.transactionId }));
+                        }} />
+                        <span className="min-w-0 break-words">
+                          <strong>{formatVND(item.amount)}</strong> · {new Date(item.occurredAtUtc).toLocaleString(localize("vi-VN", "en-GB"), { timeZone: "Asia/Ho_Chi_Minh" })} (GMT+7)
+                          <span className="block">{localize("Tham chiếu", "Reference")} {item.bankReference || item.providerEventId} · SePay {item.providerEventId}</span>
+                          <span className="block">{localize("Lệnh thu", "Payment request")} {item.transactionReference}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </fieldset>}
+                <button type="button" className="min-h-11 justify-self-start text-sm font-bold underline" disabled={loading}
+                  onClick={() => setRevision(current => current + 1)}>{localize("Tải lại báo có", "Refresh receipts")}</button>
+              </div>
+            )}
             {resolution.decision === "REJECT" && <label className="block text-sm font-bold text-[#0F2A43]">{localize("Lý do", "Reason")} *<select value={resolution.reasonCode} onChange={(event) => setResolution((current) => ({ ...current, reasonCode: event.target.value }))} className="mt-2 min-h-11 w-full rounded-lg border bg-white px-3 text-sm"><option value="INSUFFICIENT_EVIDENCE">{localize("Không đủ căn cứ", "Insufficient evidence")}</option><option value="RETURN_TO_NORMAL_OPERATION">{localize("Yêu cầu xử lý lại theo nghiệp vụ chuẩn", "Return to normal operation")}</option><option value="DUPLICATE_REQUEST">{localize("Yêu cầu trùng", "Duplicate request")}</option></select></label>}
             <label className="block text-sm font-bold text-[#0F2A43]">{localize("Căn cứ xử lý", "Resolution note")} *<textarea rows={4} maxLength={1000} value={resolution.note} onChange={(event) => { setResolution((current) => ({ ...current, note: event.target.value })); setResolutionError(""); }} className="mt-2 w-full resize-none rounded-lg border px-3 py-2 text-sm" /></label>
             {resolutionError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm font-semibold text-rose-700">{resolutionError}</p>}
             <p className="rounded-lg border border-[#0F2A43]/10 bg-[#F1F0EA] p-3 text-xs leading-5 text-[#0F2A43]">{localize("Hệ thống đối soát lại sau khi liên kết. Khi số liệu đã khớp, bạn vẫn cần trả phòng tại đơn đặt phòng.", "After linking, the system checks the balance again. Once it matches, complete checkout separately on the reservation.")}</p>
           </div>
-          <footer className="flex flex-col-reverse gap-3 border-t px-6 py-4 sm:flex-row sm:justify-end"><button type="button" disabled={loading} onClick={() => setSelected(null)} className="min-h-11 rounded-lg border px-5 text-sm font-bold">{localize("Đóng", "Close")}</button><button type="button" disabled={loading || !resolution.decision || !resolution.note.trim()} onClick={() => void submitResolution()} className={`min-h-11 rounded-lg px-5 text-sm font-bold text-white disabled:opacity-50 ${resolution.decision === "RECOVER_PAYMENT" ? "bg-emerald-700" : "bg-rose-700"}`}>{loading ? localize("Đang xử lý...", "Processing...") : resolution.decision === "RECOVER_PAYMENT" ? localize("Xác minh & liên kết", "Verify & link") : localize("Từ chối yêu cầu", "Reject request")}</button></footer>
+          <footer className="flex flex-col-reverse gap-3 border-t px-6 py-4 sm:flex-row sm:justify-end"><button type="button" disabled={loading} onClick={() => setSelected(null)} className="min-h-11 rounded-lg border px-5 text-sm font-bold">{localize("Đóng", "Close")}</button><button type="button" disabled={loading || !resolution.decision || !resolution.note.trim() || (resolution.decision === "RECOVER_PAYMENT" && !choice)} onClick={() => void submitResolution()} className={`min-h-11 rounded-lg px-5 text-sm font-bold text-white disabled:opacity-50 ${resolution.decision === "RECOVER_PAYMENT" ? "bg-emerald-700" : "bg-rose-700"}`}>{loading ? localize("Đang xử lý...", "Processing...") : resolution.decision === "RECOVER_PAYMENT" ? localize("Xác minh & liên kết", "Verify & link") : localize("Từ chối yêu cầu", "Reject request")}</button></footer>
         </section>}
       </ViewportModal>
     </main>
