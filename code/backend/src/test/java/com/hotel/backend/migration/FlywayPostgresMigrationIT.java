@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "47.8";
+    private static final String LATEST_VERSION = "47.9";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -1534,6 +1534,41 @@ class FlywayPostgresMigrationIT {
              ResultSet resultSet = statement.executeQuery()) {
             assertThat(resultSet.next()).isTrue();
             assertThat(resultSet.getString("provider")).isEqualTo("VNPAY");
+        }
+    }
+
+    @Test
+    void upgradePreservesHistoryAndFitsEveryAuditAction() throws Exception {
+        var previous = flyway("47.8");
+        previous.clean();
+        previous.migrate();
+        try (var connection = POSTGRES.createConnection("");
+             var insert = connection.prepareStatement("""
+                     INSERT INTO reservation_audit_logs
+                     (action, action_code, actor_name, actor_role, details, occurred_at_utc)
+                     VALUES (?, ?, 'test', 'SYSTEM', 'same history', CURRENT_TIMESTAMP)
+                     """)) {
+            insert.setString(1, "CANCEL");
+            insert.setString(2, "CANCEL");
+            insert.executeUpdate();
+            var automatic = com.hotel.backend.constant.ReservationAuditAction
+                    .CHECKOUT_RECONCILIATION_RESOLVED_AUTOMATICALLY.name();
+            insert.setString(1, automatic);
+            insert.setString(2, automatic);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("character varying(40)");
+            flyway().migrate();
+            var actions = com.hotel.backend.constant.ReservationAuditAction.values();
+            for (var action : actions) {
+                insert.setString(1, action.name());
+                insert.setString(2, action.name());
+                insert.executeUpdate();
+            }
+            try (var rows = connection.createStatement().executeQuery(
+                    "SELECT count(*) FROM reservation_audit_logs WHERE action = action_code AND details = 'same history'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(actions.length + 1);
+            }
         }
     }
 
