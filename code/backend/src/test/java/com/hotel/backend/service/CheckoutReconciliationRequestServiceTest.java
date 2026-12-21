@@ -218,13 +218,27 @@ class CheckoutReconciliationRequestServiceTest {
     }
 
     @Test
+    void refreshDoesNotDependOnFormerStaffKeepingTheirOldPermissions() {
+        requester.setType(UserType.CUSTOMER);
+        var page = org.springframework.data.domain.PageRequest.of(0, 20);
+        var status = CheckoutReconciliationRequestStatus.PENDING;
+        when(requestRepository.findPendingReservationIds(any())).thenReturn(List.of(42L));
+        when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of(pending));
+        when(requestRepository.findByStatusOrderByCreatedAtUtcAsc(status, page))
+                .thenReturn(org.springframework.data.domain.Page.empty());
+        when(reservationService.reconciliationForAutoClose(42L)).thenReturn(mismatch(500_000L, 400_000L));
+        service.list(status, page, admin());
+        verify(reservationService, never()).getCheckoutReconciliation(42L, requester);
+    }
+
+    @Test
     void automaticResolutionIsNoOpWhenThereIsNoPendingRequest() {
         when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of());
 
         int resolved = service.resolvePendingAutomatically(42L, "PAYMENT_SUCCEEDED");
 
         assertThat(resolved).isZero();
-        verify(reservationService, never()).getCheckoutReconciliation(any(), any());
+        verify(reservationService, never()).reconciliationForAutoClose(any());
     }
 
     @Test
@@ -239,7 +253,7 @@ class CheckoutReconciliationRequestServiceTest {
                 .build();
         when(requestRepository.findPendingByReservationIdForUpdate(42L))
                 .thenReturn(List.of(pending));
-        when(reservationService.getCheckoutReconciliation(42L, requester))
+        when(reservationService.reconciliationForAutoClose(42L))
                 .thenReturn(matched);
 
         int resolved = service.resolvePendingAutomatically(42L, "CASH_PAYMENT_SUCCEEDED");
@@ -265,7 +279,7 @@ class CheckoutReconciliationRequestServiceTest {
         CheckoutReconciliationResponse mismatch = mismatch(500_000L, 400_000L);
         when(requestRepository.findPendingByReservationIdForUpdate(42L))
                 .thenReturn(List.of(pending));
-        when(reservationService.getCheckoutReconciliation(42L, requester))
+        when(reservationService.reconciliationForAutoClose(42L))
                 .thenReturn(mismatch);
 
         int resolved = service.resolvePendingAutomatically(42L, "CASH_PAYMENT_SUCCEEDED");

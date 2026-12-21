@@ -110,6 +110,7 @@ export default function ReconciliationRequestsPage() {
       );
       setRequests(unwrap<PageResult<ReconciliationRequest>>(response));
     } catch (requestError: unknown) {
+      setRequests(null);
       setError(getApiErrorMessage(requestError, localize("Không thể tải khu vực ngoại lệ đối soát.", "Unable to load reconciliation exceptions.")));
     } finally {
       setLoading(false);
@@ -196,7 +197,7 @@ export default function ReconciliationRequestsPage() {
       {error && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm font-semibold text-rose-700">{error}</p>}
       <section className="overflow-hidden rounded-xl border border-[#0F2A43]/10 bg-white shadow-sm">
         <div className="flex items-center justify-between border-b border-[#0F2A43]/10 px-5 py-4">
-          <div><h2 className="font-bold text-[#0F2A43]">{localize("Đang chờ kiểm tra ngoại lệ", "Pending exception review")}</h2><p className="text-xs text-[#66727C]">{requests?.totalElements || 0} {localize("yêu cầu", "requests")}</p></div>
+          <div><h2 className="font-bold text-[#0F2A43]">{localize("Đang chờ kiểm tra ngoại lệ", "Pending exception review")}</h2><p className="text-xs text-[#66727C]">{requests && !loading && <>{requests.totalElements} {localize("yêu cầu", "requests")}</>}</p></div>
           <button type="button" disabled={loading} onClick={() => void loadRequests()} className="min-h-10 rounded-lg border px-4 text-xs font-bold text-[#0F2A43] transition hover:border-[#B8944F] disabled:opacity-50">{localize("Tải lại", "Refresh")}</button>
         </div>
         {loading && !requests ? <div className="space-y-3 p-5">{[1, 2, 3].map((item) => <div key={item} className="h-28 animate-pulse rounded-xl bg-[#F1F0EA]" />)}</div> : (
@@ -212,7 +213,7 @@ export default function ReconciliationRequestsPage() {
             ))}
           </div>
         )}
-        {!loading && !requests?.content?.length && <div className="px-6 py-16 text-center"><p className="font-serif text-xl font-bold text-[#0F2A43]">{localize("Không có ngoại lệ đang chờ", "No pending exceptions")}</p><p className="mt-2 text-sm text-[#66727C]">{localize("Bạn có thể xử lý các chênh lệch thông thường ngay khi đối soát trả phòng.", "Routine mismatches are handled directly on the checkout screen.")}</p></div>}
+        {!loading && !error && requests && !requests.content.length && <div className="px-6 py-16 text-center"><p className="font-serif text-xl font-bold text-[#0F2A43]">{localize("Không có ngoại lệ đang chờ", "No pending exceptions")}</p><p className="mt-2 text-sm text-[#66727C]">{localize("Bạn có thể xử lý các chênh lệch thông thường ngay khi đối soát trả phòng.", "Routine mismatches are handled directly on the checkout screen.")}</p></div>}
         {requests && requests.totalPages > 1 && <div className="flex items-center justify-between border-t px-5 py-4 text-xs"><span>{localize("Trang", "Page")} {requests.number + 1}/{requests.totalPages}</span><div className="flex gap-2"><button type="button" disabled={requests.first || loading} onClick={() => setPage((value) => Math.max(0, value - 1))} className="min-h-9 rounded-lg border px-3 font-bold disabled:opacity-40">{localize("Trước", "Previous")}</button><button type="button" disabled={requests.last || loading} onClick={() => setPage((value) => value + 1)} className="min-h-9 rounded-lg border px-3 font-bold disabled:opacity-40">{localize("Sau", "Next")}</button></div></div>}
       </section>
 

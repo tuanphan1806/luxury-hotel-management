@@ -2901,6 +2901,15 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
 
     @Override
     @Transactional(readOnly = true)
+    public CheckoutReconciliationResponse reconciliationForAutoClose(Long reservationId) {
+        var reservation = reservationRepository.findByIdWithDetails(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        return buildCheckoutReconciliation(reservation, LocalDateTime.now(),
+                paymentRefundService.checkoutFunds(reservationId));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
     public long getProjectedCheckoutTotal(Long reservationId) {
         Reservation reservation = reservationRepository.findByIdWithDetails(reservationId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));

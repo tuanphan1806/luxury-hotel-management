@@ -132,7 +132,7 @@ public class CheckoutReconciliationRequestService {
                     requestRepository.findPendingReservationIds(PageRequest.of(0, 100)));
             reservationIds.forEach(reservationId ->
                     resolvePendingAutomaticallyInternal(
-                            reservationId, "ADMIN_EXCEPTION_QUEUE_REFRESH", admin));
+                            reservationId, "ADMIN_EXCEPTION_QUEUE_REFRESH"));
         }
         if (status == null) {
             return requestRepository.findAll(pageable).map(responseMapper::toResponse);
@@ -254,26 +254,19 @@ public class CheckoutReconciliationRequestService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int resolvePendingAutomatically(Long reservationId, String source) {
-        return resolvePendingAutomaticallyInternal(reservationId, source, null);
+        return resolvePendingAutomaticallyInternal(reservationId, source);
     }
 
     private int resolvePendingAutomaticallyInternal(
             Long reservationId,
-            String source,
-            User fallbackUser) {
+            String source) {
         List<CheckoutReconciliationRequest> pending = requestRepository
                 .findPendingByReservationIdForUpdate(reservationId);
         if (pending.isEmpty()) return 0;
 
-        User accessUser = pending.stream()
-                .map(CheckoutReconciliationRequest::getRequestedBy)
-                .filter(java.util.Objects::nonNull)
-                .findFirst()
-                .orElse(fallbackUser);
-        if (accessUser == null) return 0;
-
-        CheckoutReconciliationResponse current = reservationService
-                .getCheckoutReconciliation(reservationId, accessUser);
+        // The requester's recorded identity is historical evidence. The system
+        // rechecks the booking even after a role change or account deactivation.
+        CheckoutReconciliationResponse current = reservationService.reconciliationForAutoClose(reservationId);
         if (current.getStatus() != CheckoutReconciliationStatus.MATCHED) return 0;
 
         Reservation reservation = pending.get(0).getReservation();
