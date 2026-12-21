@@ -1,0 +1,25 @@
+import { describe, it, expect } from "vitest";
+import { debitDecision, singleDebit, type Movement } from "./debit-review";
+
+const first: Movement = { id:"one", version:4, amount:500000, eligible:true };
+const other = { ...first, id:"two" };
+describe("cancellation QR review", () => {
+  it("requires an explicit transaction whenever more than one debit is open", () => {
+    expect(singleDebit([])).toBe("");
+    expect(singleDebit([first,other])).toBe("");
+    expect(singleDebit([first])).toBe("one");
+  });
+  it("does not infer a bank answer from a reference, amount or words", () => {
+    expect(debitDecision(first,"","BANK-256")).toBeNull();
+    expect(debitDecision(first,"BANK_DELAY","Đã gửi tra soát")).toBeNull();
+    expect(debitDecision(first,"PENDING","Chuyển nhầm người")).toMatchObject({ finding:"PENDING", confirmation:null });
+    expect(debitDecision(first,"WRONG_DESTINATION","BANK-320")).toMatchObject({confirmation:"VERIFIED_MISDIRECTED"});
+  });
+  it("keeps unavailable and unbalanced cases on hold", () => {
+    expect(debitDecision(undefined,"BANK_DELAY","BANK-200")).toBeNull();
+    expect(debitDecision({...first,eligible:false},"BANK_DELAY","BANK-200")).toBeNull();
+    expect(debitDecision(first,"NOT_DEBITED","BANK-325")).toMatchObject({confirmation:"REJECTED_NO_LATE_DEBIT"});
+    expect(debitDecision(first,"RETURNED","BANK-327")).toMatchObject({confirmation:"RETURN_FINAL_NO_LATE_DEBIT"});
+    expect(debitDecision(first,"BANK_DELAY","BANK-328")).toMatchObject({eventId:"one",eventVersion:4,confirmation:"ORIGINAL_PAYMENT_AND_DESTINATION"});
+  });
+});

@@ -10,9 +10,9 @@ const field = "mt-1 block min-h-11 min-w-0 w-full rounded-lg border border-[#D8D
 const button = "min-h-11 py-2 text-left font-semibold underline disabled:opacity-50";
 const time = (value?: string) => value && new Date(value).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"});
 
-export function CancellationRecipient({item, check, change, manager, refresh, bank=false, readOnly=false}: {
+export function CancellationRecipient({item, check, change, manager, refresh, bank=false, readOnly=false, reviewed=false}: {
   item: PayoutInfo; check: ReturnType<typeof cancellationCheck>; change: (value: RecipientDraft | null) => void;
-  manager: boolean; refresh: () => Promise<void>; bank?: boolean; readOnly?: boolean;
+  manager: boolean; refresh: () => Promise<void>; bank?: boolean; readOnly?: boolean; reviewed?: boolean;
 }) {
   const { localize:t } = useLanguage();
   const id = useId();
@@ -61,7 +61,7 @@ export function CancellationRecipient({item, check, change, manager, refresh, ba
       {c.deliveredTo && <p>{t("Người thực nhận","Paid to")} · <b>{c.deliveredTo}</b>{c.proxy && <> {t("(nhận thay)","(delegate)")}</>}</p>}
       {c.operator && <p>{bank ? t("Người mở lệnh QR","QR initiated by") : t("Người giao tiền","Paid by")} · #{c.operator} · {time(c.transferredAt)}</p>}
       <p>{c.drawer != null ? t("Quỹ ca","Drawer")+" #"+c.drawer : !bank && c.cashSource==="OFF_SHIFT" ? t("Quản lý ngoài ca","Manager outside shift") : ""}
-        {c.result==="SEPAY_WEBHOOK" && t("Ngân hàng báo nợ tự động","Automatic debit confirmation")}</p>
+        {c.result==="SEPAY_WEBHOOK" && (reviewed ? t("Quản lý xác minh giao dịch ngân hàng","Bank transfer verified by manager") : t("Ngân hàng báo nợ tự động","Automatic debit confirmation"))}</p>
     </>}
     {c.verifier && <p className="text-xs leading-5">{methods.find(row=>row[0]===c.method)?.[1]} · {t("Người xác minh","Verified by")} #{c.verifier} · {time(c.verifiedAt)} · {t("Phiên bản","Version")} {c.version}</p>}
     {!c.paid && !readOnly && <>

@@ -1,0 +1,31 @@
+export interface Movement {
+  id: string; version: number; amount: number; reference?: string; occurred?: string;
+  received?: string; attempt?: string; eligible: boolean; legacy?: boolean;
+}
+const checks = {
+  PENDING: null,
+  BANK_DELAY: "ORIGINAL_PAYMENT_AND_DESTINATION",
+  NOT_DEBITED: "REJECTED_NO_LATE_DEBIT",
+  RETURNED: "RETURN_FINAL_NO_LATE_DEBIT",
+  WRONG_DESTINATION: "VERIFIED_MISDIRECTED",
+} as const;
+export type Finding = keyof typeof checks;
+export interface BankDebitReview {
+  holder?:string; receiver?:string; mandate?:string; reported?:string;
+  snapshot: string; unclassified: boolean; wrongDestination: boolean; reopenAllowed: boolean;
+  pendingAmount: number; unallocated: number; debits: Movement[]; credits: Movement[];
+  history: {at:string; finding:Finding|"REOPEN"; reviewer:number; evidence?:string; reference?:string;
+    amount:number; revision?:number; operator?:number; started?:string; occurred?:string}[];
+}
+
+export function singleDebit(rows: Movement[]) {
+  return rows.length === 1 ? rows[0].id : "";
+}
+
+export function debitDecision(event: Movement | undefined, finding: Finding | "", value: string) {
+  const evidence = value.trim();
+  if (!finding || !event || evidence.length < 5 || evidence.length > 160 || /[0-9]{10,}/.test(evidence)) return null;
+  if (finding !== "PENDING" && (!event.eligible || !/^(?=.*[0-9])(?=.*[a-z])[a-z0-9][a-z0-9/._-]{5,79}$/i.test(evidence)
+    || event.reference?.toUpperCase() === evidence.toUpperCase())) return null;
+  return { eventId:event.id, eventVersion:event.version, finding, evidence, confirmation:checks[finding] };
+}

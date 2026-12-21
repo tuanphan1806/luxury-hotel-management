@@ -41,8 +41,8 @@ function nextNoticeCheck(detail: Details) {
   return delay;
 }
 
-export default function CancellationOperationsModal({ booking, expectedCancellationId, admin, onClose, onChanged }:
-  { booking: CancellationBooking; expectedCancellationId?: number; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
+export default function CancellationOperationsModal({ booking, expectedCancellationId, admin, onClose, onChanged, bankTickets }:
+  { booking: CancellationBooking; bankTickets?: Map<string,()=>void>; expectedCancellationId?: number; admin: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const [detail, setDetail] = useState<Details>();
   const [reason, setReason] = useState("");
   const [reconciliation, setReconciliation] = useState("");
@@ -190,10 +190,14 @@ export default function CancellationOperationsModal({ booking, expectedCancellat
           <button className={button} disabled={busy || !reason.trim()} onClick={()=>void run("/restorations/"+rr.id+"/reject",{reason},"Đã từ chối yêu cầu.")}>Từ chối</button></>}
         {pending && <button className={button} disabled={busy || !reason.trim()} onClick={()=>void run("/restorations/"+rr.id+"/withdraw",{reason},"Đã rút yêu cầu.")}>Rút yêu cầu của tôi</button>}
         </div></section>}
-      {admin && outstanding.some(r => r.needsPayoutReview || r.verifiedUnpaid) && <section className="space-y-2 rounded-xl border p-3">
+      {outstanding.map(r => r.refundId && bankTickets?.has(r.refundId) &&
+        <button type="button" key={r.refundId} className={button} disabled={busy} onClick={bankTickets.get(r.refundId)}>
+          Mở phiếu hoàn QR · {r.refundCode}
+        </button>)}
+      {admin && outstanding.some(r => !bankTickets?.has(r.refundId || "") && (r.needsPayoutReview || r.verifiedUnpaid)) && <section className="space-y-2 rounded-xl border p-3">
         <label className="block font-bold">Kết quả kiểm tra giao dịch tại ngân hàng hoặc tại quầy
           <textarea maxLength={500} className={field} value={reconciliation} onChange={e=>setReconciliation(e.target.value)}/></label>
-        {outstanding.filter(r => r.needsPayoutReview || r.verifiedUnpaid).map(r =>
+        {outstanding.filter(r => !bankTickets?.has(r.refundId || "") && (r.needsPayoutReview || r.verifiedUnpaid)).map(r =>
           <button key={r.refundId} disabled={busy || !reconciliation.trim()} className={button} onClick={()=>void run("/refunds/"+r.refundId+(r.verifiedUnpaid?"/resume":"/verify-unpaid"),{reason:reconciliation},"Đã lưu kết quả đối soát.")}>
             {r.verifiedUnpaid ? "Mở lại khoản hoàn" : "Xác nhận chưa trả tiền"} · {r.refundCode}</button>)}
       </section>}
