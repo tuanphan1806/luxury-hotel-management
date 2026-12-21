@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import {
   type CashierShift,
@@ -64,28 +65,35 @@ function SummaryCard({
     gold: "text-[#8E6B2E]",
   }[tone];
   return (
-    <div className="bg-white px-4 py-4 sm:px-5">
+    <div className="min-w-0 bg-white px-4 py-4 sm:px-5">
       <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#7A858E]">
         {label}
       </p>
-      <p className={`mt-2 font-serif text-xl font-bold ${color}`}>{value}</p>
+      <p className={`mt-2 break-words font-serif text-xl font-bold ${color}`}>{value}</p>
     </div>
   );
 }
 
 function ShiftSummary({ shift }: { shift: CashierShift }) {
+  const { localize } = useLanguage();
   return (
     <div className="grid gap-px bg-[#0F2A43]/8 sm:grid-cols-2 xl:grid-cols-5">
-      <SummaryCard label="Thu bằng tiền mặt" value={formatVnd(shift.cashIncomeAmount)} tone="green" />
-      <SummaryCard label="Thu qua chuyển khoản" value={formatVnd(shift.transferIncomeAmount)} tone="green" />
-      <SummaryCard label="Hoàn bằng tiền mặt" value={formatVnd(shift.cashRefundAmount)} tone="red" />
-      <SummaryCard label="Hoàn qua chuyển khoản" value={formatVnd(shift.transferRefundAmount)} tone="red" />
-      <SummaryCard label="Doanh thu thực nhận" value={formatVnd(shift.netAmount)} tone="gold" />
+      <SummaryCard label={localize("Thu bằng tiền mặt", "Cash received")} value={formatVnd(shift.cashIncomeAmount)} tone="green" />
+      <SummaryCard label={localize("Thu qua chuyển khoản", "Bank transfers received")} value={formatVnd(shift.transferIncomeAmount)} tone="green" />
+      <SummaryCard label={localize("Hoàn bằng tiền mặt", "Cash refunds")} value={formatVnd(shift.cashRefundAmount)} tone="red" />
+      <SummaryCard label={localize("Hoàn qua chuyển khoản", "Bank refunds")} value={formatVnd(shift.transferRefundAmount)} tone="red" />
+      <SummaryCard label={localize("Thu ròng", "Net receipts")} value={formatVnd(shift.netAmount)}
+        tone={shift.netAmount < 0 ? "red" : "gold"} />
+      <p className="col-span-full bg-white px-4 py-2 text-xs leading-5 text-[#52616E]">
+        {localize("Tiền mặt theo ca, chuyển khoản theo khung giờ. Không cộng các ca trùng giờ.",
+          "Cash belongs to this shift. Transfers cover the time window. Do not add overlapping shifts.")}
+      </p>
     </div>
   );
 }
 
 function MovementRow({ movement }: { movement: CashMovement }) {
+  const { localize } = useLanguage();
   const incoming = movement.direction === "IN";
   return (
     <article className="grid gap-3 border-t border-[#0F2A43]/8 px-4 py-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-center sm:px-5">
@@ -98,10 +106,10 @@ function MovementRow({ movement }: { movement: CashMovement }) {
                 : "bg-rose-50 text-rose-700"
             }`}
           >
-            {movement.movementType === "CASH_IN" ? "Cấp quỹ" : movement.movementType === "CASH_OUT" ? "Chi quỹ" : incoming ? "Thu tiền" : "Hoàn tiền"}
+            {movement.movementType === "CASH_IN" ? localize("Cấp quỹ", "Cash in") : movement.movementType === "CASH_OUT" ? localize("Chi quỹ", "Cash out") : incoming ? "Thu tiền" : "Hoàn tiền"}
           </span>
           <p className="font-bold text-[#0F2A43]">
-            {movementLabel(movement.movementType)}
+            {movementLabel(movement.movementType, localize)}
           </p>
         </div>
         {movement.reservationCode && (

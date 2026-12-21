@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CashierShiftPanel from "@/components/dashboard/CashierShiftPanel";
 import DashboardTimeGroupingControl from "@/components/dashboard/DashboardTimeGroupingControl";
 import type { FinanceReservationDetail } from "@/components/dashboard/FinanceReservationDetailModal";
@@ -37,7 +37,8 @@ const FinanceReservationDetailModal = dynamic(
 type DateRange = { from: string; to: string };
 type RangePreset = "today" | "7" | "30" | "month" | "custom";
 
-const initialRange = statisticsPreset(30);
+const presetRange = (preset: Exclude<RangePreset, "custom">) =>
+  preset === "month" ? monthToDatePreset() : statisticsPreset(preset === "today" ? 1 : Number(preset));
 const emptyReservations: ReservationMoneyPage = {
   content: [],
   page: 0,
@@ -174,12 +175,16 @@ export default function BusinessStatisticsPage() {
   const { role, isAdmin } = useDashboardRole();
   const [activeView, setActiveView] = useState<FinanceWorkspaceView>("overview");
   const [preset, setPreset] = useState<RangePreset>("30");
-  const [range, setRange] = useState<DateRange>(initialRange);
-  const [draftRange, setDraftRange] = useState<DateRange>(initialRange);
+  const [range, setRange] = useState<DateRange>(() => presetRange("30"));
+  const [draftRange, setDraftRange] = useState<DateRange>(range);
+  const reportRequest = useRef(0);
   const [granularity, setGranularity] = useState<StatisticsGranularity>("day");
-  const [report, setReport] = useState<MoneyReport | null>(null);
-  const [reservations, setReservations] =
-    useState<ReservationMoneyPage>(emptyReservations);
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    report: MoneyReport;
+    reservations: ReservationMoneyPage;
+    updatedAt: Date;
+  } | null>(null);
   const [reservationPage, setReservationPage] = useState(0);
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
@@ -187,7 +192,13 @@ export default function BusinessStatisticsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState("");
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
+  // Keep printable amounts and their period together even when a new request fails.
+  const reportKey = JSON.stringify([range.from, range.to, granularity, query, reservationPage]);
+  const visibleSnapshot = snapshot?.key === reportKey ? snapshot : null;
+  const report = visibleSnapshot?.report;
+  const reservations = visibleSnapshot?.reservations ?? emptyReservations;
+  const lastUpdatedAt = visibleSnapshot?.updatedAt;
+  const detailRequest = useRef(0);
   const [selectedMoneyReservation, setSelectedMoneyReservation] =
     useState<ReservationMoneyEntry | null>(null);
   const [reservationDetail, setReservationDetail] =
@@ -219,6 +230,23 @@ export default function BusinessStatisticsPage() {
   };
 
   const loadReport = useCallback(async (force = false) => {
+    if (preset !== "custom") {
+      const next = presetRange(preset);
+      if (next.from !== range.from || next.to !== range.to) {
+        // Let the range effect load the new hotel day, never a second copy of yesterday.
+        reportRequest.current++;
+        setRange(next);
+        setDraftRange(next);
+        setReservationPage(0);
+        setExpandedMoneyKey(null);
+        detailRequest.current++;
+        setSelectedMoneyReservation(null);
+        setSnapshot(null);
+        setLoading(true);
+        return;
+      }
+    }
+    const requestId = ++reportRequest.current;
     setError("");
     try {
       const [moneyResponse, reservationResponse] = await Promise.all([
@@ -241,10 +269,15 @@ export default function BusinessStatisticsPage() {
           },
         }),
       ]);
-      setReport(apiData(moneyResponse));
-      setReservations(apiData(reservationResponse));
-      setLastUpdatedAt(new Date());
+      if (reportRequest.current !== requestId) return;
+      setSnapshot({
+        key: reportKey,
+        report: apiData(moneyResponse),
+        reservations: apiData(reservationResponse),
+        updatedAt: new Date(),
+      });
     } catch (requestError) {
+      if (reportRequest.current !== requestId) return;
       setError(
         getApiErrorStatus(requestError) === 403
           ? localize(
@@ -260,10 +293,12 @@ export default function BusinessStatisticsPage() {
           ),
       );
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reportRequest.current === requestId) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [granularity, localize, query, range, reservationPage]);
+  }, [granularity, localize, preset, query, range, reportKey, reservationPage]);
 
   useEffect(() => {
     if (isAdmin && activeView === "overview") void loadReport();
@@ -283,13 +318,7 @@ export default function BusinessStatisticsPage() {
   }, [activeView, isAdmin, loadReport]);
 
   const applyPreset = (nextPreset: Exclude<RangePreset, "custom">) => {
-    const next = nextPreset === "today"
-      ? statisticsPreset(1)
-      : nextPreset === "7"
-        ? statisticsPreset(7)
-        : nextPreset === "30"
-          ? statisticsPreset(30)
-          : monthToDatePreset();
+    const next = presetRange(nextPreset);
     setPreset(nextPreset);
     setRange(next);
     setDraftRange(next);
@@ -321,6 +350,7 @@ export default function BusinessStatisticsPage() {
   };
 
   const openReservationDetail = async (item: ReservationMoneyEntry) => {
+    const requestId = ++detailRequest.current;
     setSelectedMoneyReservation(item);
     setReservationDetail(null);
     setDetailError("");
@@ -330,8 +360,9 @@ export default function BusinessStatisticsPage() {
         `/api/reservations/${item.reservationId}`,
         { ttlMs: 30_000 },
       );
-      setReservationDetail(apiData(response));
+      if (detailRequest.current === requestId) setReservationDetail(apiData(response));
     } catch (requestError) {
+      if (detailRequest.current !== requestId) return;
       setDetailError(
         getApiErrorMessage(
           requestError,
@@ -339,11 +370,13 @@ export default function BusinessStatisticsPage() {
         ),
       );
     } finally {
-      setDetailLoading(false);
+      if (detailRequest.current === requestId) setDetailLoading(false);
     }
   };
 
   const closeReservationDetail = () => {
+    detailRequest.current++;
+    setDetailLoading(false);
     setSelectedMoneyReservation(null);
     setReservationDetail(null);
     setDetailError("");
@@ -480,28 +513,33 @@ export default function BusinessStatisticsPage() {
               Báo cáo thu chi
             </h1>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-white/72">
-              Số liệu được tự động tính từ payment và refund đã hoàn tất của từng đơn đặt phòng.
-              Không nhập lại doanh thu và không cộng giao dịch ngân hàng chưa ghép đơn.
+              {activeView === "cashier"
+                ? localize("Lịch sử theo từng ca. Chuyển khoản có thể xuất hiện ở nhiều ca trùng giờ.",
+                    "Shift history. Overlapping shifts can show the same bank transfer.")
+                : localize("Thu ròng là tổng tiền đã thu trừ tổng tiền đã hoàn trong khoảng thời gian được chọn.",
+                    "Net receipts equal payments received less refunds completed in the selected period.")}
             </p>
           </div>
           <div className="space-y-3 text-xs text-white/70 lg:text-right">
-            <div className="flex flex-wrap items-center gap-3 lg:justify-end">
+            {activeView === "overview" && <div className="flex flex-wrap items-center gap-3 lg:justify-end">
               <span>{dateSummary}</span>
               {lastUpdatedAt && (
                 <span>
                   Cập nhật {lastUpdatedAt.toLocaleTimeString(localeTag, {
+                    timeZone: "Asia/Ho_Chi_Minh",
                     hour: "2-digit",
                     minute: "2-digit",
                   })}
                 </span>
               )}
-            </div>
+            </div>}
             {activeView === "overview" && (
               <div className="finance-report-no-print flex flex-wrap gap-2 lg:justify-end">
                 <button
                   type="button"
+                  disabled={!report}
                   onClick={() => window.print()}
-                  className="min-h-11 rounded-lg border border-white/20 px-4 font-bold text-white transition hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8C398]"
+                  className="min-h-11 rounded-lg border border-white/20 px-4 font-bold text-white transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8C398]"
                 >
                   In / Lưu PDF
                 </button>
@@ -651,9 +689,9 @@ export default function BusinessStatisticsPage() {
                   ]}
                 />
                 <MoneyCard
-                  label="Doanh thu thực nhận"
+                  label={localize("Thu ròng trong khoảng thời gian", "Net receipts for the period")}
                   value={vnd(totals.netRevenue, localeTag)}
-                  detail="Tổng thu trừ tổng hoàn trong kỳ"
+                  detail={localize("Tổng thu trừ tổng hoàn trong kỳ", "Payments less refunds in the period")}
                   tone={totals.netRevenue < 0 ? "red" : "gold"}
                   featured={totals.netRevenue >= 0}
                 />
@@ -760,7 +798,7 @@ export default function BusinessStatisticsPage() {
                           <div className="grid grid-cols-3 gap-x-4 text-[11px] sm:flex sm:flex-wrap sm:items-center sm:justify-end">
                             <span className="text-[#66727C]">Thu <b className="ml-1 text-emerald-700">{vnd(group.amounts.totalIncome, localeTag)}</b></span>
                             <span className="text-[#66727C]">Hoàn <b className="ml-1 text-rose-700">{vnd(group.amounts.totalRefund, localeTag)}</b></span>
-                            <span className="text-[#66727C]">Thực nhận <b className={group.amounts.netRevenue < 0 ? "ml-1 text-rose-700" : "ml-1 text-[#0F2A43]"}>{vnd(group.amounts.netRevenue, localeTag)}</b></span>
+                            <span className="text-[#66727C]">{localize("Thu ròng", "Net receipts")} <b className={group.amounts.netRevenue < 0 ? "ml-1 text-rose-700" : "ml-1 text-[#0F2A43]"}>{vnd(group.amounts.netRevenue, localeTag)}</b></span>
                           </div>
                         </div>
                         <div className="space-y-2">
@@ -797,7 +835,7 @@ export default function BusinessStatisticsPage() {
                                     <p className="mt-1 font-bold text-rose-700">{vnd(item.amounts.totalRefund, localeTag)}</p>
                                   </div>
                                   <div className="text-xs">
-                                    <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#66727C]">Thực nhận</p>
+                                    <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#66727C]">{localize("Thu ròng", "Net receipts")}</p>
                                     <p className={`mt-1 font-bold ${item.amounts.netRevenue < 0 ? "text-rose-700" : "text-[#0F2A43]"}`}>{vnd(item.amounts.netRevenue, localeTag)}</p>
                                   </div>
                                   <span className={`col-start-2 row-start-1 flex h-9 w-9 items-center justify-center justify-self-end rounded-full border border-[#0F2A43]/15 bg-white text-[#0F2A43] transition group-hover:border-[#B8944F] group-hover:bg-[#FBFAF6] xl:col-auto xl:row-auto ${isExpanded ? "rotate-180" : ""}`} aria-hidden="true">
