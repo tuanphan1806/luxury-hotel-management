@@ -39,6 +39,10 @@ type RangePreset = "today" | "7" | "30" | "month" | "custom";
 
 const presetRange = (preset: Exclude<RangePreset, "custom">) =>
   preset === "month" ? monthToDatePreset() : statisticsPreset(preset === "today" ? 1 : Number(preset));
+
+// Use the space left by the sidebar, including in the print layout.
+const moneyGridClass = "mt-5 grid gap-4 @4xl/report:grid-cols-3";
+
 const emptyReservations: ReservationMoneyPage = {
   content: [],
   page: 0,
@@ -502,7 +506,7 @@ export default function BusinessStatisticsPage() {
   }
 
   return (
-    <main className="finance-report-print-root mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:py-8">
+    <main className="finance-report-print-root @container/report mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:py-8">
       <header className="overflow-hidden rounded-3xl bg-[#0F2A43] text-white shadow-[0_18px_48px_rgba(15,42,67,0.18)]">
         <div className="grid gap-6 px-6 py-7 lg:grid-cols-[1fr_auto] lg:items-end lg:px-8">
           <div>
@@ -660,14 +664,14 @@ export default function BusinessStatisticsPage() {
           )}
 
           {loading && !report ? (
-            <div className="mt-5 grid gap-4 md:grid-cols-3">
+            <div className={moneyGridClass}>
               {[1, 2, 3].map((item) => (
                 <div key={item} className="h-36 animate-pulse rounded-2xl bg-[#0F2A43]/7" />
               ))}
             </div>
           ) : totals ? (
             <>
-              <section className="mt-5 grid gap-4 md:grid-cols-3" aria-label="Tổng hợp thu chi">
+              <section className={moneyGridClass} aria-label="Tổng hợp thu chi">
                 <MoneyCard
                   label="Tổng thu"
                   value={vnd(totals.totalIncome, localeTag)}
