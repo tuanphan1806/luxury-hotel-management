@@ -1360,6 +1360,11 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(newCheckOut);
         extension.setReason("Khách muốn ở thêm một giờ");
+        var quoteBefore = reservationService.previewExtension(reservation.getId(), extension);
+        assertEquals(checkOut, reservation.getCheckOut());
+        assertEquals(quoteBefore.oldTotal(), reservation.getTotalAmount().longValueExact());
+        assertEquals(quoteBefore.newTotal(), quoteBefore.oldTotal() + quoteBefore.pricingDelta() + quoteBefore.serviceDelta());
+        extension.setExpectedPreview(quoteBefore);
 
         ReservationResponse extended = reservationService.extendStay(
                 reservation.getId(), extension);
@@ -1497,6 +1502,9 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(checkIn.plusHours(25));
         extension.setReason("Gia hạn sang ngày thứ hai");
+        var extensionQuote = reservationService.previewExtension(reservation.getId(), extension);
+        assertTrue(extensionQuote.serviceDelta() > 0);
+        extension.setExpectedPreview(extensionQuote);
         reservationService.extendStay(
                 reservation.getId(), extension);
         entityManager.flush();
@@ -1619,6 +1627,8 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(originalCheckOut.plusHours(1));
         extension.setReason("Thử gia hạn chồng tồn phòng đã bán");
+        assertEquals(ErrorCode.ROOM_NOT_AVAILABLE, assertThrows(AppException.class,
+                () -> reservationService.previewExtension(original.getId(), extension)).getErrorCode());
 
         AppException conflict = assertThrows(
                 AppException.class,

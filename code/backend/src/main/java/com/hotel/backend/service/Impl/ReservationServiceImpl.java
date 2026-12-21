@@ -2347,9 +2347,13 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public ReservationResponse extendStay(
-            Long reservationId,
-            ExtendReservationRequest request) {
+    public ExtensionPreview previewExtension(Long reservationId, ExtendReservationRequest request) {
+        return planExtension(reservationId, request).quote();
+    }
+
+    private record ExtensionPlan(Reservation reservation, ExtensionPreview quote) {}
+
+    private ExtensionPlan planExtension(Long reservationId, ExtendReservationRequest request) {
         if (request == null || request.getNewCheckOut() == null) {
             throw new AppException(
                     ErrorCode.INVALID_REQUEST,
@@ -2417,9 +2421,39 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     reservationId);
         }
 
+        List<String> rooms = new java.util.ArrayList<>();
+        for (var line : roomTypeLines) {
+            var assigned = line.getRooms().stream()
+                    .filter(slot -> slot.getDeparture() == null && slot.getRoom() != null)
+                    .map(slot -> slot.getRoom().getRoomName()).toList();
+            rooms.addAll(assigned);
+            int unassigned = line.getQuantity() - assigned.size() - (int) line.getRooms().stream()
+                    .filter(slot -> slot.getDeparture() != null).count();
+            if (unassigned > 0) rooms.add(line.getRoomType().getTypeName() + " × " + unassigned);
+        }
+        rooms.sort(String::compareTo);
+        var services = reservationAddOnService.previewExtension(reservation, newCheckOut, preview.packageCycles());
+        long total = preview.projectedTotalAmount().add(services.additionalCharge()).longValueExact();
+        long paid = getNetPaidAmount(reservationId);
+        return new ExtensionPlan(reservation, new ExtensionPreview(
+                reservationId, reservation.getVersion(), reservation.getStatus().name(), rooms, oldCheckOut, newCheckOut,
+                reservation.getTotalAmount().longValueExact(), preview.deltaAmount().longValueExact(),
+                services.additionalCharge().longValueExact(), total, paid, Math.max(0L, total - paid)));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ReservationResponse extendStay(Long reservationId, ExtendReservationRequest request) {
+        var plan = planExtension(reservationId, request);
+        if (request.getExpectedPreview() != null && !request.getExpectedPreview().equals(plan.quote())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Thông tin gia hạn đã thay đổi. Vui lòng xem lại giá và phạm vi gia hạn.");
+        }
+        Reservation reservation = plan.reservation();
+        LocalDateTime oldCheckOut = reservation.getCheckOut();
+        LocalDateTime newCheckOut = request.getNewCheckOut();
         BigDecimal oldTotal = reservation.getTotalAmount();
-        LocalDateTime oldProtectedUntil =
-                reservation.getInventoryProtectedUntil();
+        LocalDateTime oldProtectedUntil = reservation.getInventoryProtectedUntil();
         reservation.setCheckOut(newCheckOut);
         PricingV2LifecycleService.Projection applied =
                 pricingV2LifecycleService.apply(
@@ -2437,6 +2471,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             reservation.setTotalAmount(
                     reservation.getTotalAmount().add(
                             serviceAdjustment.additionalCharge()));
+        }
+        if (reservation.getTotalAmount().longValueExact() != plan.quote().newTotal()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Giá đã thay đổi. Vui lòng xem lại trước khi xác nhận.");
         }
         reservation.setLastActivityAt(LocalDateTime.now());
         reservationRepository.save(reservation);

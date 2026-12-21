@@ -25,6 +25,7 @@ import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
 import CorrectionEmailStatus, { type CorrectionEmail, refundTime } from "@/components/refunds/CorrectionEmailStatus";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
+import StayActionModal from "./StayActionModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import type { RefundDestinationStatus, RefundRoute } from "@/components/refunds/RefundRecipientForm";
 import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
@@ -925,6 +926,7 @@ export default function ReservationsManagement() {
   const [sePayActionError, setSePayActionError] = useState("");
   const cashPointerGuard = useRef(0);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [stayAction, setStayAction] = useState<{ stay: ReservationItem; mode: "extend" | "reject" } | null>(null);
   const [cancelTarget, setCancelTarget] = useState<ReservationItem | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [cancellationPenaltyAmount, setCancellationPenaltyAmount] = useState("0");
@@ -3169,6 +3171,19 @@ export default function ReservationsManagement() {
           {localize("Xác nhận", "Confirm")}
         </button>
       )}
+      {reservation.status === "DRAFT" && !cancellationRefundPending && (
+        <button disabled={isActionLoading} type="button" onClick={() => setStayAction({ stay: reservation, mode: "reject" })}
+          className="min-h-11 rounded-lg border border-rose-200 px-3 text-xs font-bold text-rose-800">
+          {localize("Từ chối xác nhận", "Decline booking")}
+        </button>
+      )}
+      {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN")
+        && reservation.pricingVersion === "MOTEL_PACKAGE_V2" && !reservation.actualCheckOut && !cancellationRefundPending && (
+        <button disabled={isActionLoading} type="button" onClick={() => setStayAction({ stay: reservation, mode: "extend" })}
+          className="min-h-11 rounded-lg border border-[#0F2A43]/25 px-3 text-xs font-bold text-[#0F2A43]">
+          {localize("Gia hạn", "Extend stay")}
+        </button>
+      )}
       {(reservation.status === "DRAFT" || reservation.status === "CONFIRMED") && !cancellationRefundPending && (
         <button disabled={isActionLoading} type="button" onClick={() => openStaffCancel(reservation)} className="min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-50">
           {localize("Hủy đơn", "Cancel")}
@@ -3573,6 +3588,9 @@ export default function ReservationsManagement() {
           </>
         )}
       </section>
+
+      {stayAction && <StayActionModal {...stayAction} onClose={() => { setStayAction(null); void loadReservations(); }}
+        onComplete={message => { setStayAction(null); showToast(message, "success"); void loadReservations(); }} />}
 
       <ViewportModal
         open={Boolean(refundReservationTarget)}

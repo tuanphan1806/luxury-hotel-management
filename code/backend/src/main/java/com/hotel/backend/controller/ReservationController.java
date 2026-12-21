@@ -1,5 +1,6 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
@@ -514,6 +515,13 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
                 reservationId -> reservationService.getReservation(
                         Long.valueOf(reservationId), currentUser, null));
         return ApiResponse.success("Check-out thành công", response);
+    }
+
+    @PostMapping("/{id}/extend/preview")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ExtensionPreview> previewExtension(
+            @PathVariable Long id, @Valid @RequestBody ExtendReservationRequest request) {
+        return ApiResponse.success(reservationService.previewExtension(id, request));
     }
 
     @Operation(
