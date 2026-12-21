@@ -95,7 +95,7 @@ public class CancellationDebitReview {
             var detail = d.getDetailJson();
             return new BankDebitReview.Decision(d.getFinding(),d.getReviewedAt(),d.getReviewerId(),
                     detail.path("reference").asText(),admin ? d.getEvidence() : null,
-                    detail.path("amount").asLong(),detail.path("revision").asLong(),detail.path("operator").asLong(),
+                    detail.path("amount").asLong(),detail.path("revision").asLong(),detail.hasNonNull("operator") ? detail.get("operator").asLong() : null,
                     detail.hasNonNull("started") ? Instant.parse(detail.get("started").asText()) : null,
                     detail.hasNonNull("occurred") ? Instant.parse(detail.get("occurred").asText()) : null);
         }).toList();
@@ -108,7 +108,11 @@ public class CancellationDebitReview {
                 m.out.stream().anyMatch(e -> current(r,e,m) &&
                         c.getProviderOccurredAtUtc().getEpochSecond()>=e.getProviderOccurredAtUtc().getEpochSecond()))
                 .mapToLong(e -> Objects.requireNonNullElse(e.getAmount(),0L)).sum();
-        return new BankDebitReview(m.snapshot,wrong,reopen,pending,r.disbursedAmount()>0 ? 0 : r.getAmount(),
+        var evidence = r.getPayoutEvidence();
+        var captured = evidence==null ? null : evidence.cancellation();
+        return new BankDebitReview(m.snapshot, captured==null ? null : captured.holder(),
+                captured==null ? null : evidence.receiver(), captured==null ? null : evidence.mandate(),
+                captured==null ? null : captured.uncertainAt(),wrong,reopen,pending,r.disbursedAmount()>0 ? 0 : r.getAmount(),
                 out-in, m.out.stream().map(e -> line(e,current(r,e,m))).toList(),
                 m.in.stream().map(e -> line(e,bankRecord(e) && attempt(r).equals(e.getRefundAttempt()))).toList(),
                 history);

@@ -682,6 +682,7 @@ public class SePayService {
                     && merchantAccountId.equals(held.getMerchantAccountId()) && held.getProviderOccurredAtUtc() != null
                     && receivedAmount != null && receivedAmount > 0 && receivedAmount.equals(held.getAmount())) {
                 if (needsOriginalDebit(held)) {
+                    held.setRefundAttempt(refundAttempt(transferType,paymentCode,content));
                     held.setLastError(null);
                     return applyOutgoingToRefund(held, content, held.getAmount());
                 }

@@ -129,8 +129,18 @@ public class ReservationRecoveryController {
     @PostMapping("/{id}/refunds/{refundId}/resume")
     @PreAuthorize("hasRole('ADMIN')")
     public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Resume body,
-                       @AuthenticationPrincipal User user) {
-        cancellations.resumeVerifiedPayout(id, refundId, body.reason(), body.version(), user);
+                       @AuthenticationPrincipal User user,
+                       @RequestHeader(value="Idempotency-Key",required=false) String key) {
+        if (body.version()==null) {
+            cancellations.resumeVerifiedPayout(id, refundId, body.reason(), null, user);
+            return;
+        }
+        idempotency.execute(key,"CANCELLATION_DEBIT_REOPEN",idempotency.actorScope(user,null),
+                Map.of("booking",id,"id",refundId,"request",body),"PAYMENT_REFUND",
+                () -> {
+                    cancellations.resumeVerifiedPayout(id, refundId, body.reason(), body.version(), user);
+                    return refundId;
+                }, value -> value, value -> value);
     }
 
     @PostMapping("/refunds/{refundId}/begin")

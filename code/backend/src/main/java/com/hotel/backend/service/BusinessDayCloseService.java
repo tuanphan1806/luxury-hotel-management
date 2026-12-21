@@ -287,6 +287,8 @@ public class BusinessDayCloseService {
         }
         if (!businessDate.isBefore(today)) blockers.add("DATE_NOT_FINISHED");
         if (openShiftCount > 0) blockers.add("OPEN_CASHIER_SHIFTS:" + openShiftCount);
+        long openMovements = entryRepository.pendingCancellationMovements(businessDate);
+        if (openMovements>0) blockers.add("PENDING_CANCELLATION_MOVEMENTS:" + openMovements);
         if (unresolvedEvents > 0) blockers.add("UNRESOLVED_PROVIDER_EVENTS:" + unresolvedEvents);
         if (unpostedPayments > 0) blockers.add("UNPOSTED_PAYMENTS:" + unpostedPayments);
         if (unpostedRefunds > 0) blockers.add("UNPOSTED_REFUNDS:" + unpostedRefunds);

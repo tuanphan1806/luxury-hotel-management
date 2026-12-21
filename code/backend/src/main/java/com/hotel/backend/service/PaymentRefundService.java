@@ -121,7 +121,8 @@ public class PaymentRefundService {
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
         return refund.isPayoutReconciliationRequired()
-                || (refund.isAwaitingBankConfirmation() && hasOutgoingEvidence(refund));
+                || ((refund.isAwaitingBankConfirmation() || (refund.cancellationAllocation() &&
+                    refund.getStatus()==RefundStatus.FAILED && !refund.requiresCashClaim())) && hasOutgoingEvidence(refund));
     }
 
     boolean hasOutgoingEvidence(PaymentRefund refund) {
@@ -629,6 +630,8 @@ public class PaymentRefundService {
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
+        if (refund.cancellationAllocation() && refund.getDebitReviewSequence()!=null)
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Đối soát và mở lại trên đúng phiếu hoàn cọc.");
         if (refund.getStatus() != RefundStatus.CANCELLED) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ nghĩa vụ hoàn tiền đã hủy mới được kích hoạt lại");
@@ -702,6 +705,8 @@ public class PaymentRefundService {
         if (refund.getStatus() == RefundStatus.CANCELLED) {
             return PaymentRefundResponse.from(refund);
         }
+        if (refund.cancellationAllocation() && refund.getDebitReviewSequence()!=null)
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Đối soát và mở lại trên đúng phiếu hoàn cọc.");
         if (refund.isRecipientContactPaused()) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Khoản còn phải hoàn đang tạm đóng. Hãy mở Hồ sơ hủy để tiếp tục xử lý.");
         boolean recheck = Boolean.TRUE.equals(request.getRecheckCheckout());
@@ -1926,13 +1931,24 @@ public class PaymentRefundService {
         return stop == null || occurredAt == null || occurredAt.isAfter(stop);
     }
 
+    private static boolean ambiguousReportedSecond(PaymentRefund refund, PaymentProviderEvent event) {
+        if (!refund.cancellationAllocation() || !refund.isPayoutReconciliationRequired()) return false;
+        var evidence = refund.getPayoutEvidence();
+        var stop = evidence == null || evidence.cancellation()==null ? null : evidence.cancellation().uncertainAt();
+        var occurred = event.getProviderOccurredAtUtc();
+        var received = event.getReceivedAtUtc();
+        // A whole-second timestamp alone cannot order two actions within that second.
+        return stop!=null && occurred!=null && occurred.getNano()==0 &&
+                occurred.getEpochSecond()==stop.getEpochSecond() && (received==null || !received.isBefore(stop));
+    }
+
     private static void flagPayoutReview(PaymentRefund refund) {
         // A paused request for bank details must return to the desk if a debit is reported.
         if (refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO
                 && (refund.getCancellationId() != null || CancellationPayee.applies(refund)))
             refund.setRecipientContactPaused(false);
-        if (CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null)
-            refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(null));
+        // Keep the original cutoff for review. The linked event independently blocks
+        // receipt confirmation, issuing another QR and verifying the payment as unpaid.
         refund.setPayoutReconciliationRequired(true);
     }
 
@@ -1993,6 +2009,11 @@ public class PaymentRefundService {
             flagPayoutReview(refund);
             return null;
         }
+        if (refund.cancellationAllocation() && event.getRefundAttempt()!=null &&
+                !event.getRefundAttempt().equals(refund.getRefundCode()+" TK"+refund.getRecipientQrVersion())) {
+            holdRecipientCorrectionForDebit(refund);
+            return null;
+        }
         boolean paidAtDesk = refund.getStatus() == RefundStatus.SUCCEEDED
                 && refund.getCompletionMethod() == RefundCompletionMethod.MANUAL_FALLBACK
                 && refund.getProofAsset() != null && refund.getManualTransferredAtUtc() != null
@@ -2007,6 +2028,7 @@ public class PaymentRefundService {
                 && (!PayoutAuthority.occurredUnderAuthority(refund, event.getProviderOccurredAtUtc())
                 || refund.getBankPayoutUserId() == null || refund.getRecipientQrVersion() == null
                 || outsideReportedWindow(refund, event.getProviderOccurredAtUtc())
+                        || ambiguousReportedSecond(refund,event)
                 || (refund.isPayoutReconciliationRequired() && !refund.isAwaitingBankConfirmation()))) {
             flagPayoutReview(refund);
             return null;

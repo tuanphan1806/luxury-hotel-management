@@ -28,6 +28,23 @@ public interface FinancialJournalEntryRepository
             String sourceId,
             FinancialPostingKind postingKind);
 
+    // Opposite movements can cancel in the net balance while neither one is classified.
+    @Query("""
+        select count(j) from FinancialJournalEntry j join j.providerEvent e
+        where j.businessDate=:date and
+          j.postingKind=com.hotel.backend.constant.FinancialPostingKind.PROVIDER_CASH_OBSERVED
+          and exists (select r.id from PaymentRefund r where
+            r.sourceKey like 'reservation-cancellation:%'
+            and r.sourceType=com.hotel.backend.constant.RefundSourceType.ACCEPTED_ALLOCATION
+            and r.channel=com.hotel.backend.constant.RefundChannel.MANUAL_BANK_TRANSFER and
+            ((lower(e.transferType)='out' and e.paymentCode=r.refundCode) or
+             (lower(e.transferType)='in' and e.paymentCode is null and e.refundAttempt like concat(r.refundCode,' TK%'))))
+          and not exists (select x.id from FinancialJournalEntry x where x.providerEvent=e and
+            (x.postingKind=com.hotel.backend.constant.FinancialPostingKind.REFUND_ALLOCATED or
+             x.postingKind=com.hotel.backend.constant.FinancialPostingKind.PAYMENT_ALLOCATED or x.reversalOfEntry=j))
+        """)
+    long pendingCancellationMovements(@Param("date") LocalDate date);
+
     // Observed debits are cash movements, not necessarily refunds to the guest.
     // Include an observed debit in completed refunds only after allocation to a real refund.
     @Query("""

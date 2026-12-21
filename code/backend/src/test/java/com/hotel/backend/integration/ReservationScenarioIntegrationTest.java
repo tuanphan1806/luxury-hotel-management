@@ -2361,6 +2361,9 @@ class ReservationScenarioIntegrationTest {
         var id = r.getId();
         var issued = verifiedBankBegin(id,admin);
         var bankTime = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        // Test a provably earlier bank second separately from indistinguishable timestamps.
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                .until(()->Instant.now().getEpochSecond()>bankTime.getEpochSecond());
         reportUncertain(r,admin);
         var debit = outgoingFor(r);
         debit.setProviderOccurredAtUtc(bankTime);
@@ -2712,6 +2715,72 @@ class ReservationScenarioIntegrationTest {
         assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),req,admin));
         assertFalse(paymentRefundService.getManualDetails(r.getId()).getDebitReview().debits().get(0).eligible());
         assertNull(r.getActualRefundAmount());
+    }
+
+    @Test
+    void reviewedDebtCannotBeCancelledOrRetriedOutsideItsTicket() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var e = observedConflict(r,admin);
+        paymentRefundService.reviewDebit(r.getId(),conclusion(r,e,ReviewBankDebitRequest.Finding.NOT_DEBITED,traceNumber()),admin);
+        var cancel = new com.hotel.backend.dto.request.CancelRefundRequest();
+        cancel.setReason("Chưa rõ lệnh cũ");
+        var clerk = userRepository.save(staff());
+        assertThrows(AppException.class,()->paymentRefundService.cancel(r.getId(),cancel,clerk));
+        assertEquals(RefundStatus.FAILED,r.getStatus());
+        r.setStatus(RefundStatus.CANCELLED); // Historical locally cancelled copy.
+        assertThrows(AppException.class,()->paymentRefundService.retry(r.getId()));
+    }
+
+    @Test
+    void ambiguousReportedSecondIsNotProofOfAnEarlierTransfer() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var issued = verifiedBankBegin(r.getId(),admin);
+        reportUncertain(r,admin);
+        var at = r.getPayoutEvidence().cancellation().uncertainAt();
+        var e = outgoingFor(r);
+        e.setProviderOccurredAtUtc(at.truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
+        e.setReceivedAtUtc(at.plusMillis(50));
+        assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),e,r.getAmount(),issued.getTransferContent()));
+        assertTrue(r.isPayoutReconciliationRequired());
+        assertEquals(0,postedRefunds(r.getId()));
+    }
+
+    @Test
+    void mixedRevisionsCannotSettleTheReopenedTicket() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var e = observedConflict(r,admin);
+        String prior = e.getRefundAttempt();
+        paymentRefundService.reviewDebit(r.getId(),conclusion(r,e,ReviewBankDebitRequest.Finding.NOT_DEBITED,traceNumber()),admin);
+        recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),"Đã xác minh không chi",r.getVersion(),admin);
+        paymentRefundRepository.flush(); // Simulate the separate HTTP request after reopening.
+        var issue = paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),admin,BANK_SCREEN);
+        var late = outgoingFor(r);
+        late.setRefundAttempt("NO_REVISION");
+        assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),late,r.getAmount(),prior+" "+issue.getTransferContent()));
+        assertNull(r.getActualRefundAmount());
+    }
+
+    @Autowired com.hotel.backend.service.BusinessDayCloseService dayClose;
+
+    @Test
+    void offsettingUnclassifiedMovementsCannotCloseThePostingDay() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var event = observedConflict(r,admin);
+        var credit = returnEvent(r,event,r.getAmount());
+        var original = entries.findBySourceTypeAndSourceIdAndPostingKind(FinancialSourceType.PAYMENT_PROVIDER_EVENT,
+                event.getId(),FinancialPostingKind.PROVIDER_CASH_OBSERVED).orElseThrow();
+        // Both flagged messages are dated outside their posting day.
+        var yesterday = Instant.now().minusSeconds(86400);
+        event.setProviderOccurredAtUtc(yesterday);
+        credit.setProviderOccurredAtUtc(yesterday.plusSeconds(10));
+        paymentProviderEventRepository.flush();
+        var report = dayClose.preview(original.getBusinessDate(),admin);
+        assertEquals(0,report.unreconciledFundsBalance().signum());
+        assertTrue(report.blockers().contains("PENDING_CANCELLATION_MOVEMENTS:2"), report.blockers().toString());
     }
 
     @Test
