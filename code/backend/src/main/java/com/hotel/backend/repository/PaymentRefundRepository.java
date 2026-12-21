@@ -51,6 +51,9 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
 
     List<PaymentRefund> findByPaymentTransactionId(String paymentTransactionId);
 
+    @Query("select r.refundCode from PaymentRefund r where r.id = :id")
+    Optional<String> findCode(@Param("id") String id);
+
     Optional<PaymentRefund> findByRefundCode(String refundCode);
 
     Optional<PaymentRefund> findBySourceKey(String sourceKey);

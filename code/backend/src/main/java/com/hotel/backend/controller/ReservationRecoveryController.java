@@ -124,10 +124,13 @@ public class ReservationRecoveryController {
         cancellations.verifyNoPayout(id, refundId, body.reason(), user.getUsername());
     }
 
+    public record Resume(@NotBlank @Size(max=500) String reason, Long version) {}
+
     @PostMapping("/{id}/refunds/{refundId}/resume")
     @PreAuthorize("hasRole('ADMIN')")
-    public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Reason body) {
-        cancellations.resumeVerifiedPayout(id, refundId, body.reason());
+    public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Resume body,
+                       @AuthenticationPrincipal User user) {
+        cancellations.resumeVerifiedPayout(id, refundId, body.reason(), body.version(), user);
     }
 
     @PostMapping("/refunds/{refundId}/begin")
@@ -139,6 +142,16 @@ public class ReservationRecoveryController {
     public com.hotel.backend.dto.response.PaymentRefundResponse status(@PathVariable String refundId,
             @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
         return refunds.cashStatus(refundId, body.screen(), user);
+    }
+
+    @PostMapping("/refunds/{refundId}/review-debit")
+    @PreAuthorize("hasRole('ADMIN')")
+    public com.hotel.backend.dto.response.PaymentRefundResponse reviewDebit(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.ReviewBankDebitRequest request,
+            @RequestHeader("Idempotency-Key") String key, @AuthenticationPrincipal User user) {
+        return idempotency.execute(key,"CANCELLATION_DEBIT_REVIEW",idempotency.actorScope(user,null),
+                Map.of("id",refundId,"request",request),"PAYMENT_REFUND",
+                () -> refunds.reviewDebit(refundId,request,user),r -> refundId,refunds::getById);
     }
 
     @PostMapping("/refunds/{refundId}/review-cash")

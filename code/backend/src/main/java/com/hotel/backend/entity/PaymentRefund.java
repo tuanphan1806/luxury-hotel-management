@@ -65,6 +65,9 @@ public class PaymentRefund {
                 || cashScreenHash != null || cashSource != null);
     }
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Long debitReviewSequence;
+
     private Instant noPayoutVerifiedAt;
     private Instant recipientCorrectionRequestedAt;
     private Long recipientQrVersion;

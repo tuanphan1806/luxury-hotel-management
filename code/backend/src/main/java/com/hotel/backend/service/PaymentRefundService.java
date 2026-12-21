@@ -19,6 +19,8 @@ import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.constant.RefundSourceType;
 import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.UploadFolder;
+import com.hotel.backend.dto.request.ReviewBankDebitRequest;
+import static com.hotel.backend.dto.request.ReviewBankDebitRequest.Finding.*;
 import com.hotel.backend.dto.request.CashDeskRequest;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.dto.request.BankRefundConfirmationRequest;
@@ -114,6 +116,7 @@ public class PaymentRefundService {
 
     private final PaymentRefundRepository refundRepository;
     private final BookingNoticeResends noticeResends;
+    private final CancellationDebitReview debitReview;
     private final PaymentProviderEventRepository bankEvents;
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
@@ -1438,6 +1441,7 @@ public class PaymentRefundService {
     private PaymentRefundResponse operationalRefund(PaymentRefund refund) {
         var response = PaymentRefundResponse.from(refund);
         response.setCancellationReceipt(CancellationPayee.view(refund));
+        if (refund.getDebitReviewSequence()!=null) response.setDebitHistory(true);
         if (refund.getPaymentTransaction() != null && (refund.requiresCashClaim() || PayoutAuthority.required(refund))) {
             response.setReceiptPayerKey(receiptKey(refund));
             response.setReceiptPayer(receiptPayer(refund));
@@ -1598,6 +1602,9 @@ public class PaymentRefundService {
                             || !ownsPayout(refund,actor) || reconcile || waitingForCorrection)
                             ? null : buildRefundTransferContent(refund, recipient));
         }
+        var review = refund.cancellationAllocation() && !refund.requiresCashClaim()
+                ? debitReview.view(refund, actor != null && actor.getType()==UserType.ADMIN) : null;
+        if (review != null) details.debitReview(review).debitRevision(refund.getRecipientQrVersion());
         return details.build();
     }
 
@@ -1846,6 +1853,69 @@ public class PaymentRefundService {
         refundRepository.findByIdForUpdate(refundId).ifPresent(this::holdRecipientCorrectionForDebit);
     }
 
+    void recordCancellationReopen(PaymentRefund refund, Long version, User user) {
+        requireRefundAdmin(user);
+        User actor = cashierShiftService.lockCashOperator(user);
+        requireRefundAdmin(actor);
+        checkRecipientBinding(refund);
+        requireRecipient(refund);
+        checkRefundCapacity(refund);
+        debitReview.reopen(refund, version, actor);
+    }
+
+    @Transactional
+    public PaymentRefundResponse reviewDebit(String id, ReviewBankDebitRequest req, User user) {
+        requireRefundAdmin(user);
+        // Webhooks already hold the event before locking the reservation.
+        var code = refundRepository.findCode(id).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        bankEvents.lockMovements(code);
+        lockRefundAggregate(id);
+        var r = refundRepository.findByIdForUpdate(id).orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
+        var actor = cashierShiftService.lockCashOperator(user);
+        requireRefundAdmin(actor);
+        boolean paid = r.getStatus()==RefundStatus.SUCCEEDED;
+        if (req.finding()==BANK_DELAY || req.finding()==NOT_DEBITED || req.finding()==RETURNED) {
+            checkRecipientBinding(r);
+            requireRecipient(r);
+            if (!paid) checkRefundCapacity(r);
+        }
+        var old = r.getStatus();
+        var event = debitReview.apply(r,req,actor);
+        if (req.finding()==BANK_DELAY) {
+            r.setCompletionProviderEvent(event);
+            r.setProviderRefundTxnId(hasText(event.getProviderTxnId()) ? event.getProviderTxnId() : event.getProviderEventId());
+            if (!paid) {
+                Instant bankTime = event.getProviderOccurredAtUtc();
+                r.setManualTransferredAtUtc(bankTime);
+                r.setManualTransferredAt(LocalDateTime.ofInstant(bankTime,HOTEL_ZONE));
+                r.setManualTransferredBy(r.getPayoutStartedBy());
+                r.setTransactionStatus("00");
+                r.setResponseCode("SEPAY_OUT_REVIEWED");
+                completeRefund(r,RefundCompletionMethod.SEPAY_WEBHOOK,
+                        "Quản lý đã xác minh khách nhận đủ tiền qua ngân hàng",
+                        "Ghi nhận giao dịch gốc theo kết quả ngân hàng, không chuyển thêm");
+            }
+        } else if (req.finding()==NOT_DEBITED || req.finding()==RETURNED) {
+            r.setStatus(RefundStatus.FAILED);
+            r.setNoPayoutVerifiedAt(Instant.now());
+            // The decision retains the original start, operator and evidence.
+            r.setPayoutStartedAt(null);
+            r.setBankPayoutUserId(null);
+            if (r.getPayoutEvidence()!=null) r.setPayoutEvidence(r.getPayoutEvidence().withUncertainReport(null));
+            r.setCashScreenHash(null);
+            r.setPayoutReconciliationRequired(false);
+            r.setMessage("Đã xác minh khách chưa nhận tiền. Chỉ quản lý được mở lại.");
+        } else if (!paid) {
+            r.setPayoutReconciliationRequired(true);
+        }
+        refundRepository.saveAndFlush(r);
+        auditRefund(r, ReservationAuditAction.REFUND, "Đối soát báo nợ cọc hủy · "+req.finding(),
+                Map.of("status",old),Map.of("status",r.getStatus(),"paid",r.disbursedAmount()),
+                Map.of("event",event.getId(),"operator",actor.getId(),"decision",req.finding(),
+                        "amount",r.getAmount(),"version",req.version(),"sequence",r.getDebitReviewSequence()));
+        return operationalRefund(r);
+    }
+
     // A late notification can settle the original instruction, never a later transfer.
     // A reconciliation hold without this operator timestamp is not permission to settle.
     private static boolean outsideReportedWindow(PaymentRefund refund, Instant occurredAt) {
@@ -1914,6 +1984,13 @@ public class PaymentRefundService {
                 ? refund.getRequestedAmount() : refund.getAmount();
         if (transferredAmount != expectedAmount
                 || !java.util.Objects.equals(refund.getRefundCode(), event.getPaymentCode())) {
+            return null;
+        }
+        if (refund.cancellationAllocation() && refund.getStatus()!=RefundStatus.SUCCEEDED &&
+                (!bankEvents.pendingReturns(refund.getRefundCode()).isEmpty() ||
+                 bankEvents.cancellationDebits(refund.getRefundCode()).stream()
+                         .anyMatch(other -> !other.getId().equals(event.getId())))) {
+            flagPayoutReview(refund);
             return null;
         }
         boolean paidAtDesk = refund.getStatus() == RefundStatus.SUCCEEDED

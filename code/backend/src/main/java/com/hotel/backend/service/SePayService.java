@@ -256,9 +256,12 @@ public class SePayService {
     }
 
     private boolean cancellationDebit(PaymentProviderEvent e) {
-        return "out".equalsIgnoreCase(e.getTransferType()) && hasText(e.getPaymentCode())
-                && refundRepository.findByRefundCode(e.getPaymentCode())
-                    .filter(PaymentRefund::cancellationAllocation).isPresent();
+        String code = e.getPaymentCode();
+        if ("in".equalsIgnoreCase(e.getTransferType()) && code == null && e.getRefundAttempt() != null)
+            code = e.getRefundAttempt().split(" ")[0];
+        else if (!"out".equalsIgnoreCase(e.getTransferType())) return false;
+        return hasText(code) && refundRepository.findByRefundCode(code)
+                .filter(r -> r.cancellationAllocation() && !r.requiresCashClaim()).isPresent();
     }
 
     @Transactional(readOnly = true)
@@ -297,6 +300,8 @@ public class SePayService {
             SePayEventMatchRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ giao dịch tiền vào mới được match với payment");
@@ -381,6 +386,8 @@ public class SePayService {
             ManualPaymentReconciliationRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ giao dịch tiền vào mới được đối soát payment thủ công");
@@ -510,6 +517,8 @@ public class SePayService {
             SePayEventRefundRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Không được tạo thêm refund từ giao dịch tiền ra chưa khớp");
@@ -679,6 +688,7 @@ public class SePayService {
                 if (held.getStatus() == PaymentProviderEventStatus.PROCESSING
                         || held.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE) {
                     held.setPaymentCode(paymentCode);
+                    held.setRefundAttempt(refundAttempt(transferType,paymentCode,content));
                     held.setMessage(receiptMessage(source, transferType, paymentCode, content));
                     providerEventRepository.save(held);
                 }
@@ -710,6 +720,7 @@ public class SePayService {
                     .providerOccurredAt(transactionDate)
                     .providerOccurredAtUtc(providerOccurredAtUtc)
                     .receivedAtUtc(Instant.now())
+                    .refundAttempt(refundAttempt(transferType,paymentCode,content))
                     .message(receiptMessage(source, transferType, paymentCode, content))
                     .build();
         }
@@ -793,6 +804,11 @@ public class SePayService {
             }
             // Lookup theo paymentCode không lọc trạng thái. Giao dịch FAILED/CANCELLED
             // vẫn phải được tìm thấy để ghi nhận tiền đến muộn và tạo yêu cầu hoàn.
+            if (event.getRefundAttempt() != null && cancellationDebit(event)) {
+                markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                        "Có báo có liên quan đến lần hoàn cọc. Đối chiếu trước khi xử lý.", null);
+                return "payment_review_required";
+            }
             PaymentTransaction transaction = findPayment(paymentCode, content);
             if (transaction == null || transaction.getProvider() != PaymentProvider.SEPAY) {
                 markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
@@ -927,6 +943,21 @@ public class SePayService {
         return event != null && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED
                 && "out".equalsIgnoreCase(event.getTransferType()) && LEGACY_DEBIT.equals(event.getLastError())
                 && event.getReviewedAtUtc() == null && event.getReviewedBy() == null;
+    }
+
+    // Persist only an unambiguous RF and TK. Do not treat an incoming LP payment as a return.
+    private String refundAttempt(String direction, String paymentCode, String content) {
+        if (!"out".equalsIgnoreCase(direction) &&
+                (!"in".equalsIgnoreCase(direction) || hasText(paymentCode) ||
+                        PAYMENT_CODE.matcher(value(content)).find())) return null;
+        var codes = resolveRefundCodes(content);
+        if (codes.size() != 1) return null;
+        String code = codes.iterator().next();
+        var matcher = Pattern.compile("(?i)(?<![A-Z0-9])" + Pattern.quote(code)
+                + "[^A-Z0-9]*(TK[0-9]{1,19})(?![A-Z0-9])").matcher(value(content));
+        if (!matcher.find()) return "out".equalsIgnoreCase(direction) ? "NO_REVISION" : null;
+        String attempt = code + " " + matcher.group(1).toUpperCase(Locale.ROOT);
+        return matcher.find() ? ("out".equalsIgnoreCase(direction) ? "NO_REVISION" : null) : attempt;
     }
 
     private String receiptMessage(String source, String direction, String code, String memo) {

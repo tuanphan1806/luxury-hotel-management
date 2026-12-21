@@ -2560,6 +2560,7 @@ class ReservationScenarioIntegrationTest {
         var issued = verifiedBankBegin(r.getId(),manager);
         reportUncertain(r,manager);
         var debit = outgoingFor(r);
+        debit.setRefundAttempt(r.getRefundCode()+" TK"+r.getRecipientQrVersion());
         debit.setMerchantAccountId(bankService.configuredMerchantAccountId());
         assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),debit,r.getAmount(),issued.getTransferContent()));
         debit.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
@@ -2607,6 +2608,179 @@ class ReservationScenarioIntegrationTest {
         assertEquals(FinancialPostingKind.REFUND_ALLOCATED,classified.getPostingKind());
         assertEquals(original.getBusinessDate(),classified.getBusinessDate());
         assertTrue(classified.getPostedAtUtc().isAfter(debit.getProviderOccurredAtUtc()));
+    }
+
+    private ReviewBankDebitRequest conclusion(PaymentRefund r, PaymentProviderEvent e,
+            ReviewBankDebitRequest.Finding result, String ref) {
+        var dest = r.getRecipient();
+        var status = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
+        return new ReviewBankDebitRequest(r.getVersion(),e.getId(),e.getVersion(),r.getRecipientQrVersion(),
+                dest.getId(),dest.getVersion(),status.snapshot(),result,ref,switch(result) {
+            case BANK_DELAY -> ReviewBankDebitRequest.Confirmation.ORIGINAL_PAYMENT_AND_DESTINATION;
+            case NOT_DEBITED -> ReviewBankDebitRequest.Confirmation.REJECTED_NO_LATE_DEBIT;
+            case RETURNED -> ReviewBankDebitRequest.Confirmation.RETURN_FINAL_NO_LATE_DEBIT;
+            case WRONG_DESTINATION -> ReviewBankDebitRequest.Confirmation.VERIFIED_MISDIRECTED;
+            case PENDING -> null;
+        });
+    }
+
+    private String traceNumber() { return "BANK-" + suffix(); }
+
+    @Test
+    void cancellationDebitEvidenceAndRoleAreRequiredEvenWithTheRightAmount() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var e = observedConflict(r,manager);
+        var pay = ReviewBankDebitRequest.Finding.BANK_DELAY;
+        var req = conclusion(r,e,pay,traceNumber());
+        var bad = conclusion(r,e,pay,"Đã gửi tra soát");
+        var staff = userRepository.save(staff());
+        assertThrows(AccessDeniedException.class,()->paymentRefundService.reviewDebit(r.getId(),req,staff));
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),bad,manager));
+        var pending = conclusion(r,e,ReviewBankDebitRequest.Finding.PENDING,"Chờ ngân hàng tra soát");
+        paymentRefundService.reviewDebit(r.getId(),pending,manager);
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),req,manager));
+        assertEquals(0,postedRefunds(r.getId()));
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),manager,BANK_SCREEN));
+        var finalCommand = conclusion(r,e,pay,traceNumber());
+        var response = paymentRefundService.reviewDebit(r.getId(),finalCommand,manager);
+        assertEquals(RefundStatus.SUCCEEDED,r.getStatus());
+        assertEquals(50000L,r.disbursedAmount());
+        assertEquals(e.getId(),r.getCompletionProviderEvent().getId());
+        assertEquals(e.getProviderOccurredAtUtc(),r.getManualTransferredAtUtc());
+        assertEquals(r.getPayoutEvidence().receiver(),response.getCancellationReceipt().deliveredTo());
+        assertEquals(1,postedRefunds(r.getId()));
+        assertEquals(2,paymentRefundService.getManualDetails(r.getId()).getDebitReview().history().size());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),finalCommand,manager));
+    }
+
+    @Test
+    void wrongDestinationAndStaleRevisionNeverSettleACancellation() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var e = observedConflict(r,manager);
+        var wrong = conclusion(r,e,ReviewBankDebitRequest.Finding.WRONG_DESTINATION,traceNumber());
+        paymentRefundService.reviewDebit(r.getId(),wrong,manager);
+        var paid = conclusion(r,e,ReviewBankDebitRequest.Finding.BANK_DELAY,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),paid,manager));
+        assertThrows(AppException.class,()->recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),"Chưa đủ căn cứ"));
+        var view = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
+        assertTrue(view.wrongDestination());
+        assertNull(r.getActualRefundAmount());
+        assertEquals(0,postedRefunds(r.getId()));
+    }
+
+    @Test
+    void independentConfirmationMustBelongToOneSourceAndOneBankDebit() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var e = observedConflict(r,admin);
+        var pay = ReviewBankDebitRequest.Finding.BANK_DELAY;
+        var first = conclusion(r,e,pay,traceNumber());
+        var incomplete = new ReviewBankDebitRequest(first.version(),first.eventId(),first.eventVersion(),
+                first.revision(),first.recipientId(),first.recipientVersion(),first.snapshot(),pay,first.evidence(),null);
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),incomplete,admin));
+        var other = cancelledAdvance(false);
+        var second = observedConflict(other,admin);
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(other.getId(),first,admin));
+        var extra = outgoingFor(r);
+        extra.setRefundAttempt(e.getRefundAttempt());
+        extra.setMerchantAccountId(e.getMerchantAccountId());
+        extra.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        paymentProviderEventRepository.saveAndFlush(extra);
+        journal.postUnmatchedProviderMovement(extra);
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),first,admin));
+        paymentRefundService.reviewDebit(r.getId(),conclusion(r,e,pay,first.evidence()),admin);
+        var remaining = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
+        assertEquals(0,remaining.pendingAmount());
+        assertEquals(50000L,remaining.unallocated());
+        assertEquals(extra.getId(),remaining.debits().get(0).id());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),conclusion(r,extra,pay,traceNumber()),admin));
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(other.getId(),conclusion(other,second,pay,first.evidence()),admin));
+        assertEquals(1,postedRefunds(r.getId()));
+        assertEquals(0,postedRefunds(other.getId()));
+    }
+
+    @Test
+    void aDifferentSignedAttemptCannotBeApprovedAsCurrentEvenAfterAReport() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var e = observedConflict(r,admin);
+        e.setRefundAttempt(r.getRefundCode()+" TK"+(r.getRecipientQrVersion()+1));
+        paymentProviderEventRepository.saveAndFlush(e);
+        var req = conclusion(r,e,ReviewBankDebitRequest.Finding.BANK_DELAY,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),req,admin));
+        assertFalse(paymentRefundService.getManualDetails(r.getId()).getDebitReview().debits().get(0).eligible());
+        assertNull(r.getActualRefundAmount());
+    }
+
+    @Test
+    void negativeBankAnswerDoesNotAuthorizeAnotherAttemptOnItsOwn() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var e = observedConflict(r,manager);
+        var oldTk = r.getRecipientQrVersion();
+        var choice = conclusion(r,e,ReviewBankDebitRequest.Finding.NOT_DEBITED,traceNumber());
+        paymentRefundService.reviewDebit(r.getId(),choice,manager);
+        assertEquals(RefundStatus.FAILED,r.getStatus());
+        assertNotNull(r.getNoPayoutVerifiedAt());
+        assertNull(r.getActualRefundAmount());
+        assertNotNull(entries.findBySourceTypeAndSourceIdAndPostingKind(FinancialSourceType.PAYMENT_PROVIDER_EVENT,
+                e.getId(),FinancialPostingKind.REVERSAL).orElseThrow().getReversalOfEntry());
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),manager,BANK_SCREEN));
+        assertThrows(AppException.class,()->recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),
+                "Không mở từ tab cũ",choice.version(),manager));
+        recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),"Ngân hàng đã xác minh không trích",r.getVersion(),manager);
+        assertEquals("REOPEN",paymentRefundService.getManualDetails(r.getId()).getDebitReview().history().get(1).finding());
+        assertNotEquals(oldTk,r.getRecipientQrVersion());
+        assertNull(r.getPayoutStartedAt());
+        assertEquals(RefundStatus.REQUESTED,r.getStatus());
+        var late = outgoingFor(r);
+        late.setRefundAttempt(r.getRefundCode()+" TK"+oldTk);
+        paymentProviderEventRepository.saveAndFlush(late);
+        assertThrows(AppException.class,()->paymentRefundService.beginBankPayout(r.getId(),r.getVersion(),manager,BANK_SCREEN));
+        assertNull(r.getActualRefundAmount());
+    }
+
+    private PaymentProviderEvent returnEvent(PaymentRefund r, PaymentProviderEvent out, long amount) {
+        var credit = outgoingFor(r);
+        credit.setPaymentCode(null);
+        credit.setTransferType("in");
+        credit.setAmount(amount);
+        credit.setMerchantAccountId(out.getMerchantAccountId());
+        credit.setRefundAttempt(out.getRefundAttempt());
+        credit.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        paymentProviderEventRepository.saveAndFlush(credit);
+        journal.postUnmatchedProviderMovement(credit);
+        return credit;
+    }
+
+    @Test
+    void returnedFundsRequireTheWholeAmountAndUnusedBankCredits() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var e = observedConflict(r,manager);
+        var action = ReviewBankDebitRequest.Finding.RETURNED;
+        var first = returnEvent(r,e,30000);
+        var partial = conclusion(r,e,action,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),partial,manager));
+        var rest = returnEvent(r,e,20000);
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),partial,manager));
+        rest.setPaymentTransaction(r.getPaymentTransaction());
+        paymentProviderEventRepository.saveAndFlush(rest);
+        var used = conclusion(r,e,action,traceNumber());
+        assertThrows(AppException.class,()->paymentRefundService.reviewDebit(r.getId(),used,manager));
+        rest.setPaymentTransaction(null);
+        paymentProviderEventRepository.saveAndFlush(rest);
+        paymentRefundService.reviewDebit(r.getId(),conclusion(r,e,action,traceNumber()),manager);
+        assertEquals(RefundStatus.FAILED,r.getStatus());
+        assertEquals(PaymentProviderEventStatus.PROCESSED,first.getStatus());
+        assertEquals(PaymentProviderEventStatus.PROCESSED,rest.getStatus());
+        assertEquals(0,r.disbursedAmount());
+        assertEquals(50000L,r.getPaymentTransaction().getAmount());
+        var other = outgoingFor(r);
+        paymentProviderEventRepository.saveAndFlush(other);
+        assertThrows(AppException.class,()->recovery.resumeVerifiedPayout(r.getReservation().getId(),r.getId(),"Báo nợ mới"));
     }
 
     private PaymentRefund heldCancellation() {

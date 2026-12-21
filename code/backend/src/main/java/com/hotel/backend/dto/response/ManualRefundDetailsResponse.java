@@ -72,5 +72,9 @@ public class ManualRefundDetailsResponse {
     private String confirmedBy;
     private String fallbackReason;
     private String completionMethod;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private BankDebitReview debitReview;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long debitRevision;
     private String bankReferenceCode;
 }

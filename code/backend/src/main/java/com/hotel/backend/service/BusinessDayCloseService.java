@@ -245,6 +245,10 @@ public class BusinessDayCloseService {
                 accountTotals,
                 FinancialEntryDirection.CREDIT,
                 EnumSet.of(FinancialAccountCode.CASH_ON_HAND, FinancialAccountCode.BANK_SEPAY));
+        // Keep cash totals in the journal, but exclude suspense, technical reversals and
+        // money returned by the bank from guest payments and completed refunds.
+        paymentReceived = paymentReceived.subtract(nullSafeMoney(entryRepository.nonPaymentCredits(businessDate)));
+        refundCompleted = refundCompleted.subtract(nullSafeMoney(entryRepository.nonRefundDebits(businessDate)));
         BigDecimal recognizedRevenue = sumAccountTotals(
                 accountTotals,
                 FinancialEntryDirection.CREDIT,

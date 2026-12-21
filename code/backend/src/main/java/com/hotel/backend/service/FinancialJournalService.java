@@ -205,6 +205,40 @@ public class FinancialJournalService {
                 FinancialPostingKind.PROVIDER_CASH_OBSERVED);
     }
 
+    boolean unallocated(PaymentProviderEvent event) {
+        var original = observedMovement(event);
+        if (original == null || event.getAmount() == null || event.getAmount() <= 0 ||
+                original.getTotalDebit().compareTo(BigDecimal.valueOf(event.getAmount())) != 0 ||
+                !original.getDetailJson().path("transferType").asText().equalsIgnoreCase(event.getTransferType()))
+            return false;
+        return java.util.stream.Stream.of(FinancialPostingKind.REVERSAL, FinancialPostingKind.REFUND_ALLOCATED,
+                FinancialPostingKind.PAYMENT_ALLOCATED).noneMatch(kind ->
+                existing(FinancialSourceType.PAYMENT_PROVIDER_EVENT, event.getId(), kind) != null);
+    }
+
+    /** Clear the immutable observation. Only a correction of a nonexistent or duplicate
+     * movement reverses the bank leg. A genuine return clears through both observed legs. */
+    void clearObservation(PaymentRefund r, PaymentProviderEvent movement, PaymentProviderEvent originalDebit,
+                          boolean reverse, String finding) {
+        if (!unallocated(movement)) throw invalid("Giao dịch không còn khoản treo để đối soát.");
+        var original = observedMovement(movement);
+        boolean outgoing = "out".equalsIgnoreCase(movement.getTransferType());
+        var kind = reverse ? FinancialPostingKind.REVERSAL :
+                outgoing ? FinancialPostingKind.REFUND_ALLOCATED : FinancialPostingKind.PAYMENT_ALLOCATED;
+        var amount = original.getTotalDebit();
+        var offset = reverse ? FinancialAccountCode.BANK_SEPAY : FinancialAccountCode.BANK_RETURN_CLEARING;
+        var suspense = FinancialAccountCode.UNRECONCILED_FUNDS;
+        String note = reverse ? "Điều chỉnh báo nợ đã ghi tạm" :
+                outgoing ? "Ghép khoản đã chuyển và được trả về" : "Tiền ngân hàng trả lại đúng lần chuyển";
+        var detail = objectMapper.createObjectNode().put("refundId", r.getId())
+                .put("observedEntry", original.getId()).put("finding", finding)
+                .put("outgoingEvent", originalDebit.getId());
+        createEntry(new EntryDraft(FinancialSourceType.PAYMENT_PROVIDER_EVENT, movement.getId(), kind,
+                clock.instant(), true, note, r.getReservation(), r.getPaymentTransaction(), null, null,
+                movement, detail, List.of(debit(outgoing ? offset : suspense, amount, note),
+                credit(outgoing ? suspense : offset, amount, note))), original, reverse ? original : null);
+    }
+
     @Transactional
     public FinancialJournalEntry postInvoice(ReservationInvoice invoice) {
         if (invoice == null || invoice.getId() == null) {

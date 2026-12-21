@@ -330,6 +330,8 @@ public class ReservationCancellationService {
         var booking = locked(id);
         var refund = refunds.findByIdForUpdate(refundId).filter(r -> !r.isVoidedByRestoration()
                 && refunds.findAggregateReservationId(r.getId()).filter(booking.getId()::equals).isPresent()).orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
+        if (refund.getDebitReviewSequence()!=null && bankEvents.blocksPayout(refund))
+            throw invalid("Đang có báo nợ cần đối soát trên phiếu hoàn.");
         if (refund.getNoPayoutVerifiedAt() != null && refund.getStatus() == RefundStatus.FAILED) return;
         if ((booking.getStatus() != ReservationStatus.CANCELLED && !refund.isPayoutReconciliationRequired())
                 || refund.getStatus() == RefundStatus.CANCELLED || refund.getStatus() == RefundStatus.SUCCEEDED
@@ -361,6 +363,10 @@ public class ReservationCancellationService {
     }
 
     public void resumeVerifiedPayout(long id, String refundId, String reason) {
+        resumeVerifiedPayout(id, refundId, reason, null, null);
+    }
+
+    public void resumeVerifiedPayout(long id, String refundId, String reason, Long version, User user) {
         var booking = locked(id);
         var r = refunds.findByIdForUpdate(refundId).filter(row ->
                 refunds.findAggregateReservationId(row.getId()).filter(booking.getId()::equals).isPresent())
@@ -371,6 +377,17 @@ public class ReservationCancellationService {
         if (r.cancellationAllocation() && (r.isPayoutReconciliationRequired() || ledger.hasOutgoingEvidence(r)))
             throw invalid("Có báo nợ mới cần đối soát trước khi mở lại khoản hoàn.");
         checkFunds(List.of(r));
+        if (r.getDebitReviewSequence()!=null && r.cancellationAllocation()) {
+            if (!CancellationPayee.linked(r) || r.getCompletionProviderEvent()!=null || r.getActualRefundAmount()!=null ||
+                    r.getManualTransferredAtUtc()!=null || r.getProviderRefundTxnId()!=null)
+                throw invalid("Kiểm tra lại kết quả chuyển tiền.");
+            ledger.recordCancellationReopen(r, version, user);
+            r.setRecipientQrVersion(Math.max(r.getVersion(), Objects.requireNonNullElse(r.getRecipientQrVersion(),0L))+1);
+            r.setPayoutStartedAt(null);
+            r.setCashScreenHash(null);
+            r.setBankPayoutUserId(null);
+            r.setMessage("Đã mở lại, kiểm tra người nhận và tài khoản trước khi chuyển.");
+        }
         r.setNoPayoutVerifiedAt(null);
         r.setPayoutStartedBy(null);
         r.setManualFallbackOpenedAtUtc(null);

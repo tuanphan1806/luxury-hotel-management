@@ -75,6 +75,22 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
         return started != null && amount != null && hasIncompleteLegacyDebit(amount, started);
     }
 
+    @Query("""
+        select e from PaymentProviderEvent e where e.refundAttempt like concat(:code, ' TK%')
+        and e.paymentCode is null and lower(e.transferType) = 'in'
+        and e.status <> com.hotel.backend.constant.PaymentProviderEventStatus.PROCESSED
+        """)
+    List<PaymentProviderEvent> pendingReturns(@Param("code") String code);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        select e from PaymentProviderEvent e where
+        (e.paymentCode = :code and lower(e.transferType) = 'out')
+        or (e.refundAttempt like concat(:code, ' TK%') and lower(e.transferType) = 'in')
+        order by e.id
+        """)
+    List<PaymentProviderEvent> lockMovements(@Param("code") String code);
+
     // A general review dismissal is not a reversal. Only a documented correction
     // of the observed posting may release an outgoing cancellation debit.
     @Query("""
@@ -82,14 +98,18 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
         and (e.status <> com.hotel.backend.constant.PaymentProviderEventStatus.IGNORED or exists
           (select j.id from FinancialJournalEntry j where j.providerEvent = e and
            j.postingKind = com.hotel.backend.constant.FinancialPostingKind.PROVIDER_CASH_OBSERVED))
+        and not exists (select d.id from CancellationDebitDecision d where d.eventId=e.id
+            and d.finding in ('NOT_DEBITED','RETURNED','BANK_DELAY'))
         and not exists (select v.id from FinancialJournalEntry v where v.providerEvent = e and
            v.postingKind = com.hotel.backend.constant.FinancialPostingKind.REVERSAL and v.reversalOfEntry.providerEvent = e)
         """)
     List<PaymentProviderEvent> cancellationDebits(@Param("code") String code);
 
     default boolean blocksPayout(PaymentRefund refund) {
-        return refund.cancellationAllocation() ? !cancellationDebits(refund.getRefundCode()).isEmpty()
-                : hasOutgoingRefundEvidence(refund.getRefundCode());
+        if (!refund.cancellationAllocation() || refund.requiresCashClaim())
+            return hasOutgoingRefundEvidence(refund.getRefundCode());
+        return !cancellationDebits(refund.getRefundCode()).isEmpty()
+                || !pendingReturns(refund.getRefundCode()).isEmpty();
     }
 
     default boolean hasOutgoingRefundEvidence(String refundCode) {
