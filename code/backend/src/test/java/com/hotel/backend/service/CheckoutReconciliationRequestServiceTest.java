@@ -29,6 +29,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -177,6 +178,32 @@ class CheckoutReconciliationRequestServiceTest {
         assertThat(pending.getResolutionReasonCode()).isEqualTo("INVALID_REQUEST");
         assertThat(pending.getResolvedAtUtc()).isNotNull();
         verify(sePayService, never()).manuallyReconcileReviewEvent(any(), any(), any());
+    }
+
+    @Test
+    void linkedReceiptMustResolveTheWholeDiscrepancyBeforeApproval() {
+        User admin = admin();
+        CheckoutReconciliationResolutionRequest resolution = new CheckoutReconciliationResolutionRequest();
+        resolution.setApprove(true);
+        resolution.setCorrectionType(CheckoutCorrectionType.LINK_EXISTING_PAYMENT);
+        resolution.setPaymentProviderEventId("provider-event-41");
+        resolution.setPaymentTransactionId("payment-41");
+        resolution.setReasonCode("PROVIDER_EVENT_RECOVERED");
+        resolution.setNote("Receipt matches the original QR, but the final balance has changed.");
+        when(requestRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(pending));
+        when(reservationRepository.findByIdForUpdate(42L)).thenReturn(Optional.of(reservation));
+        when(reservationService.getCheckoutReconciliation(42L, admin))
+                .thenReturn(mismatch(70_000L, 0L), mismatch(70_000L, 41_000L));
+
+        assertThatThrownBy(() -> service.resolve(11L, resolution, admin))
+                .isInstanceOfSatisfying(AppException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INVALID_REQUEST))
+                .hasMessageContaining("chưa giải quyết hết sai lệch");
+
+        verify(sePayService).linkCheckoutPayment(eq("provider-event-41"), any(), eq(admin), eq(42L));
+        verify(requestRepository, never()).save(any());
+        assertThat(pending.getStatus()).isEqualTo(CheckoutReconciliationRequestStatus.PENDING);
+        assertThat(pending.getCorrectionDetailJson()).isNull();
     }
 
     @Test
