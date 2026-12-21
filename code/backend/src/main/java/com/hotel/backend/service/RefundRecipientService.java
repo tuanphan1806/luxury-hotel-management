@@ -229,10 +229,17 @@ public class RefundRecipientService {
     }
 
     @Transactional(readOnly = true)
-    public RefundRecipientResponse getMaskedForRefund(
-            String refundId,
-            User currentUser,
-            String guestToken) {
+    public RefundRecipientResponse getRecipientForDisplay(String refundId, User currentUser, String guestToken) {
+        return readRecipient(refundId, currentUser, guestToken, true);
+    }
+
+    @Transactional(readOnly = true)
+    public RefundRecipientResponse getMaskedForRefund(String refundId, User currentUser, String guestToken) {
+        return readRecipient(refundId, currentUser, guestToken, false);
+    }
+
+    private RefundRecipientResponse readRecipient(
+            String refundId, User currentUser, String guestToken, boolean forDisplay) {
         PaymentRefund refund = refundRepository.findById(refundId)
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy yêu cầu hoàn tiền"));
@@ -244,7 +251,9 @@ public class RefundRecipientService {
                     "Refund unmatched chỉ Staff/Admin được xem người nhận");
         }
         RefundRecipient recipient = refund.getRecipient();
-        if (recipient == null) {
+        // A legacy snapshot can belong to another transfer on this same booking.
+        // Keep write replay intact. The editor must start empty for an unconfirmed source.
+        if (recipient == null || (forDisplay && !refund.isRecipientLocked() && refund.needsRecipientConfirmation())) {
             boolean editable = canEditRecipient(refund);
             return RefundRecipientResponse.builder()
                     .refundId(refundId)

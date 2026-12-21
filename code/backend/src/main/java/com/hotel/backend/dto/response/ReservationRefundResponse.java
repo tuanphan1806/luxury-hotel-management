@@ -56,7 +56,8 @@ public class ReservationRefundResponse {
                         && refund.getNoPayoutVerifiedAt() == null && (refund.isPayoutReconciliationRequired() || refund.getPayoutStartedAt() != null || refund.isManualFallbackOpen()
                         || refund.getProofAsset() != null || refund.getStatus() == RefundStatus.FAILED || refund.getStatus() == RefundStatus.PROCESSING || refund.getStatus() == RefundStatus.MANUAL_REVIEW))
                 .verifiedUnpaid(!refund.hasCashResponsibility() && refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
-                .bankSummary(refund.getRecipient() == null ? null
+                .bankSummary(refund.getRecipient() == null
+                        || (!refund.isRecipientLocked() && refund.needsRecipientConfirmation()) ? null
                         : refund.getRecipient().getBankName() + " ****" + refund.getRecipient().getAccountNumberLast4())
                 .completionMethod(refund.getCompletionMethod())
                 .channel(refund.getChannel())

@@ -6,6 +6,8 @@ import com.hotel.backend.entity.PaymentProviderEvent;
 import com.hotel.backend.entity.PaymentRefund;
 import com.hotel.backend.constant.RefundChannel;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -19,6 +21,21 @@ import java.util.Collection;
 import java.util.EnumSet;
 
 public interface PaymentProviderEventRepository extends JpaRepository<PaymentProviderEvent, String> {
+    // Search only identifiers visible to reviewers, never webhook payloads or account numbers.
+    @Query("""
+            select e from PaymentProviderEvent e left join e.paymentTransaction tx
+            where e.provider = :provider and e.status = :status
+              and (:term = '' or locate(lower(:term), lower(e.id)) > 0
+                or locate(lower(:term), lower(e.providerEventId)) > 0
+                or locate(lower(:term), lower(e.providerReference)) > 0
+                or locate(lower(:term), lower(e.bankReferenceCode)) > 0
+                or locate(lower(:term), lower(e.paymentCode)) > 0
+                or locate(lower(:term), lower(tx.id)) > 0)
+            order by e.createdAt, e.id
+            """)
+    Page<PaymentProviderEvent> reviewPage(@Param("provider") PaymentProvider provider,
+            @Param("status") PaymentProviderEventStatus status, @Param("term") String term, Pageable page);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT event FROM PaymentProviderEvent event WHERE event.id = :id")
     Optional<PaymentProviderEvent> findByIdForUpdate(@Param("id") String id);

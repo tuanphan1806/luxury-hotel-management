@@ -271,7 +271,8 @@ public class BookingNoticeService {
                 ? "STAFF_REJECTED" : booking.getStatus().name();
         return new GuestView(booking.getId(), booking.getReservationCode(), visibleStatus, row.getNotificationType(),
                 row.getRefundId(), r == null ? null : r.getAmount(), r == null ? null : r.getStatus().name(), editable,
-                r == null || r.getRecipient() == null ? null : recipients.masked(r.getRecipient(), false),
+                r == null || r.getRecipient() == null || (editable && r.needsRecipientConfirmation())
+                        ? null : recipients.masked(r.getRecipient(), false),
                 booking.getCheckIn(), booking.getCheckOut(), r != null && r.isWaitingForRecipientCorrection(),
                 r == null ? null : r.getPayoutStartedAt(), r != null && r.isPayoutReconciliationRequired());
     }

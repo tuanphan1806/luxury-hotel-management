@@ -274,6 +274,35 @@ public class SePayService {
                 .toList();
     }
 
+    public record ReviewPage(List<SePayReviewEventResponse> items, long total, int pages) {}
+
+    @Transactional(readOnly = true)
+    public ReviewPage reviewPage(String term, int page, int size) {
+        if (term.length() > 128 || size < 1 || size > 50 || page < 0 || (long) page * size > Integer.MAX_VALUE) {
+            throw new AppException(ErrorCode.INVALID_REQUEST);
+        }
+        var rows = providerEventRepository.reviewPage(PaymentProvider.SEPAY,
+                PaymentProviderEventStatus.REVIEW_REQUIRED, term.trim(), PageRequest.of(page, size));
+        return new ReviewPage(rows.stream().map(e -> SePayReviewEventResponse.from(e, cancellationDebit(e)))
+                .toList(), rows.getTotalElements(), rows.getTotalPages());
+    }
+
+    public record MatchTarget(String transactionId, String transactionReference, String reservationCode,
+                              Long amount, PaymentStatus status, LocalDateTime createdAt) {}
+
+    // Exact, unique QR reference or internal ID. Matching still requires an explicit choice and PATCH.
+    @Transactional(readOnly = true)
+    public List<MatchTarget> matchTargets(String code) {
+        if (code.isBlank() || code.length() > 128) throw new AppException(ErrorCode.INVALID_REQUEST);
+        return java.util.stream.Stream.of(transactionRepository.findByTxnRef(code.trim()),
+                        transactionRepository.findById(code.trim()))
+                .flatMap(java.util.Optional::stream)
+                .filter(tx -> tx.getProvider() == PaymentProvider.SEPAY)
+                .map(tx -> new MatchTarget(tx.getId(), tx.getTxnRef(), tx.getReservation().getReservationCode(),
+                        tx.getAmount(), tx.getStatus(), tx.getCreatedAt()))
+                .distinct().toList();
+    }
+
     @Transactional(readOnly = true)
     public SePayReviewEventResponse getReviewEvent(String eventId) {
         PaymentProviderEvent event = providerEventRepository.findById(eventId)

@@ -138,7 +138,22 @@ public class PaymentController {
         return ResponseEntity.ok(Map.of("success", true));
     }
 
-    @GetMapping("/sepay/events/review")
+    @GetMapping(value = "/sepay/events/review", params = {"page", "!target"})
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<SePayService.ReviewPage> getSePayReviewPage(
+            @RequestParam int page, @RequestParam(defaultValue = "10") int size,
+            @RequestParam(defaultValue = "") String q) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(sePayService.reviewPage(q, page, size));
+    }
+
+    @GetMapping(value = "/sepay/events/review", params = {"target", "!page"})
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<List<SePayService.MatchTarget>> findSePayMatchTargets(@RequestParam String target) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(sePayService.matchTargets(target));
+    }
+
+    @GetMapping(value = "/sepay/events/review", params = {"!page", "!q", "!target"})
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<List<SePayReviewEventResponse>> getSePayReviewQueue() {
         return ResponseEntity.ok()
@@ -395,7 +410,7 @@ public class PaymentController {
             @RequestHeader(value = "X-Guest-Token", required = false) String guestToken) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(refundRecipientService.getMaskedForRefund(
+                .body(refundRecipientService.getRecipientForDisplay(
                         refundId, currentUser, guestToken));
     }
 

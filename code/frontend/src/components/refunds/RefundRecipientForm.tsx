@@ -7,11 +7,19 @@ import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotenc
 import type { CustomerRefund } from "./RefundProgressCard";
 import BankAccountFields from "@/components/forms/BankAccountFields";
 
+export function recipientAvailable(row: CustomerRefund) {
+  return row.refundId && row.channel === "MANUAL_BANK_TRANSFER"
+    && !row.recipientLocked && !row.payoutReconciliationRequired && !row.needsPayoutReview
+    && !row.awaitingStaffConfirmation
+    && ["AWAITING_CUSTOMER_INFO", "REQUESTED", "READY_FOR_MANUAL_TRANSFER"].includes(row.status);
+}
+
 export type RefundRoute = "NONE" | "MANUAL_BANK_TRANSFER" | "CASH_AT_COUNTER" | "MIXED";
 export type RefundDestinationStatus = "NOT_REQUIRED" | "REQUIRED" | "SUBMITTED" | "VERIFIED";
 type RefundRecipientApiStatus = RefundDestinationStatus | "REJECTED" | "SUPERSEDED";
 
 interface RefundRecipientPayload {
+  reservationId?: number;
   refundId?: string;
   bankCode?: string;
   bankName?: string;
@@ -57,15 +65,17 @@ const unwrapData = <T,>(payload: unknown): T => {
 };
 
 export default function RefundRecipientForm(props: RefundRecipientFormProps) {
-  const active = props.refunds?.filter(r => r.channel === "MANUAL_BANK_TRANSFER" && r.status !== "CANCELLED");
-  if ((props.refunds?.length || 0) > 1 && active?.length) return <div className="space-y-3">{active.map(r =>
-    <div key={r.refundId}><p className="mb-1 text-sm font-bold">{r.refundCode} · {r.amount.toLocaleString("vi-VN")} đ</p>
-      <RecipientFields {...props} refundId={r.refundId} correctionRequested={r.waitingForRecipientCorrection}
-        status={r.bankSummary ? "SUBMITTED" : r.recipientLocked ? "NOT_REQUIRED" : "REQUIRED"} bankSummary={r.bankSummary}/></div>
-  )}</div>;
-  const selected = props.refundId || active?.[0]?.refundId;
-  return <RecipientFields key={[props.reservationId, selected, props.noticeId].join(":")} {...props} refundId={selected}
-    correctionRequested={props.correctionRequested ?? active?.[0]?.waitingForRecipientCorrection}/>;
+  if (props.refunds?.length && !props.refundId && !props.noticeId) {
+    return <>{props.refunds.filter(recipientAvailable).map(row => (
+      <div key={row.refundId}>
+        <p>{row.refundCode} · {row.amount.toLocaleString("vi-VN")} đ</p>
+        <RecipientFields {...props} refundId={row.refundId} bankSummary={row.bankSummary}
+          status={row.bankSummary ? "SUBMITTED" : "REQUIRED"} correctionRequested={row.waitingForRecipientCorrection} />
+      </div>
+    ))}</>;
+  }
+  const key = [props.reservationId, props.refundId, props.noticeId].join(":");
+  return <RecipientFields key={key} {...props} />;
 }
 
 function RecipientFields({
@@ -90,7 +100,8 @@ function RecipientFields({
   const [currentStatus, setCurrentStatus] = useState<RefundRecipientApiStatus>(status);
   const [isEditing, setIsEditing] = useState(correctionRequested || status === "REQUIRED");
   const [locked, setLocked] = useState<boolean>();
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -105,18 +116,19 @@ function RecipientFields({
   );
   const readRecipient = useCallback(async () => {
     const response = await client.get(endpoint, requestConfig);
-    if (noticeId) return { ...response.data.recipient, required: !response.data.recipient, locked: !response.data.canEdit } as RefundRecipientPayload;
-    return unwrapData<RefundRecipientPayload>(response.data);
-  }, [client, endpoint, noticeId, requestConfig]);
+    if (noticeId) {
+      if (response.data?.reservationId !== reservationId) throw new Error("Invalid notice");
+      return { ...response.data.recipient, required: !response.data.recipient, locked: !response.data.canEdit } as RefundRecipientPayload;
+    }
+    const row = unwrapData<RefundRecipientPayload>(response.data);
+    if (!row || (row.reservationId != null && row.reservationId !== reservationId)
+      || (row.refundId != null && refundId && row.refundId !== refundId)
+      || (refundId && typeof row.locked !== "boolean")) throw new Error("Invalid recipient");
+    return row;
+  }, [client, endpoint, noticeId, requestConfig, refundId, reservationId]);
 
   useEffect(() => {
-    setCurrentStatus(status);
-    setSummary(bankSummary || "");
-    setIsEditing(correctionRequested || status === "REQUIRED");
-  }, [bankSummary, status, correctionRequested]);
-
-  useEffect(() => {
-    if (!requiresManualDestination || currentStatus === "REQUIRED") return;
+    if (!requiresManualDestination || status === "NOT_REQUIRED") return;
 
     let active = true;
     const loadRecipient = async () => {
@@ -134,10 +146,12 @@ function RecipientFields({
         );
         const recipientStatus = recipient.status || recipient.refundDestinationStatus;
         if (recipientStatus) setCurrentStatus(recipientStatus);
-        if (recipient.required || recipientStatus === "REJECTED" || recipientStatus === "SUPERSEDED") setIsEditing(true);
-      } catch (loadError: unknown) {
+        setIsEditing(!recipient.locked && (correctionRequested || !!recipient.required
+          || recipientStatus === "REJECTED" || recipientStatus === "SUPERSEDED"));
+      } catch {
         if (active) {
-          setError(getApiErrorMessage(loadError, localize("Không thể tải thông tin nhận hoàn tiền.", "Could not load refund recipient details.")));
+          setLocked(undefined);
+        setError(localize("Chưa xác minh được quyền sửa khoản hoàn này. Hãy kiểm tra lại đường dẫn hoặc tải lại.", "Unable to verify access to this refund. Check your link or reload."));
         }
       } finally {
         if (active) setIsLoading(false);
@@ -148,9 +162,19 @@ function RecipientFields({
     return () => {
       active = false;
     };
-  }, [currentStatus, localize, readRecipient, requiresManualDestination]);
+  }, [attempt, correctionRequested, localize, readRecipient, requiresManualDestination, status]);
 
   if (!requiresManualDestination || currentStatus === "NOT_REQUIRED") return null;
+
+  if (isLoading) return <form aria-busy="true" aria-labelledby={titleId} onSubmit={event => event.preventDefault()}>
+    <p id={titleId} role="status">{localize("Đang kiểm tra tài khoản nhận hoàn…", "Checking refund account…")}</p>
+  </form>;
+  if (locked === undefined && error) return <div role="alert" className="text-sm text-rose-900">
+    {error} <button type="button" className="min-h-11 font-bold underline" onClick={() => setAttempt(value => value + 1)}>{localize("Thử đọc lại", "Retry lookup")}</button>
+  </div>;
+  if (locked && !summary) return <p role="status" className="text-sm">
+    {localize("Đã khóa thông tin nhận tiền. Vui lòng liên hệ khách sạn để kiểm tra khoản hoàn.", "Refund details are locked. Contact the hotel to check this refund.")}
+  </p>;
 
   const startEditing = async () => {
     setIsLoading(true);
@@ -162,8 +186,9 @@ function RecipientFields({
       setBankCode(recipient.bankCode || "");
       setBankName(recipient.bankName || "");
       setIsEditing(!recipient.locked);
-    } catch (loadError) {
-      setError(getApiErrorMessage(loadError, localize("Không thể tải thông tin nhận hoàn tiền.", "Could not load refund recipient details.")));
+    } catch {
+      setLocked(undefined);
+        setError(localize("Chưa xác minh được quyền sửa khoản hoàn này. Hãy kiểm tra lại đường dẫn hoặc tải lại.", "Unable to verify access to this refund. Check your link or reload."));
     } finally {
       setIsLoading(false);
     }
@@ -187,6 +212,7 @@ function RecipientFields({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (locked || isSaving || !isEditing) return;
     const validationError = validate();
     if (validationError) {
       setError(validationError);
@@ -225,13 +251,15 @@ function RecipientFields({
       setLocked(recipient.locked);
       setAccountNumber("");
       setIsEditing(false);
-      setSuccess(localize("Đã lưu thông tin nhận hoàn tiền an toàn.", "Refund recipient details were saved securely."));
+      setSuccess(refundId || noticeId
+        ? localize("Đã lưu tài khoản nhận tiền. Khoản hoàn đang chờ xử lý.", "Account saved. The refund is pending.")
+        : localize("Đã lưu tài khoản nhận tiền. Khách sạn sẽ kiểm tra yêu cầu.", "Account saved. The hotel will review the request."));
       onSaved?.({ ...recipient, refundId: refundId || recipient.refundId, refundBankSummary: nextSummary, refundDestinationStatus: nextStatus });
     } catch (saveError: unknown) {
       setError(getApiErrorMessage(saveError, localize("Không thể lưu thông tin nhận hoàn tiền.", "Could not save refund recipient details.")));
       const latest = await readRecipient().catch(() => undefined);
-      if (latest?.locked) {
-        setLocked(true);
+      if (!latest || latest.locked) {
+        setLocked(latest?.locked);
         setIsEditing(false);
       }
     } finally {
@@ -239,10 +267,10 @@ function RecipientFields({
     }
   };
 
-  if (!isEditing && currentStatus !== "REQUIRED") {
+  if (locked || !isEditing) {
     return (
       <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4" aria-labelledby={titleId}>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3 [overflow-wrap:anywhere]">
           <div>
             <h4 id={titleId} className="text-sm font-bold text-emerald-900">
               {currentStatus === "VERIFIED"
@@ -268,7 +296,7 @@ function RecipientFields({
     <form onSubmit={handleSubmit} className="rounded-xl border border-amber-200 bg-amber-50/65 p-4 sm:p-5" aria-labelledby={titleId} noValidate>
       <div>
         <h4 id={titleId} className="text-base font-bold text-[#0F2A43]">
-          {localize("Thông tin tài khoản nhận hoàn tiền", "Refund recipient bank account")}
+          {correctionRequested ? localize("Sửa tài khoản nhận hoàn", "Correct refund account") : localize("Bổ sung tài khoản nhận hoàn", "Add refund account")}
         </h4>
         <p className="mt-1 text-sm leading-6 text-[#66727C]">
           {localize("Bạn chỉ cần chọn ngân hàng, nhập số tài khoản và họ tên chủ tài khoản. Khách sạn không bao giờ yêu cầu OTP, PIN hoặc mật khẩu ngân hàng.", "Only select the bank and enter the account number and account holder name. The hotel will never ask for an OTP, PIN, or banking password.")}

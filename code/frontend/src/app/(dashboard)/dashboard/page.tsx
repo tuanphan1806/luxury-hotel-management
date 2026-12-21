@@ -407,7 +407,7 @@ export default function DashboardOverview() {
             <h2 id="today-operations-title" className="text-xl font-bold text-[#0F2A43]">{localize("Tình hình hôm nay", "Today at a glance")}</h2>
             <p className="mt-1 text-sm text-[#66727C]">{localize("Số liệu vận hành thực tế, không thay thế trang nghiệp vụ chi tiết.", "Live operational figures; detailed work remains in each workspace.")}</p>
           </div>
-          <span className="hidden text-xs font-bold uppercase tracking-[0.14em] text-[#80632F] sm:block">{role === "ADMIN" ? "ADMIN" : role === "STAFF" ? "STAFF" : ""}</span>
+          <span className="hidden text-xs font-bold uppercase tracking-[0.14em] text-[#80632F] sm:block">{role === "ADMIN" ? localize("Quản lý", "Manager") : role === "STAFF" ? localize("Lễ tân", "Reception") : ""}</span>
         </div>
         {isLoading ? (
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{[0, 1, 2, 3].map((item) => <div key={item} className="ops-panel-strong h-32 animate-pulse rounded-xl" />)}</div>
@@ -509,17 +509,17 @@ export default function DashboardOverview() {
 
           {role === "ADMIN" ? (
             <section className="overflow-hidden rounded-xl border border-[#0F2A43]/15 bg-[#0F2A43] p-5 text-white" aria-labelledby="money-today-title">
-              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#E4C780]">ADMIN{moneySnapshot && ` · ${moneySnapshot.day}`}</p><h2 id="money-today-title" className="mt-1 text-lg font-bold">{localize("Thu chi nhanh", "Money snapshot")}</h2></div><Link href="/dashboard/statistics" className="text-xs font-bold text-[#E4C780] hover:text-white">{localize("Xem báo cáo", "Open report")} →</Link></div>
+              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#E4C780]">{localize("Quản lý", "Manager")}{moneySnapshot && ` · ${moneySnapshot.day}`}</p><h2 id="money-today-title" className="mt-1 text-lg font-bold">{localize("Thu chi nhanh", "Money snapshot")}</h2></div><Link href="/dashboard/statistics" className="text-xs font-bold text-[#E4C780] hover:text-white">{localize("Xem báo cáo", "Open report")} →</Link></div>
               <div className="mt-4 grid grid-cols-3 gap-2">
                 <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Tổng thu", "Income")}</p><p className="mt-1 text-base font-bold tabular-nums">{moneySnapshot ? formatMoney(moneySnapshot.totalIncome) : "—"}</p></div>
                 <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-base font-bold tabular-nums text-rose-200">{moneySnapshot ? formatMoney(moneySnapshot.totalRefund) : "—"}</p></div>
                 <div className="rounded-lg bg-[#B8944F]/20 p-3"><p className="text-[10px] font-bold uppercase text-[#E4C780]">{localize("Thu ròng", "Net receipts")}</p><p className="mt-1 text-base font-bold tabular-nums text-[#F8E7B4]">{moneySnapshot ? formatMoney(moneySnapshot.netRevenue) : "—"}</p></div>
               </div>
-              <p className="mt-3 text-[11px] leading-5 text-white/55">{localize("Tự động tính từ payment và refund hoàn tất; không gồm giao dịch ngân hàng chưa ghép đơn.", "Calculated from completed payments and refunds; unmatched bank events are excluded.")}</p>
+              <p className="mt-3 text-[11px] leading-5 text-white/55">{localize("Chỉ tính các khoản thu và hoàn đã hoàn tất. Giao dịch ngân hàng chưa ghép đơn được loại trừ.", "Only completed payments and refunds count. Unmatched bank transactions are excluded.")}</p>
             </section>
           ) : (
             <section className="ops-panel-strong rounded-xl border p-5" aria-labelledby="cashier-shift-title">
-              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{localize("STAFF · Ca làm việc", "STAFF · Work shift")}</p><h2 id="cashier-shift-title" className="mt-1 text-lg font-bold text-[#0F2A43]">{cashierShift === undefined
+              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{localize("Lễ tân · Ca làm việc", "Reception · Work shift")}</p><h2 id="cashier-shift-title" className="mt-1 text-lg font-bold text-[#0F2A43]">{cashierShift === undefined
                 ? localize("Chưa có thông tin ca", "Shift information unavailable")
                 : cashierShift?.workShiftSessionId
                   ? localize("Đã check-in ca", "Checked in")
@@ -532,7 +532,7 @@ export default function DashboardOverview() {
                   "Cash belongs to this shift. Transfers cover the time window. Do not add overlapping shifts.",
                 )}</p><div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-[10px] font-bold uppercase text-emerald-700">{localize("Thu", "Income")}</p><p className="mt-1 text-sm font-bold tabular-nums text-emerald-900">{formatMoney(cashierShift.totalIncomeAmount)}</p></div><div className="rounded-lg bg-rose-50 p-3"><p className="text-[10px] font-bold uppercase text-rose-700">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-sm font-bold tabular-nums text-rose-900">{formatMoney(cashierShift.totalRefundAmount)}</p></div><div className="rounded-lg bg-[#0F2A43]/6 p-3"><p className="text-[10px] font-bold uppercase text-[#66727C]">{localize("Thu ròng", "Net receipts")}</p><p className="mt-1 text-sm font-bold tabular-nums text-[#0F2A43]">{formatMoney(cashierShift.netAmount)}</p></div></div></> : <p className="mt-3 text-sm leading-6 text-[#66727C]">{cashierShift === undefined
                 ? localize("Hãy làm mới để kiểm tra trạng thái ca.", "Refresh to check shift status.")
-                : localize("Check-in ca làm việc để bắt đầu điểm danh và mở ca thu ngân tự động. ADMIN không cần thao tác này.", "Check in to start attendance and automatically open the cashier shift. ADMIN does not need this step.")}</p>}
+                : localize("Vào ca để điểm danh và tự động mở ca thu ngân. Quản lý không cần thao tác này.", "Check in to start attendance and automatically open the cashier shift. Managers can skip this step.")}</p>}
             </section>
           )}
         </div>
