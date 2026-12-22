@@ -68,6 +68,7 @@ const ReservationInvoiceModal = dynamic(
   () => import("@/components/reservations/ReservationInvoiceModal"),
   { ssr: false },
 );
+import DeskPaymentQr, { type DeskQr } from "./DeskPaymentQr";
 import CheckoutTenderDialog, { type Tender } from "@/components/reservations/CheckoutTenderDialog";
 import CheckoutTenderActions from "@/components/reservations/CheckoutTenderActions";
 import StayCheckout from "@/components/reservations/StayCheckout";
@@ -114,7 +115,7 @@ interface AssignedRoomGroup {
   roomNames: string[];
 }
 
-interface ReservationItem {
+export interface ReservationItem {
   id: number;
   reservationCode: string;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
@@ -891,6 +892,7 @@ export default function ReservationsManagement() {
     }
   }, [pendingRefunds]);
   const reservationsRequest = useRef(0);
+  const viewedFromQr = useRef<{ request: number; item: ReservationItem } | null>(null);
   const refundQueueRequest = useRef(0);
   const [expandedRefundId, setExpandedRefundId] = useState<string | null>(null);
   const [refundReservationTarget, setRefundReservationTarget] = useState<ReservationItem | null>(null);
@@ -1256,13 +1258,16 @@ export default function ReservationsManagement() {
       const res = await cachedGet("/api/reservations");
       if (request !== reservationsRequest.current) return;
       const data = toData<ReservationItem[]>(res);
-      setReservations(Array.isArray(data) ? data : []);
+      const rows = Array.isArray(data) ? data : [];
+      // Keep the newer verified detail if this list was requested before View reservation.
+      const viewed = viewedFromQr.current?.request === request ? viewedFromQr.current.item : null;
+      setReservations(viewed ? [viewed, ...rows.filter(row => row.id !== viewed.id)] : rows);
       void apiClient.get("/api/reservation-operations/index").then(index => setOperations(index.data))
         .catch(() => showToast("Không tải được danh sách theo dõi hủy và khôi phục.", "error"));
     } catch (error: unknown) {
       if (request !== reservationsRequest.current) return;
       showToast(getApiErrorMessage(error, "Không thể tải danh sách reservation"), "error");
-      setReservations([]);
+      if (viewedFromQr.current?.request !== request) setReservations([]);
     } finally {
       setIsLoading(false);
     }
@@ -2110,6 +2115,104 @@ export default function ReservationsManagement() {
     }
   };
 
+  const [deskQr, setDeskQr] = useState<DeskQr | null>(null);
+  const qrFilters = { searchQuery, linkedReservationCode, selectedStatus, operationsFilter, paymentFilter,
+    stayDate, timeScope, timeGrouping, serviceQueueOnly };
+
+  // The fragment belongs only to the reservations desk. It never changes the public payment URL.
+  useEffect(() => {
+    if (!operatorScope) return;
+    const restore = () => {
+      const transactionId = new URLSearchParams(window.location.hash.slice(1)).get("desk-qr");
+      if (!transactionId || !/^[\w-]+$/.test(transactionId) || window.location.search) {
+        setDeskQr(null);
+        return;
+      }
+      // A same-tab fragment change must not stack a QR over a different reservation.
+      if (isActionLoading || tenderBusy.current || tender || departureTarget || isRefundFeeOpen
+        || (selectedReservation && (!finalPayment || (selectedReservation.roomTypes?.reduce((n, line) => n + line.quantity, 0) ?? 0) > 1))) {
+        window.history.replaceState(null, "", "/dashboard/reservations");
+        return;
+      }
+      if (finalPayment) {
+        setSelectedReservation(null);
+        setFinalPayment(null);
+      }
+      const stored = browserSession.getItem("desk-payment-qr");
+      let context;
+      try {
+        context = stored && JSON.parse(stored);
+      } catch {
+        browserSession.removeItem("desk-payment-qr");
+      }
+      if (context?.transactionId === transactionId) {
+        if (context.operator !== operatorScope) {
+          browserSession.removeItem("desk-payment-qr");
+          window.history.replaceState(null, "", "/dashboard/reservations");
+          setDeskQr(null);
+          return;
+        }
+        const filters: typeof qrFilters = context.filters;
+        if (filters && typeof filters.searchQuery === "string" && typeof filters.linkedReservationCode === "string"
+          && typeof filters.serviceQueueOnly === "boolean" && typeof filters.stayDate === "string"
+          && (!filters.stayDate || Number.isFinite(Date.parse(filters.stayDate)))
+          && ["ALL", "DRAFT", "PAYMENT_PENDING", "CONFIRMED", "CANCELLATION_PENDING", "CANCELLED", "CHECKED_IN", "CHECKED_OUT", "NO_SHOW"].includes(filters.selectedStatus)
+          && ["ALL", "LEGACY", "WAITING", "PAUSED", "READY", "RESTORE", "CONTACT"].includes(filters.operationsFilter)
+          && ["ALL", "UNPAID", "PARTIAL", "PAID"].includes(filters.paymentFilter)
+          && ["ALL", "TODAY", "WEEK", "MONTH"].includes(filters.timeScope)
+          && ["DAY", "WEEK", "MONTH"].includes(filters.timeGrouping)) {
+          setSearchQuery(filters.searchQuery);
+          setLinkedReservationCode(filters.linkedReservationCode);
+          setSelectedStatus(filters.selectedStatus);
+          setOperationsFilter(filters.operationsFilter);
+          setPaymentFilter(filters.paymentFilter);
+          setStayDate(filters.stayDate);
+          setTimeScope(filters.timeScope);
+          setTimeGrouping(filters.timeGrouping);
+          setServiceQueueOnly(filters.serviceQueueOnly);
+        }
+      }
+      setDeskQr({ transactionId, bookingId: context?.transactionId === transactionId ? context.bookingId : undefined });
+    };
+    restore();
+    window.addEventListener("hashchange", restore);
+    return () => window.removeEventListener("hashchange", restore);
+  }, [operatorScope, isActionLoading, tender, departureTarget, isRefundFeeOpen, selectedReservation, finalPayment]);
+
+  const leaveDeskQr = (item?: ReservationItem, view = false) => {
+    setDeskQr(null);
+    browserSession.removeItem("desk-payment-qr");
+    if (item && view) {
+      // Same exact code and anchor used by Dashboard → Guests → View reservation.
+      window.history.replaceState(null, "", "/dashboard/reservations?reservationCode="
+        + encodeURIComponent(item.reservationCode) + "#reservation-list-title");
+      setSearchQuery(item.reservationCode);
+      setLinkedReservationCode(item.reservationCode);
+      setSelectedStatus("ALL");
+      setOperationsFilter("ALL");
+      setPaymentFilter("ALL");
+      setStayDate("");
+      setTimeScope("ALL");
+      setServiceQueueOnly(false);
+      invalidateGetCache("/api/reservations?");
+      viewedFromQr.current = { request: reservationsRequest.current, item };
+      setIsLoading(false);
+      setReservations(rows => [item, ...rows.filter(row => row.id !== item.id)]);
+    } else {
+      window.history.replaceState(null, "", "/dashboard/reservations");
+      if (item?.status === "CHECKED_IN") {
+        void openFinalPayment(item, false, true);
+        return;
+      }
+    }
+    window.requestAnimationFrame(() => {
+      const list = document.getElementById("reservation-list-title");
+      list?.focus({ preventScroll: true });
+      list?.scrollIntoView({ block: "center" });
+    });
+  };
+
+
   const openTender = async (method: Tender["method"]) => {
     if (!selectedReservation || !finalPayment || !operatorScope || isActionLoading || tenderBusy.current
       || finalPayment.refundPending || finalPayment.reservationId !== selectedReservation.id) return;
@@ -2186,8 +2289,11 @@ export default function ReservationsManagement() {
       if (!cash && payment.status === "PENDING" && payment.qrCodeUrl
         && payment.expiresAtUtc && Date.parse(payment.expiresAtUtc) > Date.now()) {
         clearIdempotencyKey(operationScope);
-        browserSession.setItem("staff_final_payment_reservation_id", String(selectedReservation.id));
-        router.push(`/booking/payment-result?transactionId=${encodeURIComponent(payment.transactionId)}`);
+        const source = { transactionId: payment.transactionId, bookingId: payment.bookingId };
+        browserSession.setItem("desk-payment-qr", JSON.stringify({ ...source, operator: operatorScope, filters: qrFilters }));
+        window.history.replaceState(null, "", "/dashboard/reservations#desk-qr=" + encodeURIComponent(source.transactionId));
+        closeReservationModal();
+        setDeskQr(source);
         return;
       }
       if (payment.status !== "SUCCESS") throw new Error("Unverified payment status");
@@ -3472,7 +3578,7 @@ export default function ReservationsManagement() {
       <section className="overflow-hidden rounded-xl border border-[#0F2A43]/10 bg-white" aria-labelledby="reservation-list-title">
 
         <div className="flex flex-col gap-2 border-b border-[#0F2A43]/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-          <div><h2 id="reservation-list-title" className="font-bold text-[#0F2A43]">{localize("Danh sách đặt phòng", "Reservation list")}</h2><p className="mt-0.5 text-xs text-[#66727C]">{filteredReservations.length} {localize("kết quả", "results")}</p></div>
+          <div><h2 id="reservation-list-title" tabIndex={-1} className="font-bold text-[#0F2A43]">{localize("Danh sách đặt phòng", "Reservation list")}</h2><p className="mt-0.5 text-xs text-[#66727C]">{filteredReservations.length} {localize("kết quả", "results")}</p></div>
           <DashboardTimeGroupingControl
             value={timeGrouping}
             onChange={setTimeGrouping}
@@ -4047,6 +4153,10 @@ export default function ReservationsManagement() {
             </div>
           </section>
         </ViewportModal>
+      )}
+
+      {deskQr && operatorScope && (
+        <DeskPaymentQr key={operatorScope + ":" + deskQr.transactionId} source={deskQr} onExit={leaveDeskQr} />
       )}
 
       {tender && selectedReservation && finalPayment && !departureTarget && (
