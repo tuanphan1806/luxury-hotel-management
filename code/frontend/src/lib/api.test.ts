@@ -1,5 +1,6 @@
 import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHAT_SESSION_STORAGE_KEY } from './chat-session';
 import {
   apiClient,
   authSession,
@@ -324,6 +325,28 @@ describe('session coordination in the browser and on the server', () => {
     vi.stubGlobal('window', { get localStorage() { throw new Error('storage blocked'); } });
     await expect(withSessionLock(async () => 'locked')).resolves.toBe('locked');
     expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps guest chat on first sign-in and discards it on direct account replacement', () => {
+    const removeItem = vi.fn();
+    vi.stubGlobal('window', { localStorage: { getItem: () => null }, sessionStorage: { removeItem } });
+    authSession.setAccessToken('first');
+    expect(removeItem).not.toHaveBeenCalled();
+    authSession.setAccessToken('next');
+    expect(removeItem.mock.calls).toEqual([[CHAT_SESSION_STORAGE_KEY]]);
+  });
+
+  it('discards the local chat on sign-out in another tab even after the shared profile is gone', () => {
+    const removeItem = vi.fn();
+    const localStorage = { getItem: () => null };
+    const tab = Object.assign(new EventTarget(), { localStorage, sessionStorage: { removeItem } });
+    vi.stubGlobal('window', tab);
+    const stop = watchAccountChange(vi.fn());
+    tab.dispatchEvent(Object.assign(new Event('storage'), {
+      key: 'user', oldValue: '{"username":"first"}', newValue: null, storageArea: localStorage,
+    }));
+    stop();
+    expect(removeItem.mock.calls).toEqual([[CHAT_SESSION_STORAGE_KEY]]);
   });
 
   it('retires the old profile on a different login but ignores unrelated or cosmetic changes', async () => {

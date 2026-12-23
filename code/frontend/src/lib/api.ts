@@ -1,5 +1,6 @@
 import { withDatabaseLock } from './session-lock';
 import { browserLocal } from './browser-storage';
+import { clearChatSession, getChatStorage } from './chat-session';
 import axios, { AxiosError, type AxiosRequestConfig, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import { deleteCookie } from './cookie-helper';
 import { invalidatePublicRoomTypes } from './public-catalog';
@@ -294,7 +295,12 @@ apiClient.interceptors.request.use(
 
 let refreshPromise: Promise<string> | null = null;
 
-function retireSession() {
+function retireSession({ accountChanged = false } = {}) {
+  // Chat survives a reload and a guest's first login, but never an account change.
+  // Clear only this tab's conversation, leaving guest booking links intact.
+  if (accountChanged || accessToken || deskOperator || browserLocal.getItem('user')) {
+    clearChatSession(getChatStorage());
+  }
   sessionGeneration++;
   refreshPromise = null;
   accessToken = null;
@@ -331,7 +337,7 @@ function notifyOtherTabs() {
 }
 
 const clearAuthSession = (announce = true) => {
-  retireSession();
+  retireSession({ accountChanged: announce });
   operatorChanged = false;
   // Dọn dữ liệu cũ từ phiên bản trước. Refresh token mới là cookie HttpOnly.
   deleteCookie('token');
@@ -469,7 +475,7 @@ export function watchAccountChange(onChanged: () => void) {
   const retire = () => {
     if (retired) return;
     retired = true;
-    retireSession();
+    retireSession({ accountChanged: true });
     onChanged();
   };
   const handle = (event: StorageEvent) => {

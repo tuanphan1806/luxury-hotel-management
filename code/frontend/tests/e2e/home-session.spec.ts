@@ -117,6 +117,52 @@ test('a rejected logout keeps the signed-in menu and never reloads the page', as
   expect(await page.evaluate(() => localStorage.getItem('user'))).toContain(account.username);
 });
 
+test('a successful logout retires chat history and booking context before the next account', async ({ page, isMobile }) => {
+  await isolate(page);
+  const messages: { conversationId: string; question: string; history: unknown[]; bookingContext?: string; bookingState?: unknown }[] = [];
+  await page.route('**/backend_proxy/api/chat', async route => {
+    const body = route.request().postDataJSON();
+    messages.push(body);
+    await route.fulfill({ json: { answer: 'Đã ghi nhận', action: 'CONTINUE_RESERVATION', payload: { context: body.question } } });
+  });
+  await signIn(page);
+  const open = page.getByRole('button', { name: 'Mở chat hỗ trợ' });
+  const chat = page.getByRole('dialog');
+  const ask = async (text: string) => {
+    await chat.getByRole('textbox').fill(text);
+    await chat.getByRole('textbox').press('Enter');
+    await expect(chat).toContainText('Đã ghi nhận');
+  };
+  await open.click();
+  await ask('QA Alpha');
+  await chat.getByRole('button', { name: 'Đóng chat' }).click();
+  await page.evaluate(() => sessionStorage.setItem('guest_token_68', 'qa-guest'));
+  await page.route('**/backend_proxy/auth/logout', route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await (await openAccount(page, isMobile)).click();
+  await page.getByRole('button', { name: /Đóng thông báo/ }).click();
+  await open.click();
+  await expect(chat).toContainText('QA Alpha');
+  await chat.getByRole('button', { name: 'Đóng chat' }).click();
+  await (await openAccount(page, isMobile)).click();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('user'))).toBeNull();
+  await open.click();
+  await expect(chat).toContainText('Hỏi nhanh');
+  await expect(chat).not.toContainText('QA Alpha');
+  expect(await page.evaluate(() => sessionStorage.getItem('guest_token_68'))).toBe('qa-guest');
+  await page.route('**/backend_proxy/api/user/me', route => route.fulfill({
+    json: { data: { ...account, username: 'qa-b', fullName: 'Khách B' } },
+  }));
+  await signIn(page);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('user'))).toContain('qa-b');
+  await open.click();
+  await ask('QA Bravo');
+  expect(messages).toHaveLength(2);
+  expect(messages[1].conversationId).not.toBe(messages[0].conversationId);
+  expect(messages[1].history).toEqual([]);
+  expect(messages[1].bookingContext).toBeUndefined();
+  expect(messages[1].bookingState).toBeNull();
+});
+
 test('an interrupted home profile check cannot put a logged-out user back', async ({ page, isMobile }) => {
   await isolate(page);
   let release!: () => void;
