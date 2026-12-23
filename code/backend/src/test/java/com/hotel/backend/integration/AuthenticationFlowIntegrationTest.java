@@ -2,15 +2,17 @@ package com.hotel.backend.integration;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.hotel.backend.constant.TokenType;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.service.EmailService;
 import com.hotel.backend.service.JwtService;
-import io.jsonwebtoken.Jwts;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
@@ -18,12 +20,11 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.Base64;
 import java.util.Date;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.mockStatic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -38,6 +39,7 @@ class AuthenticationFlowIntegrationTest {
     @Autowired ObjectMapper objectMapper;
     @Autowired UserRepository userRepository;
     @Autowired JwtService jwtService;
+    @Value("${jwt.refreshKey}") String refreshKey;
 
     @MockitoBean
     EmailService emailService;
@@ -184,18 +186,20 @@ class AuthenticationFlowIntegrationTest {
                 .andReturn();
         Cookie refresh = login.getResponse().getCookie("refreshToken");
         assertThat(refresh).isNotNull();
-        var expires = jwtService.extractExpiration(refresh.getValue(), TokenType.REFRESH_TOKEN);
-
-        // The browser sent the cookie just before expiration. Only advance the parser clock.
-        var parser = Jwts.parser().clock(() -> new Date(expires.getTime() + 1));
-        try (var jwt = mockStatic(Jwts.class, CALLS_REAL_METHODS)) {
-            jwt.when(Jwts::parser).thenReturn(parser);
-            mockMvc.perform(post("/auth/refresh-token").cookie(refresh))
-                    .andExpect(status().isUnauthorized())
-                    .andExpect(cookie().maxAge("refreshToken", 0))
-                    .andExpect(jsonPath("$.accessToken").doesNotExist())
-                    .andExpect(jsonPath("$.refreshToken").doesNotExist());
-        }
+        // Keep the real session id and sign a past validity period with the isolated test key.
+        var original = SignedJWT.parse(refresh.getValue());
+        var past = new JWTClaimsSet.Builder(original.getJWTClaimsSet())
+                .issueTime(new Date(System.currentTimeMillis() - 120_000))
+                .expirationTime(new Date(System.currentTimeMillis() - 60_000)).build();
+        var expired = new SignedJWT(original.getHeader(), past);
+        expired.sign(new MACSigner(Base64.getDecoder().decode(refreshKey)));
+        refresh.setValue(expired.serialize());
+        mockMvc.perform(post("/auth/refresh-token").cookie(refresh))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại"))
+                .andExpect(cookie().maxAge("refreshToken", 0))
+                .andExpect(jsonPath("$.accessToken").doesNotExist())
+                .andExpect(jsonPath("$.refreshToken").doesNotExist());
     }
 
     @Test

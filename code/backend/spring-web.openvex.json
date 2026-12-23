@@ -2,9 +2,16 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://github.com/tuanphan1806/luxury-hotel-management/blob/main/code/backend/spring-web.openvex.json",
   "author": "https://github.com/tuanphan1806/luxury-hotel-management",
-  "timestamp": "2026-11-08T14:35:00Z",
-  "version": 1,
+  "timestamp": "2026-12-23T22:30:05Z",
+  "version": 2,
   "statements": [
+    {
+      "vulnerability": { "name": "CVE-2026-47889" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-web@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only for this backend. The affected WebFlux Jetty 12 Core response adapter is not used. The application serves cookies through Spring MVC on embedded Tomcat. SpringWebExposureIntegrationTest requires a running servlet Tomcat, no Jetty server class or reactive DispatcherHandler, and SameSite on the actual HTTP refresh-cookie response. Reassess on any server stack change. Vendor conditions: https://spring.io/security/cve-2026-47889/. This is not a library patch."
+    },
     {
       "vulnerability": { "name": "CVE-2026-47884" },
       "products": [{ "@id": "pkg:maven/org.springframework/spring-webmvc@6.2.19" }],

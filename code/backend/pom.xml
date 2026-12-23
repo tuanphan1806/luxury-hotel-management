@@ -40,9 +40,10 @@
 		<!-- Security-reviewed patch levels. Keep these centralized so every
 		     transitive module resolves to the same fixed family. -->
 		<netty.version>4.1.137.Final</netty.version>
-		<tomcat.version>10.1.60</tomcat.version>
+		<tomcat.version>10.1.63</tomcat.version>
 		<jackson-bom.version>2.21.7</jackson-bom.version>
-		<httpcore5.version>5.4.3</httpcore5.version>
+		<httpclient5.version>5.6.6</httpclient5.version>
+		<httpcore5.version>5.4.4</httpcore5.version>
 		<postgresql.version>42.7.12</postgresql.version>
 		<jacoco.version>0.8.15</jacoco.version>
 		<cyclonedx.maven.plugin.version>2.9.1</cyclonedx.maven.plugin.version>
@@ -164,23 +165,11 @@
 		</dependency>
 
 
-<!--Json Web Token-->
+		<!-- Use the same JOSE library as Spring Security OAuth2 for signed sessions. -->
 		<dependency>
-		    <groupId>io.jsonwebtoken</groupId>
-		    <artifactId>jjwt-api</artifactId>
-		    <version>0.12.6</version>
-		</dependency>
-		<dependency>
-		    <groupId>io.jsonwebtoken</groupId>
-		    <artifactId>jjwt-impl</artifactId>
-		    <version>0.12.6</version>
-		    <scope>runtime</scope>
-		</dependency>
-		<dependency>
-		    <groupId>io.jsonwebtoken</groupId>
-		    <artifactId>jjwt-jackson</artifactId>
-		    <version>0.12.6</version>
-		    <scope>runtime</scope>
+			<groupId>com.nimbusds</groupId>
+			<artifactId>nimbus-jose-jwt</artifactId>
+			<version>9.37.4</version>
 		</dependency>
 		<dependency>
 			<groupId>com.sendgrid</groupId>
