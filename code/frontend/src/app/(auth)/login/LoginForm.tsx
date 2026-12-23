@@ -18,7 +18,7 @@ import {
   LABEL_LOGIN_IDENTIFIER,
 } from '@/constants/auth';
 import { useLanguage } from '@/components/i18n/LanguageProvider';
-import { takeNoticeDestination } from "@/lib/booking-notice";
+import { prepareCustomerReturn } from "@/lib/booking-notice";
 import { deskDestination } from '@/lib/desk-destination';
 import SessionCheckError from '@/components/auth/SessionCheckError';
 import SocialAuthOptions from '@/components/auth/SocialAuthOptions';
@@ -77,7 +77,7 @@ export default function LoginForm() {
         const path = new URLSearchParams(window.location.search).get('returnTo');
         router.replace(deskDestination(path, role));
       } else {
-        router.replace(takeNoticeDestination());
+        router.replace(prepareCustomerReturn());
       }
     } catch (error) {
       if (getApiErrorStatus(error) === 401 || error instanceof OperatorChangedError) {

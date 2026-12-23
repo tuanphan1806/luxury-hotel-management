@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { HomeVisitContext } from "@/components/guest/HomeVisitContext";
 import Link from "next/link";
 import Image from "next/image";
 import { resolveMediaSource } from "@/lib/media-url";
@@ -9,7 +10,7 @@ import { GALLERY_HERO_IMAGES, HOME_CONTENT } from "@/constants/content";
 import Toast from "@/components/UI/Toast";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import DateTimeField from "@/components/forms/DateTimeField";
-import { getPublicFacilities, getPublicGalleries, getPublicRoomTypes } from "@/lib/public-catalog";
+import { cachedPublicRoomTypes, getPublicFacilities, getPublicGalleries, getPublicRoomTypes } from "@/lib/public-catalog";
 import type { RoomPreview } from "@/lib/room-preview";
 import ProgressiveImage from "@/components/UI/ProgressiveImage";
 import FacilityDetailModal, { type FacilityDetailItem } from "@/components/guest/FacilityDetailModal";
@@ -66,6 +67,7 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
   const router = useRouter();
   const { locale, localize } = useLanguage();
   const [facilities, setFacilities] = useState<FacilityItem[] | null>(null);
+  const visit = useContext(HomeVisitContext);
   const [liveRooms, setLiveRooms] = useState<RoomTypeItem[] | null>(null);
   const [roomLoadFailed, setRoomLoadFailed] = useState(false);
   const [gallery, setGallery] = useState<GalleryItem[] | null>(null);
@@ -78,7 +80,16 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
   const [selectedFacility, setSelectedFacility] = useState<FacilityItem | null>(null);
   const facilityScrollerRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Apply the same expiry rule as a fresh visit, without replaying the
+    // entrance animation or blanking a still-valid room list on sign-out.
+    setLiveRooms(cachedPublicRoomTypes<RoomTypeItem>());
+    setRoomLoadFailed(false);
+    setGuestCount("2");
+    setToast(null);
+    setSelectedFacility(null);
+    setGalleryStart(0);
+    setGalleryDirection("next");
     const defaultCheckIn = new Date();
     defaultCheckIn.setSeconds(0, 0);
     defaultCheckIn.setMinutes(defaultCheckIn.getMinutes() + 30);
@@ -91,7 +102,7 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
     };
     setCheckIn(format(defaultCheckIn));
     setCheckOut(format(defaultCheckOut));
-  }, []);
+  }, [visit]);
 
   useEffect(() => {
     let active = true;
@@ -100,7 +111,7 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
     getPublicRoomTypes<RoomTypeItem>().then((items) => { if (active) setLiveRooms(items); })
       .catch(() => { if (active) setRoomLoadFailed(true); });
     return () => { active = false; };
-  }, []);
+  }, [visit]);
 
   const visibleFacilities = useMemo(
     () =>
@@ -266,6 +277,7 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
 
       <div data-testid="home-availability-shell" className="relative z-20 mx-auto -mt-10 w-full max-w-7xl px-5 sm:-mt-12 sm:px-6 lg:px-10">
         <form
+          key={visit}
           data-testid="home-availability-form"
           onSubmit={handleQuickSearch}
           className="grid gap-3 rounded-2xl border border-white/45 bg-[#FBFAF6] p-4 shadow-[0_24px_60px_rgba(3,12,28,0.3)] sm:grid-cols-2 sm:p-5 lg:grid-cols-[1fr_1fr_0.8fr_auto] lg:items-end"

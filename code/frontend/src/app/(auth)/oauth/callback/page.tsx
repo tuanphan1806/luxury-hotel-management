@@ -1,7 +1,7 @@
 "use client";
 
 import { browserLocal } from '@/lib/browser-storage';
-import { takeNoticeDestination } from "@/lib/booking-notice";
+import { prepareCustomerReturn } from "@/lib/booking-notice";
 
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -122,7 +122,7 @@ function OAuthCallbackContent() {
           role,
         }));
 
-        router.replace(role === "ADMIN" || role === "STAFF" ? "/dashboard" : takeNoticeDestination());
+        router.replace(role === "ADMIN" || role === "STAFF" ? "/dashboard" : prepareCustomerReturn());
         router.refresh();
       } catch {
         authSession.clear();

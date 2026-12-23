@@ -2,7 +2,7 @@
 
 import { browserLocal } from '@/lib/browser-storage';
 import Toast from "@/components/UI/Toast";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -15,6 +15,7 @@ import { apiClient, authSession, watchAccountChange } from "@/lib/api";
 import { shouldConserveData } from "@/lib/performance";
 import { siteConfig } from "@/lib/siteConfig";
 import CatalogConnectionNotice from "@/components/guest/CatalogConnectionNotice";
+import { HomeVisitContext } from "@/components/guest/HomeVisitContext";
 
 const ChatWidget = dynamic(() => import("@/components/ChatWidget"), {
   ssr: false,
@@ -55,6 +56,8 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
   const { favoriteCount } = useFavorites();
   const [mounted, setMounted] = useState(false);
   const [logoutFailed, setLogoutFailed] = useState(false);
+  const [homeVisit, setHomeVisit] = useState(0);
+  const loggingOut = useRef(false);
   const [chatReady, setChatReady] = useState(false);
   const [user, setUser] = useState<MainAccount | null>(null);
   const isPaymentResult = pathname === "/booking/payment-result";
@@ -71,7 +74,9 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
   const favoriteMenuRef = useRef<HTMLDivElement>(null);
   const botanicalRailTopClass = pathname === "/" ? "top-[50rem]" : "top-[39rem]";
 
-  useEffect(() => {
+  // Show the existing display name before the first client paint. Authority
+  // still comes from the server, including the deferred public QR check.
+  useLayoutEffect(() => {
     setMounted(true);
     let active = true;
     const loadCachedUser = () => {
@@ -152,7 +157,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
       profileOnOpen.current = null;
       unwatch();
     };
-  }, [isPaymentResult, router]);
+  }, [isPaymentResult, router, homeVisit]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setChatReady(true), 1_200);
@@ -262,6 +267,8 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
   const closeMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
 
   const handleLogout = async () => {
+    if (loggingOut.current) return;
+    loggingOut.current = true;
     closeMobileMenu();
     setAccountMenuOpen(false);
     try {
@@ -269,10 +276,23 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
     } catch {
       setLogoutFailed(true);
       return;
+    } finally {
+      loggingOut.current = false;
     }
     authSession.clear();
     setUser(null);
-    window.location.href = "/";
+    if (pathname !== "/" || window.location.pathname !== "/" || window.location.search || window.location.hash) {
+      window.location.href = "/";
+      return;
+    }
+
+    // Reset page-local state and discard the router cache on sign-out.
+    // Only the public catalog can reuse its existing, bounded lifetime.
+    setHomeVisit(visit => visit + 1);
+    setLanguageMenuOpen(false);
+    setFavoriteMenuOpen(false);
+    router.refresh();
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
   };
 
   const isActiveRoute = (href: string) =>
@@ -634,7 +654,10 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
             />
           ))}
         </div>
-        <div className="relative z-10"><CatalogConnectionNotice />{children}</div>
+        <div className="relative z-10">
+          <CatalogConnectionNotice />
+          <HomeVisitContext.Provider value={homeVisit}>{children}</HomeVisitContext.Provider>
+        </div>
       </main>
 
       {showMobileBookingBar && (
@@ -652,7 +675,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
       )}
 
       <div className={mobileMenuOpen ? "hidden" : ""}>
-        {chatReady && <ChatWidget avoidMobileBookingBar={showMobileBookingBar} />}
+        {chatReady && <ChatWidget key={homeVisit} avoidMobileBookingBar={showMobileBookingBar} />}
       </div>
 
       <footer className="guest-footer relative mt-auto overflow-hidden border-t border-white/8 px-6 pb-28 pt-14 text-white md:px-10 lg:pb-10">
