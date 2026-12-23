@@ -39,6 +39,15 @@ final class PayoutAuthority {
         return validAt(r, Instant.now());
     }
 
+    static Instant payoutTime(PaymentRefund refund) {
+        var now = Instant.now();
+        // Cancellation QR verification lives in JSON, but the start column stores
+        // microseconds. Use the same precision so a reload cannot reorder them
+        // or round the start past an immediate report. Keep the report itself exact.
+        return CancellationPayee.applies(refund) && !refund.requiresCashClaim()
+                ? now.truncatedTo(java.time.temporal.ChronoUnit.MICROS) : now;
+    }
+
     static boolean validAt(PaymentRefund r, Instant at) {
         if (!required(r)) return true;
         var e = r.getPayoutEvidence();
@@ -116,7 +125,7 @@ final class PayoutAuthority {
         return new PayoutEvidence(r.getId(), p.getId(), p.getReservation().getId(), r.getAmount(), r.getChannel().name(),
                 ownerKey, owner.strip(), proxy ? "proxy-" + UUID.randomUUID() : ownerKey,
                 cancellation != null && !proxy ? owner.strip() : v.receiver().strip(),
-                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), Instant.now(), false, null, cancellation);
+                v.basis().strip(), v.mandate(), v.expires(), accountId, actor.getId(), payoutTime(r), false, null, cancellation);
     }
 
     private static boolean matches(String a,String b) {

@@ -130,7 +130,9 @@ class WorkSchedulePostgresMigrationIT {
                 java.util.Map.of("trackingMode", "AUTOMATIC", "cashNetAmount", 0));
         audit.recordTargetForUser(admin, "CASHIER_SHIFT", "90602", action, "Counted",
                 java.util.Map.of("expectedCashAmount", 0, "countedCashAmount", 0, "varianceAmount", 0));
-        var list = drawers.list(org.springframework.data.domain.PageRequest.of(0, 50), admin);
+        // Other migration fixtures can fill the first page with lower shift IDs.
+        var list = drawers.list(org.springframework.data.domain.PageRequest.of(0, 50,
+                org.springframework.data.domain.Sort.by("id").descending()), admin);
         for (long id : new long[]{90601, 90602}) {
             var detail = drawers.get(id, admin);
             var listed = list.stream().filter(row -> row.id() == id).findFirst().orElseThrow();

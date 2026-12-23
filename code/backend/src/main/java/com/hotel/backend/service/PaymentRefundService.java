@@ -1149,7 +1149,7 @@ public class PaymentRefundService {
         if (refund.getPayoutStartedAt() == null) {
             if (!Objects.equals(version, refund.getVersion())) throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
                     "Tài khoản hoặc khoản hoàn đã thay đổi. Hãy kiểm tra lại người nhận.");
-            refund.setPayoutStartedAt(Instant.now());
+            refund.setPayoutStartedAt(PayoutAuthority.payoutTime(refund));
             refund.setPayoutStartedBy(actor.getUsername());
             refund.setBankPayoutUserId(actor.getId());
             if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -1926,12 +1926,18 @@ public class PaymentRefundService {
 
     // A late notification can settle the original instruction, never a later transfer.
     // A reconciliation hold without this operator timestamp is not permission to settle.
+    private static boolean precedesReport(Instant time, Instant stop) {
+        // Provider timestamps persist to microseconds, while the JSON report keeps
+        // nanoseconds. Rounding an equal timestamp down must never make it earlier.
+        return time != null && stop != null && time.isBefore(stop.truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+    }
+
     private static boolean outsideReportedWindow(PaymentRefund refund, Instant occurredAt) {
         if (!refund.isPayoutReconciliationRequired() || !CancellationPayee.applies(refund)) return false;
         var evidence = refund.getPayoutEvidence();
         var cancellation = evidence == null ? null : evidence.cancellation();
         var stop = cancellation == null ? null : cancellation.uncertainAt();
-        return stop == null || occurredAt == null || occurredAt.isAfter(stop);
+        return !precedesReport(occurredAt, stop);
     }
 
     private static boolean ambiguousReportedSecond(PaymentRefund refund, PaymentProviderEvent event) {
@@ -1942,7 +1948,7 @@ public class PaymentRefundService {
         var received = event.getReceivedAtUtc();
         // A whole-second timestamp alone cannot order two actions within that second.
         return stop!=null && occurred!=null && occurred.getNano()==0 &&
-                occurred.getEpochSecond()==stop.getEpochSecond() && (received==null || !received.isBefore(stop));
+                occurred.getEpochSecond()==stop.getEpochSecond() && !precedesReport(received, stop);
     }
 
     private static void flagPayoutReview(PaymentRefund refund) {
@@ -2255,7 +2261,7 @@ public class PaymentRefundService {
                 && !PayoutAuthority.occurredUnderAuthority(refund, transferredAt.atZone(HOTEL_ZONE).toInstant()))
             throw changed("Giờ chuyển trên chứng từ không phù hợp với quyền nhận. Vui lòng đối soát.");
         if (historical && outsideReportedWindow(refund, transferredAt.atZone(HOTEL_ZONE).toInstant()))
-            throw changed("Thời điểm chuyển sau khi dừng lệnh. Cần đối soát ngân hàng.");
+            throw changed("Chứng từ phải ghi nhận giao dịch trước khi dừng lệnh. Cần đối soát ngân hàng.");
         var proof = refund.getProofAsset();
         if (proof == null || !isReceiptImage(proof.getContentType()) || request.getProofAssetId() == null
                 || !java.util.Objects.equals(proof.getId(), request.getProofAssetId())) {

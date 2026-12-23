@@ -498,6 +498,7 @@ class PaymentRefundServiceTest {
         when(refundRepository.findByIdForUpdate(r.getId())).thenReturn(Optional.of(r));
         when(drawers.lockCashOperator(actor)).thenReturn(actor);
         // The old QR event is on the review queue. It cannot settle the cash leg.
+        when(bankEvents.blocksPayout(r)).thenCallRealMethod();
         when(bankEvents.hasOutgoingRefundEvidence(r.getRefundCode())).thenReturn(true);
         var begin = new com.hotel.backend.dto.request.CashDeskRequest(4L,screen,null,false,null,12L);
         var blocked = assertThrows(AppException.class, () -> refundService.beginCashPayout(r.getId(),begin,actor));
@@ -570,6 +571,7 @@ class PaymentRefundServiceTest {
         when(drawers.cashPosition(actor, r, null)).thenReturn(new CashierShiftService.Position(null, null, false));
         var screen = java.util.UUID.randomUUID().toString();
         assertEquals(true, refundService.cashStatus(r.getId(), screen, actor).isCashReleaseAllowed());
+        when(bankEvents.blocksPayout(r)).thenCallRealMethod();
         when(bankEvents.hasOutgoingRefundEvidence(r.getRefundCode())).thenReturn(true);
         var stopped = refundService.cashStatus(r.getId(), screen, actor);
         assertEquals(false, stopped.isCashReleaseAllowed());

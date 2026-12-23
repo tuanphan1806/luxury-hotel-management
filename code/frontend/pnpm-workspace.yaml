@@ -17,7 +17,7 @@ overrides:
   fast-uri: 3.1.9
   source-map-js: 1.2.2
   follow-redirects: 1.16.2
-  'vite@7': 7.3.7
+  'vite@7': 7.3.8
   # flat-cache 4 keeps ESLint's cache API and removes its dependency on glob 7.
   'file-entry-cache@6>flat-cache': 4.0.1
   'glob@13': 14.0.6

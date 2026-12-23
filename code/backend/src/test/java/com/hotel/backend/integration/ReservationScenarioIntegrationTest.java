@@ -2177,10 +2177,14 @@ class ReservationScenarioIntegrationTest {
                 check.amount(), check.channel(), check.payerKey(), check.payer(), check.receiver(), check.receiverKey(),
                 check.basis(), null, expiry, true, false, check.account(), false, null);
         var issued = paymentRefundService.beginBankPayout(id,r.getVersion(),initiator,BANK_SCREEN,limited);
+        awaitAfter(r.getPayoutStartedAt());
         var paidAt = Instant.now();
         var zone = java.time.ZoneId.of("Asia/Ho_Chi_Minh");
         assertTrue(paidAt.isBefore(expiry));
+        awaitAfter(paidAt);
         reportUncertain(r,initiator);
+        var cutoff = r.getPayoutEvidence().cancellation().uncertainAt();
+        assertTrue(paidAt.isBefore(cutoff));
         reloadPersistenceContext();
         var waiting = paymentRefundService.getManualDetails(id,BANK_SCREEN);
         assertTrue(waiting.isPayoutReconciliationRequired());
@@ -2210,6 +2214,9 @@ class ReservationScenarioIntegrationTest {
         completion.setFallbackReason(open.getReason());
         completion.setTransferredAt(LocalDateTime.now(zone));
         assertThrows(AppException.class,()->paymentRefundService.completeManualTransfer(id,completion,admin));
+        completion.setTransferredAt(LocalDateTime.ofInstant(cutoff,zone));
+        assertThrows(AppException.class,()->paymentRefundService.completeManualTransfer(id,completion,admin));
+        assertEquals(0,postedRefunds(id));
         completion.setTransferredAt(LocalDateTime.ofInstant(paidAt,zone));
         paymentRefundService.completeManualTransfer(id,completion,admin);
         var done = paymentRefundRepository.findById(id).orElseThrow();
@@ -2368,6 +2375,7 @@ class ReservationScenarioIntegrationTest {
         debit.setProviderOccurredAtUtc(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
         entityManager.flush();
         assertTrue(paymentRefundService.getManualDetails(id).isBankDebitReported());
+        awaitAfter(debit.getReceivedAtUtc());
         reportUncertain(r,admin);
         var locked = paymentRefundService.getManualDetails(id,BANK_SCREEN);
         assertTrue(locked.isPayoutReconciliationRequired());
@@ -2444,7 +2452,8 @@ class ReservationScenarioIntegrationTest {
         var manager=userRepository.save(admin());
         var id=r.getId();
         var first=verifiedBankBegin(id,manager);
-        var at=LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        var paidAt = Instant.now();
+        awaitAfter(paidAt);
         reportUncertain(r,manager);
         var waiting=paymentRefundService.getManualDetails(id,BANK_SCREEN);
         assertFalse(waiting.isCanRequestRecipientCorrection());
@@ -2463,7 +2472,7 @@ class ReservationScenarioIntegrationTest {
         completion.setFallbackReason(open.getReason());
         completion.setTransferredAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
         assertThrows(AppException.class,()->paymentRefundService.completeManualTransfer(id,completion,manager));
-        completion.setTransferredAt(at);
+        completion.setTransferredAt(LocalDateTime.ofInstant(paidAt,java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
         paymentRefundService.completeManualTransfer(id,completion,manager);
         var unrelated=outgoingFor(r);
         unrelated.setProviderOccurredAtUtc(r.getPayoutStartedAt().minusSeconds(60));
@@ -2585,10 +2594,19 @@ class ReservationScenarioIntegrationTest {
     @Autowired com.hotel.backend.service.FinancialJournalService journal;
     @Autowired FinancialJournalEntryRepository entries;
 
+    private static void awaitAfter(Instant instant) {
+        org.awaitility.Awaitility.await().pollInterval(java.time.Duration.ofMillis(2))
+                .atMost(java.time.Duration.ofSeconds(2)).until(() -> Instant.now().isAfter(instant));
+    }
+
     private PaymentProviderEvent observedConflict(PaymentRefund r, User manager) {
         var issued = verifiedBankBegin(r.getId(),manager);
         reportUncertain(r,manager);
+        var cutoff = r.getPayoutEvidence().cancellation().uncertainAt();
+        assertNotNull(cutoff);
+        awaitAfter(cutoff);
         var debit = outgoingFor(r);
+        assertTrue(debit.getProviderOccurredAtUtc().isAfter(cutoff));
         debit.setRefundAttempt(r.getRefundCode()+" TK"+r.getRecipientQrVersion());
         debit.setMerchantAccountId(bankService.configuredMerchantAccountId());
         assertNull(paymentRefundService.recordSePayOutgoing(r.getId(),debit,r.getAmount(),issued.getTransferContent()));
@@ -2680,6 +2698,7 @@ class ReservationScenarioIntegrationTest {
         var admin = userRepository.save(admin());
         var issued = verifiedBankBegin(id,admin);
         var paidAt = Instant.now();
+        awaitAfter(paidAt);
         reportUncertain(r,admin);
         var open = new ManualRefundFallbackOpenRequest();
         open.setReason("Đã có chứng từ của lần chuyển đúng người");
@@ -2849,6 +2868,92 @@ class ReservationScenarioIntegrationTest {
         assertEquals(RefundStatus.FAILED,r.getStatus());
         r.setStatus(RefundStatus.CANCELLED); // Historical locally cancelled copy.
         assertThrows(AppException.class,()->paymentRefundService.retry(r.getId()));
+    }
+
+    @Test
+    void sameTickCancellationReportKeepsTheReceiptOnlyStateAfterReload() {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        verifiedBankBegin(id,admin);
+        var started = r.getPayoutStartedAt();
+        assertEquals(0,started.getNano() % 1_000);
+        assertEquals(0,r.getPayoutEvidence().verifiedAt().getNano() % 1_000);
+        reportUncertain(r,admin);
+        // Simulate an immediate report within the same clock tick as the start.
+        r.setPayoutEvidence(r.getPayoutEvidence().withUncertainReport(started));
+        paymentRefundRepository.saveAndFlush(r);
+        assertEquals(Boolean.TRUE,paymentRefundService.getManualDetails(id,BANK_SCREEN).getEarlierTransferOnly());
+        reloadPersistenceContext();
+        assertEquals(started,paymentRefundRepository.findById(id).orElseThrow().getPayoutStartedAt());
+        var waiting = paymentRefundService.getManualDetails(id,BANK_SCREEN);
+        assertEquals(Boolean.TRUE,waiting.getEarlierTransferOnly());
+        assertTrue(waiting.isPayoutReconciliationRequired());
+        assertNull(waiting.getRefundQrCodeUrl());
+        assertEquals(0,postedRefunds(id));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void reloadedDebitCannotGainPriorityByRoundingDown(boolean wholeSecond) {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var issued = verifiedBankBegin(id,admin);
+        awaitAfter(r.getPayoutStartedAt().plusMillis(2));
+        reportUncertain(r,admin);
+        // A JSON cutoff keeps the 100 ns that a database timestamp drops.
+        var cutoff = r.getPayoutEvidence().cancellation().uncertainAt()
+                .truncatedTo(java.time.temporal.ChronoUnit.MICROS).plusNanos(100);
+        r.setPayoutEvidence(r.getPayoutEvidence().withUncertainReport(cutoff));
+        var debit = outgoingFor(r);
+        debit.setRefundAttempt(r.getRefundCode()+" TK"+r.getRecipientQrVersion());
+        debit.setMerchantAccountId(bankService.configuredMerchantAccountId());
+        debit.setProviderOccurredAtUtc(wholeSecond ? cutoff.truncatedTo(java.time.temporal.ChronoUnit.SECONDS) : cutoff);
+        debit.setReceivedAtUtc(cutoff);
+        reloadPersistenceContext();
+        r = paymentRefundRepository.findById(id).orElseThrow();
+        debit = paymentProviderEventRepository.findById(debit.getId()).orElseThrow();
+        assertEquals(cutoff,r.getPayoutEvidence().cancellation().uncertainAt());
+        assertTrue(debit.getReceivedAtUtc().isBefore(cutoff));
+        assertNull(paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent()));
+        assertTrue(r.isPayoutReconciliationRequired());
+        assertNull(r.getActualRefundAmount());
+        assertEquals(0,postedRefunds(id));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 0, 1})
+    void onlyDebitStrictlyBeforeTheUncertainReportCanSettle(int offsetMillis) {
+        var r = cancelledAdvance(false);
+        var admin = userRepository.save(admin());
+        var id = r.getId();
+        var issued = verifiedBankBegin(id,admin);
+        awaitAfter(r.getPayoutStartedAt().plusMillis(1));
+        reportUncertain(r,admin);
+        reloadPersistenceContext();
+        r = paymentRefundRepository.findById(id).orElseThrow();
+        var cutoff = r.getPayoutEvidence().cancellation().uncertainAt();
+        var occurred = cutoff.plusMillis(offsetMillis);
+        // A timestamp with zero fractional digits is a separate, ambiguous case.
+        if (offsetMillis < 0 && occurred.getNano() == 0) occurred = occurred.plusNanos(1_000);
+        awaitAfter(occurred);
+        var debit = outgoingFor(r);
+        debit.setRefundAttempt(r.getRefundCode()+" TK"+r.getRecipientQrVersion());
+        debit.setMerchantAccountId(bankService.configuredMerchantAccountId());
+        debit.setProviderOccurredAtUtc(occurred);
+        paymentProviderEventRepository.saveAndFlush(debit);
+        var result = paymentRefundService.recordSePayOutgoing(id,debit,r.getAmount(),issued.getTransferContent());
+        if (offsetMillis < 0) {
+            assertNotNull(result);
+            assertEquals(50_000L,r.getActualRefundAmount());
+            assertEquals(1,postedRefunds(id));
+        } else {
+            assertNull(result);
+            assertTrue(r.isPayoutReconciliationRequired());
+            assertNull(r.getActualRefundAmount());
+            assertEquals(0,postedRefunds(id));
+        }
     }
 
     @Test

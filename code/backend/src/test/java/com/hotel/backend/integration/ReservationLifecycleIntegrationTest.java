@@ -466,7 +466,6 @@ class ReservationLifecycleIntegrationTest {
 
         CashRefundCompleteRequest completeRequest = new CashRefundCompleteRequest();
         completeRequest.setConfirmed(true);
-        completeRequest.setRefundedAt(LocalDateTime.now());
         User colleague = userRepository.save(staff("refund-colleague-" + suffix));
         openCashierShift(colleague);
         fundRefundDrawer(staff, refund.getAmount());
@@ -480,6 +479,7 @@ class ReservationLifecycleIntegrationTest {
         User other = owner == staff ? colleague : staff;
         completeRequest.setScreen("nt4-test-unique-page-012345678901234");
         completeRequest.setVersion(claimed.getVersion());
+        completeRequest.setRefundedAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")));
         assertThrows(com.hotel.backend.exception.AppException.class,
                 () -> paymentRefundService.completeCashAtCounter(refund.getId(), completeRequest, other));
         ConcurrentResult result = runConcurrently(

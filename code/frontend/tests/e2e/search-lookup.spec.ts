@@ -86,7 +86,9 @@ test('handles an invalid guest link and explains where guests can find their boo
   await expect(page.getByText('Liên kết không hợp lệ')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Thử lại', exact: true })).toHaveCount(0);
   await page.goto('/booking/lookup');
-  await expect(page).toHaveURL(/\/my-bookings$/);
-  await expect(page.getByText(/Nếu đã đặt phòng không cần tài khoản/)).toBeVisible();
+  await expect(page).toHaveURL(/\/booking\/lookup$/);
+  await expect(page.getByText('Hãy dùng liên kết tra cứu trong email đặt phòng.')).toBeVisible();
+  await expect(page.getByText('Liên kết không hợp lệ')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Thử lại', exact: true })).toHaveCount(0);
   expect(reads).toBe(1);
 });
