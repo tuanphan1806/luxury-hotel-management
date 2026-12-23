@@ -1,11 +1,13 @@
 "use client";
 
 import Image from "next/image";
+import RefundRecipientForm, { recipientAvailable } from "./RefundRecipientForm";
 import { useReceiptUrl } from "@/lib/use-receipt-url";
 import { useId } from "react";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 
 export type CustomerRefund = {
+  cancellationReceiptAvailable?: boolean;
   refundId?: string;
   refundCode?: string;
   refundVersion?: number;
@@ -30,14 +32,29 @@ export type CustomerRefund = {
   completionMethod?: "SEPAY_WEBHOOK" | "MANUAL_FALLBACK" | "CASH_HANDOVER" | "LEGACY";
 };
 
+export function needsAccount(row: CustomerRefund) {
+  return recipientAvailable(row) && (row.waitingForRecipientCorrection || !row.bankSummary);
+}
+
+// Focus a single outstanding source, or the group when the customer must choose.
+export function focusRefundDetails(container: HTMLElement | null) {
+  const actions = container?.querySelectorAll<HTMLElement>("[data-needs-account]");
+  const target = actions?.length === 1 ? actions[0]
+    : container?.querySelector<HTMLElement>("[data-refund-progress]") ?? container;
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "start" });
+}
+
 interface RefundProgressCardProps {
+  reservationId: number;
+  onSaved: React.ComponentProps<typeof RefundRecipientForm>["onSaved"];
   refunds?: CustomerRefund[];
   guestToken?: string | null;
 }
 
 const formatVND = (value?: number) => `${Number(value || 0).toLocaleString("vi-VN")} đ`;
 
-export default function RefundProgressCard({ refunds = [], guestToken }: RefundProgressCardProps) {
+export default function RefundProgressCard({ refunds = [], guestToken, reservationId, onSaved }: RefundProgressCardProps) {
   const { localeTag, localize } = useLanguage();
   const titleId = useId();
   if (refunds.length === 0) return null;
@@ -53,12 +70,20 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
       label: localize("Đã hoàn tiền", "Refund completed"),
       tone: "border-emerald-200 bg-emerald-50 text-emerald-800",
     };
-    if (status === "AWAITING_CUSTOMER_INFO" && refund.payoutReconciliationRequired) return {
+    if (refund.payoutReconciliationRequired || refund.needsPayoutReview) return {
       label: localize("Khách sạn đang kiểm tra giao dịch ngân hàng", "The hotel is checking the bank transfer"),
+      tone: "border-amber-200 bg-amber-50 text-amber-900",
+    };
+    if (status === "AWAITING_CUSTOMER_INFO" && refund.recipientLocked) return {
+      label: localize("Tài khoản đã khóa, chờ khách sạn kiểm tra", "Account locked for hotel review"),
       tone: "border-amber-200 bg-amber-50 text-amber-900",
     };
     if (refund.waitingForRecipientCorrection) return {
       label: localize("Chờ bạn sửa tài khoản", "Waiting for you to correct the account"),
+      tone: "border-amber-200 bg-amber-50 text-amber-900",
+    };
+    if (needsAccount(refund)) return {
+      label: localize("Cần tài khoản cho khoản hoàn này", "Account needed for this refund"),
       tone: "border-amber-200 bg-amber-50 text-amber-900",
     };
     if (status === "REQUESTED" || status === "READY_FOR_MANUAL_TRANSFER") return {
@@ -83,7 +108,7 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
     : "—";
 
   return (
-    <section className="rounded-xl border border-[#0F2A43]/10 bg-white p-4 sm:p-5" aria-labelledby={titleId}>
+    <section data-keep-clear-on-mobile data-refund-progress tabIndex={-1} className="scroll-mt-28 rounded-xl border border-[#0F2A43]/10 bg-white p-4 sm:p-5" aria-labelledby={titleId}>
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <p className="text-xs font-bold text-[#80632F]">{localize("Hoàn tiền", "Refund")}</p>
@@ -98,7 +123,7 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
           const isBankTransfer = refund.channel === "MANUAL_BANK_TRANSFER";
           const isFallback = refund.completionMethod === "MANUAL_FALLBACK";
           return (
-            <article key={refund.refundId || `${refund.channel}-${refund.requestedAt || index}`} className="rounded-lg border border-[#0F2A43]/10 bg-[#F1F0EA] p-4">
+            <article data-needs-account={needsAccount(refund) ? "" : undefined} tabIndex={-1} key={refund.refundId || `${refund.channel}-${refund.requestedAt || index}`} className="scroll-mt-28 rounded-lg border border-[#0F2A43]/10 bg-[#F1F0EA] p-3 [overflow-wrap:anywhere] sm:p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-bold text-[#0F2A43]">
@@ -114,7 +139,7 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
                       : `${localize("Tạo yêu cầu lúc", "Requested at")} ${formatTime(refund.requestedAt)}`}
                   </p>
                   {isFallback && refund.transferredAt && <p className="mt-1 text-xs text-[#66727C]">{localize("Thời điểm chuyển", "Transfer time")} · {formatTime(refund.transferredAt)}</p>}
-                  {isFallback && refund.refundCode && <p className="mt-1 break-all text-xs font-semibold text-[#66727C]">{localize("Mã hoàn tiền", "Refund code")} · {refund.refundCode}</p>}
+                  {refund.refundCode && <p className="mt-1 break-all text-xs font-semibold text-[#66727C]">{localize("Mã hoàn tiền", "Refund code")} · {refund.refundCode}</p>}
                 </div>
                 <div className="text-right">
                   <p className="font-bold tabular-nums text-[#0F2A43]">{formatVND(refund.amount)}</p>
@@ -122,6 +147,18 @@ export default function RefundProgressCard({ refunds = [], guestToken }: RefundP
                 </div>
               </div>
 
+              {recipientAvailable(refund) ? (
+                <div className="mt-3">
+                  <RefundRecipientForm reservationId={reservationId} refundId={refund.refundId}
+                    guestToken={guestToken || undefined} route="MANUAL_BANK_TRANSFER"
+                    status={refund.bankSummary ? "SUBMITTED" : "REQUIRED"} bankSummary={refund.bankSummary}
+                    correctionRequested={refund.waitingForRecipientCorrection} onSaved={onSaved} />
+                </div>
+              ) : isBankTransfer && refund.status !== "CANCELLED" && (
+                <p className="mt-2 text-sm text-[#0F2A43]">
+                  {refund.bankSummary} {refund.recipientLocked && refund.status !== "SUCCEEDED" && localize("Tài khoản đã khóa.", "Account locked.")}
+                </p>
+              )}
               {isBankTransfer && refund.status === "SUCCEEDED" && refund.proofImageUrl && (
                 <CustomerReceipt path={refund.proofImageUrl} type={refund.proofContentType} guestToken={guestToken} />
               )}

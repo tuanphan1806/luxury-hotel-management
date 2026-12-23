@@ -25,6 +25,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.ConcurrencyFailureException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
@@ -39,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 
 @Service
+@Slf4j
 public class WorkScheduleService {
 
     static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
@@ -52,6 +58,7 @@ public class WorkScheduleService {
     private final CashierShiftService cashierShiftService;
     private final ReservationAuditService auditService;
     private final Clock clock;
+    private final TransactionTemplate closeTransaction;
 
     @Autowired
     public WorkScheduleService(
@@ -60,9 +67,10 @@ public class WorkScheduleService {
             UserRepository userRepository,
             WorkDailyShiftService dailyShiftService,
             CashierShiftService cashierShiftService,
-            ReservationAuditService auditService) {
+            ReservationAuditService auditService,
+            PlatformTransactionManager transactions) {
         this(repository, sessionRepository, userRepository, dailyShiftService, cashierShiftService,
-                auditService, Clock.systemUTC());
+                auditService, transactions, Clock.systemUTC());
     }
 
     WorkScheduleService(
@@ -72,6 +80,7 @@ public class WorkScheduleService {
             WorkDailyShiftService dailyShiftService,
             CashierShiftService cashierShiftService,
             ReservationAuditService auditService,
+            PlatformTransactionManager transactions,
             Clock clock) {
         this.repository = repository;
         this.sessionRepository = sessionRepository;
@@ -80,6 +89,8 @@ public class WorkScheduleService {
         this.cashierShiftService = cashierShiftService;
         this.auditService = auditService;
         this.clock = clock;
+        this.closeTransaction = new TransactionTemplate(transactions);
+        this.closeTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @Transactional(readOnly = true)
@@ -403,65 +414,81 @@ public class WorkScheduleService {
         return expired.size();
     }
 
-    @Transactional
     public int autoCloseForgottenAssignments(long graceMinutes) {
         long safeGraceMinutes = Math.max(15L, Math.min(graceMinutes, 12L * 60L));
         Instant now = clock.instant();
         Instant cutoff = now.minusSeconds(safeGraceMinutes * 60L);
-        List<Long> candidateIds = sessionRepository.findExpiredAssignmentIds(
-                WorkShiftSessionStatus.ACTIVE,
-                cutoff,
-                PageRequest.of(0, MAINTENANCE_BATCH_SIZE));
-        List<WorkShiftSession> forgotten = new ArrayList<>();
-        for (Long assignmentId : candidateIds) {
-            // Keep the same lock order as manual checkout:
-            // assignment -> attendance session -> cashier shift.
-            WorkScheduleAssignment assignment = repository.findByIdForUpdate(assignmentId)
-                    .orElse(null);
-            if (assignment == null) continue;
-            WorkShiftSession session = sessionRepository
-                    .findByAssignmentIdForUpdate(assignmentId)
-                    .orElse(null);
-            // Another application instance or a manual checkout may have
-            // completed this candidate while it was waiting for the lock.
-            if (session == null
-                    || session.getStatus() != WorkShiftSessionStatus.ACTIVE
-                    || !assignment.getScheduledEndUtc().isBefore(cutoff)) {
-                continue;
+        int closed = 0;
+        long cursor = 0;
+        // A page of outstanding cash handovers must not starve later assignments.
+        while (closed < MAINTENANCE_BATCH_SIZE) {
+            var ids = sessionRepository.findExpiredAssignmentIds(WorkShiftSessionStatus.ACTIVE, cutoff, cursor,
+                    PageRequest.of(0, MAINTENANCE_BATCH_SIZE));
+            for (Long id : ids) {
+                cursor = id;
+                try {
+                    if (Boolean.TRUE.equals(closeTransaction.execute(status ->
+                            closeForgotten(id, now, cutoff, safeGraceMinutes)))) {
+                        if (++closed == MAINTENANCE_BATCH_SIZE) return closed;
+                    }
+                } catch (AppException blocked) {
+                    log.warn("Skipped automatic checkout of assignment {} ({})", id, blocked.getErrorCode());
+                } catch (DataIntegrityViolationException | ConcurrencyFailureException failure) {
+                    // This assignment has its own REQUIRES_NEW transaction. Leave it
+                    // active for the next scan after rollback. Never count a failed
+                    // write as a close, or suppress a general database outage.
+                    log.error("Automatic checkout rolled back for assignment {} ({}), will retry next scan",
+                            id, failure.getClass().getSimpleName());
+                }
             }
-            assignment.setWorkShiftSession(session);
-            cashierShiftService.closeForWorkSessionAutomatically(session);
-            assignment.setStatus(WorkScheduleStatus.FULFILLED);
-            // Effective attendance ends at the scheduled boundary. The separate
-            // flag makes it explicit that this is a system fallback, not a staff action.
-            session.setStatus(WorkShiftSessionStatus.AUTO_CLOSED);
-            session.setActualCheckOutUtc(assignment.getScheduledEndUtc());
-            session.setCheckOutBy(null);
-            assignment.setUpdatedBy(null);
-            session.setNote(mergeNote(
-                    session.getNote(),
-                    "Hệ thống tự động checkout sau " + safeGraceMinutes
-                            + " phút vì nhân viên quên thao tác"));
-            Map<String, Object> detail = new LinkedHashMap<>();
-            detail.put("scheduledEndUtc", assignment.getScheduledEndUtc());
-            detail.put("processedAtUtc", now);
-            detail.put("graceMinutes", safeGraceMinutes);
-            detail.put("cashierShift", "CLOSED_AUTOMATICALLY");
-            auditSession(
-                    null,
-                    session,
-                    ReservationAuditAction.WORK_SHIFT_AUTO_CHECKED_OUT,
-                    "Tự động checkout " + assignment.getEmployeeNameSnapshot(),
-                    detail);
-            forgotten.add(session);
+            if (ids.size() < MAINTENANCE_BATCH_SIZE) break;
         }
-        if (!forgotten.isEmpty()) {
-            sessionRepository.saveAll(forgotten);
-            repository.saveAll(forgotten.stream()
-                    .map(WorkShiftSession::getAssignment)
-                    .toList());
+        return closed;
+    }
+
+    private boolean closeForgotten(Long assignmentId, Instant now, Instant cutoff, long safeGraceMinutes) {
+        // Keep the same lock order as manual checkout:
+        // assignment -> attendance session -> cashier shift.
+        WorkScheduleAssignment assignment = repository.findByIdForUpdate(assignmentId)
+                .orElse(null);
+        if (assignment == null) return false;
+        WorkShiftSession session = sessionRepository
+                .findByAssignmentIdForUpdate(assignmentId)
+                .orElse(null);
+        // Another application instance or a manual checkout may have
+        // completed this candidate while it was waiting for the lock.
+        if (session == null
+                || session.getStatus() != WorkShiftSessionStatus.ACTIVE
+                || !assignment.getScheduledEndUtc().isBefore(cutoff)) {
+            return false;
         }
-        return forgotten.size();
+        assignment.setWorkShiftSession(session);
+        if (!cashierShiftService.closeForWorkSessionAutomatically(session)) return false;
+        assignment.setStatus(WorkScheduleStatus.FULFILLED);
+        // Effective attendance ends at the scheduled boundary. The separate
+        // flag makes it explicit that this is a system fallback, not a staff action.
+        session.setStatus(WorkShiftSessionStatus.AUTO_CLOSED);
+        session.setActualCheckOutUtc(assignment.getScheduledEndUtc());
+        session.setCheckOutBy(null);
+        assignment.setUpdatedBy(null);
+        session.setNote(mergeNote(
+                session.getNote(),
+                "Hệ thống tự động checkout sau " + safeGraceMinutes
+                        + " phút vì nhân viên quên thao tác"));
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("scheduledEndUtc", assignment.getScheduledEndUtc());
+        detail.put("processedAtUtc", now);
+        detail.put("graceMinutes", safeGraceMinutes);
+        detail.put("cashierShift", "CLOSED_AUTOMATICALLY");
+        auditSession(
+                null,
+                session,
+                ReservationAuditAction.WORK_SHIFT_AUTO_CHECKED_OUT,
+                "Tự động checkout " + assignment.getEmployeeNameSnapshot(),
+                detail);
+        sessionRepository.saveAll(List.of(session));
+        repository.saveAll(List.of(assignment));
+        return true;
     }
 
     private void applyScheduleSnapshot(

@@ -35,6 +35,39 @@ public class PaymentRefund {
 
     private Instant payoutStartedAt;
     private String payoutStartedBy;
+    // Login is an audit label. Only this account may resume a bank transfer.
+    private Long bankPayoutUserId;
+    private Long cashClaimUserId;
+    private Long cashClaimShiftId;
+    @Column(length = 16)
+    private String cashSource;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @Column(length = 64)
+    private String cashScreenHash;
+    private Instant cashReadyAt;
+    private Instant cashReportedAt;
+
+
+    public boolean cancellationAllocation() {
+        return sourceType == RefundSourceType.ACCEPTED_ALLOCATION && sourceKey != null
+                && sourceKey.startsWith("reservation-cancellation:");
+    }
+
+    public boolean requiresCashClaim() {
+        return channel == RefundChannel.CASH_AT_COUNTER;
+    }
+
+    /** Only the cash desk may resolve an outstanding handover, even after cancellation. */
+    public boolean hasCashResponsibility() {
+        // V47.1 could only identify a drawer by the historical login. No account was
+        // authorized in that case. Keep the existing admin verification path for it.
+        return requiresCashClaim() && (cashClaimUserId != null || cashReportedAt != null
+                || cashScreenHash != null || cashSource != null);
+    }
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Long debitReviewSequence;
+
     private Instant noPayoutVerifiedAt;
     private Instant recipientCorrectionRequestedAt;
     private Long recipientQrVersion;
@@ -184,6 +217,10 @@ public class PaymentRefund {
     @Column(name = "refund_detail_json", columnDefinition = "jsonb")
     private JsonNode refundDetailJson;
 
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "payout_evidence", columnDefinition = "jsonb")
+    private PayoutEvidence payoutEvidence;
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
@@ -191,6 +228,18 @@ public class PaymentRefund {
     @UpdateTimestamp
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+
+    // Older refunds could inherit another guest's account from the same booking.
+    // A pre-submitted booking account cannot identify the sender of a separate transfer.
+    public boolean needsRecipientConfirmation() {
+        if (recipient == null) return false;
+        var owner = recipient.getPaymentRefund();
+        if (owner != null) return !java.util.Objects.equals(id, owner.getId());
+        return sourceType == RefundSourceType.UNACCEPTED_PAYMENT
+                || sourceType == RefundSourceType.ADDITIONAL_TRANSFER
+                || sourceType == RefundSourceType.CHECKOUT_OVERPAYMENT
+                || (paymentTransaction != null && paymentTransaction.getRoomFolioCollectionId() != null);
+    }
 
     public boolean isAwaitingBankConfirmation() {
         return channel == RefundChannel.MANUAL_BANK_TRANSFER && recipient != null
@@ -215,6 +264,7 @@ public class PaymentRefund {
 
     public boolean canRequestRecipientCorrection() {
         return isAwaitingBankConfirmation() && recipientCorrectionRequestedAt == null && !voidedByRestoration
+                && !(cancellationAllocation() && payoutReconciliationRequired)
                 && noPayoutVerifiedAt == null && !isManualFallbackOpen() && proofAsset == null
                 && manualTransferredAtUtc == null && providerRefundTxnId == null && actualRefundAmount == null;
     }

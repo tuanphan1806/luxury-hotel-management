@@ -1,5 +1,6 @@
 package com.hotel.backend.service;
 
+import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
@@ -24,6 +25,8 @@ public interface StayLifecycleUseCases {
             MoveStayGuestRequest request);
 
     ReservationResponse checkOut(Long reservationId);
+
+    ExtensionPreview previewExtension(Long reservationId, ExtendReservationRequest request);
 
     ReservationResponse extendStay(
             Long reservationId,

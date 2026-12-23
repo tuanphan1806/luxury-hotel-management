@@ -136,7 +136,7 @@ class SePayServiceTest {
                  org.mockito.Mockito.mock(org.springframework.context.ApplicationEventPublisher.class),
                  new SePayWebhookAuthenticator(config),
                  new SePayEventIdentity(config),
-                 financialJournalService, folioCollections);
+                 financialJournalService, folioCollections, mock(PaymentSessionExpiryService.class));
     }
 
     @Test
@@ -319,6 +319,41 @@ class SePayServiceTest {
     }
 
     @Test
+    void checkoutOnlyOffersUnlinkedOnTimeReceiptsForThisRoomBill() {
+        var stay = Reservation.builder().status(ReservationStatus.CHECKED_IN).build();
+        stay.setId(501L);
+        var time = Instant.parse("2026-07-15T03:30:00Z");
+        var payment = PaymentTransaction.builder().id("p").reservation(stay).txnRef(PAYMENT_CODE)
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT)
+                .createdAt(LocalDateTime.parse("2026-07-15T10:29:30")).expiresAtUtc(time.plusSeconds(100))
+                .status(PaymentStatus.PENDING).expectedAmount(70_000L).build();
+        var receipt = PaymentProviderEvent.builder().id("e").provider(PaymentProvider.SEPAY)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).transferType("in")
+                .providerOccurredAtUtc(time).amount(70_000L).status(PaymentProviderEventStatus.REVIEW_REQUIRED).build();
+        when(transactionRepository.findByReservationId(501L)).thenReturn(java.util.List.of(payment));
+        when(providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
+                PaymentProvider.SEPAY, PaymentProviderEventStatus.REVIEW_REQUIRED)).thenReturn(java.util.List.of(receipt));
+        assertEquals("e", sePayService.checkoutLinks(501L).get(0).eventId());
+        receipt.setAmount(41_000L);
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setAmount(70_000L);
+        receipt.setProviderOccurredAtUtc(time.plusSeconds(100));
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setProviderOccurredAtUtc(time);
+        receipt.setPaymentTransaction(payment);
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setPaymentTransaction(null);
+        receipt.setTransferType("out");
+        assertEquals(0, sePayService.checkoutLinks(501L).size());
+        receipt.setTransferType("in");
+        when(providerEventRepository.findByIdForUpdate("e")).thenReturn(Optional.of(receipt));
+        when(transactionRepository.findById("p")).thenReturn(Optional.of(payment));
+        assertThrows(com.hotel.backend.exception.AppException.class, () ->
+                sePayService.linkCheckoutPayment("e", manualRequest("p"), adminReviewer(), 502L));
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, receipt.getStatus());
+    }
+
+    @Test
     void manualReconciliationUsesServerEventAndCanonicalPaymentStateMachine() {
         Reservation reservation = Reservation.builder()
                 .reservationCode("RSV-MANUAL-501")
@@ -452,6 +487,87 @@ class SePayServiceTest {
         assertEquals(refundCode, recordedEvent.get().getPaymentCode());
         verify(paymentRefundService, times(1)).recordSePayOutgoing(
                 eq("refund-out-1"), any(PaymentProviderEvent.class), eq(125_000L), eq("HOAN " + refundCode + qrTag));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {" TK41", "TK40", "", " TK2x"})
+    void interruptedDebitPreservesOnlyTheSignedRecipientVersion(String suffix) {
+        String code = "RF0123456789ABCDEF";
+        var receipt = new AtomicReference<PaymentProviderEvent>();
+        when(providerEventService.startProcessing(any())).thenAnswer(invocation -> {
+            PaymentProviderEvent row = invocation.getArgument(0);
+            row.setStatus(PaymentProviderEventStatus.PROCESSING);
+            row.setProcessingAttempts(1);
+            receipt.set(row);
+            throw new IllegalStateException("QA interrupted after claim");
+        });
+        assertThrows(IllegalStateException.class, () -> sePayService.handleWebhook(
+                outgoingWebhookPayload(99003L, code + suffix, 125_000L)));
+        var stored = receipt.get();
+        assertEquals(code, stored.getPaymentCode());
+        when(providerEventRepository.findByIdForUpdate(stored.getId())).thenReturn(Optional.of(stored));
+        BankRefundMatch refund = mock(BankRefundMatch.class);
+        when(refund.getRefundId()).thenReturn("refund-out-1");
+        when(refund.getExpectedAmount()).thenReturn(125_000L);
+        when(refundRepository.findBankRefundForDebit(eq(code), eq(RefundChannel.MANUAL_BANK_TRANSFER), any()))
+                .thenReturn(Optional.of(refund));
+        sePayService.recoverInterrupted(stored);
+        String expected = suffix.matches(" ?TK[0-9]+") ? code + " " + suffix.trim() : code;
+        verify(paymentRefundService).recordSePayOutgoing("refund-out-1", stored, 125_000L, expected);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = PaymentProviderEventStatus.class, names = {"PROCESSING", "FAILED_RETRYABLE"})
+    void originalDebitDuringBackoffFillsOnlyItsMissingCode(PaymentProviderEventStatus state) {
+        String code = "RF0123456789ABCDEF";
+        byte[] body = outgoingWebhookPayload(99774L, code + " TK41", 125_000L);
+        Instant deadline = Instant.now().plusSeconds(600);
+        var row = PaymentProviderEvent.builder().id("old-claim").provider(PaymentProvider.SEPAY)
+                .providerEventId("99774").providerTxnId("99774").transferType("out").amount(125_000L)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
+                .nextRetryAtUtc(deadline).processingAttempts(2).status(state).build();
+        when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
+        when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY,"99774"))
+                .thenReturn(Optional.of(row));
+        sePayService.handleWebhook(outgoingWebhookPayload(99774L, code + " TK43", 125_000L));
+        assertEquals(null, row.getPaymentCode());
+        sePayService.handleWebhook(body);
+        assertEquals(code, row.getPaymentCode());
+        assertTrue(row.getMessage().endsWith(code + " TK41"));
+        assertEquals(state, row.getStatus());
+        assertEquals(deadline, row.getNextRetryAtUtc());
+        assertEquals(2,row.getProcessingAttempts());
+        verify(paymentRefundService, never()).recordSePayOutgoing(any(),any(),anyLong(),any());
+    }
+
+    @Test
+    void interruptedLegacyDebitWaitsForOriginalSignedBytesBeforePostingOrMatching() {
+        String code = "RF0123456789ABCDEF";
+        byte[] body = outgoingWebhookPayload(99773L, code + " TK41", 125_000L);
+        var row = PaymentProviderEvent.builder().id("event-old-out").provider(PaymentProvider.SEPAY)
+                .providerEventId("99773").providerTxnId("99773").transferType("out").amount(125_000L)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
+                .processingAttempts(2).status(PaymentProviderEventStatus.PROCESSING).build();
+        when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
+        when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY,"99773"))
+                .thenReturn(Optional.of(row));
+        sePayService.recoverInterrupted(row);
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED,row.getStatus());
+        sePayService.handleWebhook(outgoingWebhookPayload(99773L, code + " TK42", 125_000L));
+        verify(financialJournalService, never()).postUnmatchedProviderMovement(any());
+        verify(paymentRefundService, never()).recordSePayOutgoing(any(),any(),anyLong(),any());
+        var match = mock(BankRefundMatch.class);
+        when(match.getRefundId()).thenReturn("refund-legacy");
+        when(match.getExpectedAmount()).thenReturn(125_000L);
+        when(refundRepository.findBankRefundForDebit(eq(code),eq(RefundChannel.MANUAL_BANK_TRANSFER),any()))
+                .thenReturn(Optional.of(match));
+        when(paymentRefundService.recordSePayOutgoing("refund-legacy", row, 125_000L,"HOAN " + code + " TK41"))
+                .thenReturn(PaymentRefundResponse.builder().refundId("refund-legacy").status(RefundStatus.SUCCEEDED).build());
+        assertEquals("outgoing_refund_bank_confirmed", sePayService.handleWebhook(body).get("message"));
+        assertEquals("already_processed", sePayService.handleWebhook(body).get("message"));
+        verify(paymentRefundService).recordSePayOutgoing("refund-legacy", row, 125_000L, "HOAN " + code + " TK41");
     }
 
     @Test
@@ -714,6 +830,70 @@ class SePayServiceTest {
                 any(String.class), any(PaymentProviderEvent.class),
                 any(String.class), eq("sepay_webhook"));
         verify(reservationService, never()).convertHoldsAfterPayment(any(Long.class));
+    }
+
+    @Test
+    void webhookReloadsTerminalEventWithoutChangingItOrPostingAgain() {
+        var saved = new PaymentProviderEvent();
+        saved.setId("event-9351");
+        saved.setStatus(PaymentProviderEventStatus.PROCESSED);
+        when(providerEventRepository.findByIdForUpdate("event-9351")).thenReturn(Optional.of(saved));
+        assertEquals("already_processed", sePayService.handleWebhook(webhookPayload(9351L, 50_000L)).get("message"));
+        assertEquals(PaymentProviderEventStatus.PROCESSED, saved.getStatus());
+        verify(transactionRepository, never()).findByTxnRef(any());
+        verify(providerEventRepository, never()).save(any());
+    }
+
+    @Test
+    void redeliveryCannotReplaceTheDurableAmountOfAnInterruptedEvent() {
+        var payment = payment(PaymentStatus.PENDING, ReservationStatus.PAYMENT_PENDING, 50_000L);
+        stubPaymentLookup(payment);
+        var stored = PaymentProviderEvent.builder().id("event-9399").provider(PaymentProvider.SEPAY)
+                .providerEventId("9399").providerTxnId("9399").providerReference("bank-9399")
+                .status(PaymentProviderEventStatus.RECEIVED).amount(50_000L).transferType("in")
+                .paymentCode(PAYMENT_CODE).merchantAccountId(sePayService.configuredMerchantAccountId())
+                .providerOccurredAtUtc(Instant.parse("2026-07-15T03:30:00Z")).providerOccurredAt("2026-07-15 10:30:00")
+                .receivedAtUtc(Instant.now()).payloadHash("a".repeat(64)).build();
+        when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY, "9399"))
+                .thenReturn(Optional.of(stored));
+        sePayService.handleWebhook(webhookPayload(9399L, 90_000L));
+        assertEquals(50_000L, stored.getAmount());
+        assertEquals(50_000L, payment.getReceivedAmount());
+        assertEquals(0L, payment.getRefundRequiredAmount());
+    }
+
+    @Test
+    void failureAtCommitAlsoSchedulesARetryForTheDurableEvent() {
+        var transaction = payment(PaymentStatus.PENDING, ReservationStatus.PAYMENT_PENDING, 50_000L);
+        stubSingleEvent(transaction, "9353");
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            sePayService.handleWebhook(webhookPayload(9353L, 50_000L));
+            verify(providerEventService, never()).markRetryable(any(), org.mockito.ArgumentMatchers.anyInt(), any());
+            for (var callback : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                callback.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            verify(providerEventService).markRetryable(eq("event-9353"), eq(1), any());
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
+    void retryMarkerWaitsUntilFailedTransactionReleasesTheEvent() {
+        var failure = new IllegalStateException("QA temporary failure");
+        when(transactionRepository.findByTxnRef(PAYMENT_CODE)).thenThrow(failure);
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            assertThrows(IllegalStateException.class, () -> sePayService.handleWebhook(webhookPayload(9352L, 50_000L)));
+            verify(providerEventService, never()).markRetryable(any(), org.mockito.ArgumentMatchers.anyInt(), any());
+            for (var callback : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+                callback.afterCompletion(org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK);
+            }
+            verify(providerEventService).markRetryable("event-9352", 1, failure);
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     @Test

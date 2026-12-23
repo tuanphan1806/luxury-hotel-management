@@ -335,6 +335,15 @@ public class ReservationAddOnService {
             Reservation reservation,
             LocalDateTime newCheckOut,
             int newMultiplier) {
+        return priceExtension(reservation, newCheckOut, newMultiplier, true);
+    }
+
+    public ExtensionAdjustment previewExtension(Reservation reservation, LocalDateTime checkOut, int cycles) {
+        return priceExtension(reservation, checkOut, cycles, false);
+    }
+
+    private ExtensionAdjustment priceExtension(Reservation reservation, LocalDateTime newCheckOut,
+                                                int newMultiplier, boolean apply) {
         if (newMultiplier < 1) {
             throw new AppException(
                     ErrorCode.INVALID_REQUEST,
@@ -364,14 +373,15 @@ public class ReservationAddOnService {
                     .setScale(2);
             BigDecimal delta = newTotal.subtract(oldTotal);
 
-            order.setPricingMultiplier(newMultiplier);
-            order.setBillableQuantity(newBillableQuantity);
-            order.setTotalPrice(newTotal);
-            orderRepository.save(order);
             if (order.getStatus() == ReservationServiceStatus.CONFIRMED) {
                 additionalCharge = additionalCharge.add(delta);
             }
             updatedOrders++;
+            if (!apply) continue;
+            order.setPricingMultiplier(newMultiplier);
+            order.setBillableQuantity(newBillableQuantity);
+            order.setTotalPrice(newTotal);
+            orderRepository.save(order);
 
             auditService.record(
                     reservation,

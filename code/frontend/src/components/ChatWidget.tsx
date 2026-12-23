@@ -669,7 +669,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
           avoidMobileBookingBar
             ? "bottom-[calc(5.75rem+env(safe-area-inset-bottom))]"
             : "bottom-[calc(1rem+env(safe-area-inset-bottom))]"
-        } right-4 z-[76] flex h-12 w-12 items-center justify-center rounded-full shadow-lg transition-all duration-300 active:scale-90 sm:bottom-6 sm:right-6 sm:h-14 sm:w-14 lg:bottom-6 ${
+        } right-4 z-[76] flex h-12 w-12 items-center justify-center rounded-full shadow-lg transition-all duration-300 active:scale-90 sm:right-6 sm:h-14 sm:w-14 lg:bottom-6 ${
           isOpen
             ? "rotate-0 bg-[#0F2A43] hover:bg-[#091E30]"
             : "bg-gradient-to-br from-[#C8A35B] to-[#c99a4e] hover:from-[#d4a85e] hover:to-[#b8893f] hover:shadow-xl hover:shadow-[#C8A35B]/25"

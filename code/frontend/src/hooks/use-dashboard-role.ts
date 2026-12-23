@@ -6,6 +6,7 @@ import { cachedGet } from "@/lib/api";
 export type DashboardRole = "ADMIN" | "STAFF" | "CUSTOMER" | null;
 
 type DashboardUserProfile = {
+  id?: number;
   type?: string;
   role?: string;
 };
@@ -18,7 +19,8 @@ const normalizeRole = (profile?: DashboardUserProfile): DashboardRole => {
 };
 
 export function useDashboardRole() {
-  const [role, setRole] = useState<DashboardRole>(null);
+  const [profile, setProfile] = useState<DashboardUserProfile>();
+  const role = normalizeRole(profile);
 
   useEffect(() => {
     let active = true;
@@ -26,9 +28,9 @@ export function useDashboardRole() {
     const loadRole = async () => {
       try {
         const response = await cachedGet<{ data?: DashboardUserProfile }>("/api/user/me", { ttlMs: 5_000 });
-        if (active) setRole(normalizeRole(response.data?.data));
+        if (active) setProfile(response.data?.data);
       } catch {
-        if (active) setRole(null);
+        if (active) setProfile(undefined);
       }
     };
 
@@ -39,6 +41,7 @@ export function useDashboardRole() {
   }, []);
 
   return {
+    operatorScope: profile?.id && (role === "ADMIN" || role === "STAFF") ? `${role}:${profile.id}` : null,
     role,
     isAdmin: role === "ADMIN",
     isStaff: role === "STAFF",

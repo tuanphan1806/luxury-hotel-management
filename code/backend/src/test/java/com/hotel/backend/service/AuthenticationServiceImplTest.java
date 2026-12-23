@@ -255,6 +255,8 @@ class AuthenticationServiceImplTest {
                 .thenReturn(new Date(System.currentTimeMillis() + 60_000));
         when(jwtService.extractExpiration("refresh", TokenType.REFRESH_TOKEN))
                 .thenReturn(new Date(System.currentTimeMillis() + 120_000));
+        when(jwtService.extractUsername("refresh", TokenType.REFRESH_TOKEN))
+                .thenReturn(staff.getUsername());
         when(jwtService.extractUsername("access", TokenType.ACCESS_TOKEN))
                 .thenReturn(staff.getUsername());
         when(invalidatedTokenRepository.existsByToken("access-jti")).thenReturn(false);

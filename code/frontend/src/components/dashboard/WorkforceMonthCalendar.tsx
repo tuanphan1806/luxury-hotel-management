@@ -140,7 +140,7 @@ const formatCalendarPeriod = (mode: CalendarDisplayMode, month: string, focusDat
 };
 
 const registrationStatusLabel: Record<WorkShiftRegistration["status"], string> = {
-  PENDING: "Chờ ADMIN duyệt",
+  PENDING: "Chờ quản lý duyệt",
   APPROVED: "Đã được duyệt",
   REJECTED: "Đã từ chối",
   CANCELLED: "Đã hủy",
@@ -214,9 +214,9 @@ function assignmentAttendanceLabel(assignment: WorkShiftCalendarAssignment) {
 }
 
 function assignmentPolicyLabel(slot: WorkShiftCalendarSlot) {
-  if (slot.assignmentPolicy === "AUTO_ASSIGN") return "STAFF đăng ký và nhận ca ngay";
-  if (slot.assignmentPolicy === "ADMIN_ONLY") return "Chỉ ADMIN phân công";
-  return "STAFF đăng ký, ADMIN duyệt";
+  if (slot.assignmentPolicy === "AUTO_ASSIGN") return "Lễ tân đăng ký và nhận ca ngay";
+  if (slot.assignmentPolicy === "ADMIN_ONLY") return "Chỉ quản lý phân công";
+  return "Lễ tân đăng ký, quản lý duyệt";
 }
 
 export default function WorkforceMonthCalendar({
@@ -442,7 +442,7 @@ export default function WorkforceMonthCalendar({
         { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } },
       );
       clearIdempotencyKey(scope);
-      await completeMutation("Đã gửi yêu cầu đăng ký ca cho ADMIN");
+      await completeMutation("Đã gửi yêu cầu đăng ký ca cho quản lý");
     } catch (error) {
       setToast({
         type: "error",
@@ -1258,7 +1258,7 @@ export default function WorkforceMonthCalendar({
                 <div className="mt-5 grid gap-5 lg:grid-cols-2">
                   <section className="rounded-xl border border-[#0F2A43]/10 p-4">
                     <h3 className="text-sm font-bold text-[#0F2A43]">Nhân viên đã nhận ca</h3>
-                    <p className="mt-1 text-xs text-[#66727C]">Chỉ ADMIN được xem danh sách này.</p>
+                    <p className="mt-1 text-xs text-[#66727C]">Chỉ quản lý được xem danh sách này.</p>
                     <div className="mt-3 space-y-2">
                       {selected.slot.assignments.length ? selected.slot.assignments.map((assignment) => {
                         const editable = assignment.status === "SCHEDULED"
@@ -1494,7 +1494,7 @@ export default function WorkforceMonthCalendar({
                   ) : selected.slot.currentUserRequest?.status === "PENDING" ? (
                     <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
                       <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-amber-700">Yêu cầu của bạn</p>
-                      <h3 className="mt-1 text-lg font-bold text-amber-900">Đang chờ ADMIN duyệt</h3>
+                      <h3 className="mt-1 text-lg font-bold text-amber-900">Đang chờ quản lý duyệt</h3>
                       {selected.slot.currentUserRequest.staffNote && <p className="mt-2 text-xs leading-5 text-amber-800">{selected.slot.currentUserRequest.staffNote}</p>}
                       <button
                         type="button"
@@ -1514,7 +1514,7 @@ export default function WorkforceMonthCalendar({
                         </div>
                       )}
                       <label>
-                        <span className={labelClass}>Ghi chú cho ADMIN</span>
+                        <span className={labelClass}>Ghi chú cho quản lý</span>
                         <textarea
                           data-modal-autofocus
                           value={staffNote}

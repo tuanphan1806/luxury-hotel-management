@@ -23,7 +23,7 @@ import java.util.Locale;
 @RequiredArgsConstructor
 public class BusinessStatisticsQueryRepository {
     private static final String HOTEL_TIMEZONE = "Asia/Ho_Chi_Minh";
-    private static final String PAID_STATUSES =
+    public static final String PAID_STATUSES =
             "('SUCCESS', 'REFUND_PENDING', 'REFUNDED')";
 
     private final NamedParameterJdbcTemplate jdbc;

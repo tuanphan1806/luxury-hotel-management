@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { apiClient, cachedGet, getApiErrorMessage } from "@/lib/api";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
+import { apiClient, cachedGet, getApiErrorMessage, invalidateGetCache } from "@/lib/api";
 import {
   clearIdempotencyKey,
   getOrCreateIdempotencyKey,
@@ -17,6 +18,7 @@ import WorkDailyShiftModals, {
 import WorkShiftTemplateManagerModal from "@/components/dashboard/WorkShiftTemplateManagerModal";
 import { useDashboardRole } from "@/hooks/use-dashboard-role";
 import {
+  confirmsWorkShiftClose,
   formatShiftTime,
   formatWorkDateTime,
   isCheckInAvailable,
@@ -107,10 +109,6 @@ function ScheduleStatusBadge({ schedule }: { schedule: WorkSchedule }) {
   return <span className={`inline-flex min-h-7 items-center rounded-full border px-2.5 text-[10px] font-bold uppercase tracking-[0.08em] ${scheduleToneClass[workScheduleTone(schedule)]}`}>{workScheduleDisplayStatus(schedule)}</span>;
 }
 
-function EmptySchedule({ admin }: { admin: boolean }) {
-  return <div className="rounded-xl border border-dashed border-[#0F2A43]/20 bg-white/60 px-6 py-12 text-center"><span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#0F2A43]/6 text-2xl" aria-hidden="true">◷</span><h3 className="mt-4 font-serif text-xl font-bold text-[#0F2A43]">Chưa có lịch trong khoảng này</h3><p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-[#66727C]">{admin ? "Chọn Phân ca để tạo lịch mới hoặc đổi khoảng ngày đang xem." : "Lịch làm việc mới sẽ xuất hiện sau khi quản trị viên phân công."}</p></div>;
-}
-
 function DateRangePresetFilter({
   value,
   onChange,
@@ -151,6 +149,7 @@ function DateRangePresetFilter({
 }
 
 export default function WorkSchedulesPage() {
+  const { localize } = useLanguage();
   const { role, isAdmin, isStaff } = useDashboardRole();
   const [templates, setTemplates] = useState<WorkShiftTemplate[]>([]);
   const [employees, setEmployees] = useState<WorkScheduleEmployee[]>([]);
@@ -177,6 +176,9 @@ export default function WorkSchedulesPage() {
   const [templateForm, setTemplateForm] = useState<WorkShiftTemplateForm>(emptyTemplateForm);
   const [templateError, setTemplateError] = useState("");
   const [checkoutTarget, setCheckoutTarget] = useState<WorkSchedule | null>(null);
+  type Blocker = {refundId:string; reservationCode?:string; refundCode:string; amount:number;
+    mine:boolean; cashDrawer:number; status:string; payoutReconciliationRequired?:boolean; reportedCash?:boolean};
+  const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [attendanceNote, setAttendanceNote] = useState("");
   const [attendanceError, setAttendanceError] = useState("");
   const [viewMode, setViewMode] = useState<WorkScheduleView>("calendar");
@@ -398,16 +400,59 @@ export default function WorkSchedulesPage() {
     finally { setSubmitting(false); }
   };
 
+  // A lost response can follow a committed check-in or checkout. Read this
+  // assignment, since the current-shift endpoint alone cannot identify it.
+  const readAttendance = async (id: number) => {
+    try {
+      const response = await apiClient.get(`/api/work-schedules/assignments/${id}`);
+      const row = unwrapWorkScheduleApiData<WorkSchedule>(response);
+      return row?.id === id ? row : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const applyAttendance = (row: WorkSchedule) => {
+    // An interrupted POST bypasses the API client's normal cache invalidation.
+    // Detach stale requests before refreshing the desk and its calendar.
+    invalidateGetCache("/api/work-schedules/");
+    invalidateGetCache("/api/accounting/cashier-shifts");
+    setCalendarRefreshSignal((current) => current + 1);
+    setSchedules((previous) => previous.map((item) => item.id === row.id ? row : item));
+    setCurrentSchedule((current) => row.sessionStatus === "ACTIVE"
+      ? row
+      : current?.id === row.id ? null : current);
+  };
+
   const checkIn = async (schedule: WorkSchedule) => {
     setSubmitting(true);
     const scope = `work-shift:check-in:${schedule.id}`;
     try {
-      await apiClient.post(`/api/work-schedules/assignments/${schedule.id}/check-in`, { note: null }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
+      let row: WorkSchedule | null;
+      try {
+        const response = await apiClient.post(`/api/work-schedules/assignments/${schedule.id}/check-in`,
+          { note: null }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
+        row = unwrapWorkScheduleApiData<WorkSchedule>(response);
+      } catch (error) {
+        row = await readAttendance(schedule.id);
+        if (row && !row.sessionStatus) {
+          setToast({ type: "error", message: getApiErrorMessage(error, localize("Chưa thể check-in ca làm việc.", "Unable to check in.")) });
+          return;
+        }
+      }
+      if (row?.id !== schedule.id || !row.sessionStatus) {
+        setToast({ type: "error", message: localize("Chưa rõ kết quả check-in. Hãy tải lại lịch để kiểm tra.", "Check-in result unknown. Reload the schedule to check.") });
+        return;
+      }
       clearIdempotencyKey(scope);
-      setToast({ type: "success", message: "Đã check-in; ca thu ngân đã mở tự động" });
+      applyAttendance(row);
+      setToast(row.sessionStatus === "ACTIVE" && row.cashierShiftId
+        ? { type: "success", message: localize("Đã check-in và liên kết ca thu ngân.", "Checked in and linked to the cashier shift.") }
+        : { type: "info", message: row.sessionStatus === "ACTIVE"
+            ? localize("Đã check-in. Hãy kiểm tra ca thu ngân liên kết.", "Checked in. Please check the linked cashier shift.")
+            : localize("Phiên làm việc này đã kết thúc.", "This shift has ended.") });
       await loadData(false, true);
-    } catch (error) { setToast({ type: "error", message: getApiErrorMessage(error, "Không thể check-in ca làm việc") }); }
-    finally { setSubmitting(false); }
+    } finally { setSubmitting(false); }
   };
 
   const checkOut = async () => {
@@ -416,16 +461,35 @@ export default function WorkSchedulesPage() {
     if (isEarly && !attendanceNote.trim()) return setAttendanceError("Checkout sớm phải nhập lý do để quản lý đối chiếu.");
     setSubmitting(true);
     setAttendanceError("");
+    setBlockers([]);
     const scope = `work-shift:check-out:${checkoutTarget.id}:${attendanceNote.trim()}`;
     try {
-      await apiClient.post(`/api/work-schedules/assignments/${checkoutTarget.id}/check-out`, { note: attendanceNote.trim() || null }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
+      let row: WorkSchedule | null;
+      try {
+        const response = await apiClient.post(`/api/work-schedules/assignments/${checkoutTarget.id}/check-out`,
+          { note: attendanceNote.trim() || null }, { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } });
+        row = unwrapWorkScheduleApiData<WorkSchedule>(response);
+      } catch (error) {
+        row = await readAttendance(checkoutTarget.id);
+        if (row?.sessionStatus === "ACTIVE" && row.cashierShiftId === checkoutTarget.cashierShiftId) {
+          setAttendanceError(getApiErrorMessage(error, localize("Ca vẫn đang mở. Hãy kiểm tra lại trước khi kết thúc ca.", "The shift is still open. Check before closing it.")));
+          const result = await apiClient.get<Blocker[]>("/api/payments/refunds/pending").catch(() => null);
+          if (result && Array.isArray(result.data)) setBlockers(result.data.filter(r => r.mine &&
+            r.cashDrawer === checkoutTarget.cashierShiftId && r.status === "REQUESTED"));
+          return;
+        }
+      }
+      if (!confirmsWorkShiftClose(checkoutTarget, row)) {
+        setAttendanceError(localize("Chưa xác minh được kết quả. Hãy tải lại lịch để kiểm tra ca trước khi tiếp tục.", "Result unknown. Reload the schedule to check your shift before continuing."));
+        return;
+      }
       clearIdempotencyKey(scope);
+      applyAttendance(row);
       setCheckoutTarget(null);
       setAttendanceNote("");
-      setToast({ type: "success", message: "Đã checkout; ca thu ngân đã đóng tự động" });
+      setToast({ type: "success", message: localize("Phiên làm việc và ca thu ngân đã kết thúc.", "Work session and cashier shift closed.") });
       await loadData(false, true);
-    } catch (error) { setAttendanceError(getApiErrorMessage(error, "Không thể checkout ca làm việc")); }
-    finally { setSubmitting(false); }
+    } finally { setSubmitting(false); }
   };
 
   const openTemplateManager = () => {
@@ -444,19 +508,19 @@ export default function WorkSchedulesPage() {
   return <div className="ops-page mx-auto w-full max-w-[1600px] space-y-6 p-5 md:p-8">
     <header className="ops-panel-strong overflow-hidden rounded-xl border"><div className="grid gap-6 px-5 py-6 md:grid-cols-[1fr_auto] md:items-end md:px-7"><div><p className="text-[10px] font-bold uppercase tracking-[0.22em] text-[#80632F]">{isAdmin ? "Quản lý nhân sự" : "Ca làm việc của tôi"}</p><h1 className="mt-2 font-serif text-3xl font-bold text-[#0F2A43] md:text-4xl">Lịch làm việc & điểm danh</h1><p className="mt-2 max-w-3xl text-sm leading-6 text-[#66727C]">{isAdmin ? "Chủ động mở nhiều ca theo từng ngày, tạo nhanh theo tuần/tháng rồi phân công nhân viên. Điểm danh và ca thu ngân vẫn được liên kết nguyên tử." : "Check-in để bắt đầu ca làm việc và mở ca thu ngân tự động. Check-out sẽ kết thúc cả hai trong cùng một thao tác."}</p></div>{isAdmin && <div className="flex flex-wrap gap-2"><button type="button" onClick={openTemplateManager} className="min-h-11 rounded-lg border border-[#0F2A43]/18 bg-white px-4 text-sm font-bold text-[#0F2A43] transition hover:border-[#B8944F] hover:bg-[#F8F4EA]">Mẫu ca</button><button type="button" onClick={() => setDailyShiftAction({ kind: "bulk" })} className="min-h-11 rounded-lg border border-[#B8944F] bg-[#FFF9EA] px-4 text-sm font-bold text-[#0F2A43] transition hover:bg-[#F4E7C6]">Tạo nhanh</button><button type="button" onClick={() => setDailyShiftAction({ kind: "create", date: dateKey() })} className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white transition hover:bg-[#173D5F]">+ Tạo ca</button></div>}</div></header>
 
-    <section className="flex flex-col gap-3 rounded-xl border border-[#0F2A43]/10 bg-white p-3 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+    <section className="flex flex-col gap-3 rounded-xl border border-[#0F2A43]/10 bg-white p-3 shadow-sm xl:flex-row xl:items-center xl:justify-between">
       <div className="px-1">
         <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">Lịch & chấm công</p>
         <p className="mt-0.5 text-xs text-[#66727C]">Phân ca, xem thống kê đi làm hoặc tra cứu chi tiết từng ca.</p>
       </div>
-      <nav className="grid grid-cols-3 rounded-lg bg-[#F1F0EA] p-1 sm:flex" aria-label="Khu vực lịch làm việc">
-        <button type="button" onClick={() => setViewMode("calendar")} aria-pressed={viewMode === "calendar"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] sm:flex-none sm:px-5 sm:text-sm ${viewMode === "calendar" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>Lịch làm việc</button>
-        <button type="button" onClick={() => { if (rangePreset === "CUSTOM") applyRangePreset("MONTH"); setViewMode("statistics"); }} aria-pressed={viewMode === "statistics"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] sm:flex-none sm:px-5 sm:text-sm ${viewMode === "statistics" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>Thống kê chấm công</button>
-        <button type="button" onClick={() => setViewMode("list")} aria-pressed={viewMode === "list"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] sm:flex-none sm:px-5 sm:text-sm ${viewMode === "list" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>{isAdmin ? "Quản lý ca" : "Ca của tôi"}</button>
+      <nav className="grid grid-cols-3 rounded-lg bg-[#F1F0EA] p-1 xl:flex" aria-label="Khu vực lịch làm việc">
+        <button type="button" onClick={() => setViewMode("calendar")} aria-pressed={viewMode === "calendar"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] xl:flex-none xl:px-5 xl:text-sm ${viewMode === "calendar" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>Lịch làm việc</button>
+        <button type="button" onClick={() => { if (rangePreset === "CUSTOM") applyRangePreset("MONTH"); setViewMode("statistics"); }} aria-pressed={viewMode === "statistics"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] xl:flex-none xl:px-5 xl:text-sm ${viewMode === "statistics" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>Thống kê chấm công</button>
+        <button type="button" onClick={() => setViewMode("list")} aria-pressed={viewMode === "list"} className={`min-h-11 flex-1 rounded-lg px-2 text-xs font-bold leading-4 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] xl:flex-none xl:px-5 xl:text-sm ${viewMode === "list" ? "bg-[#0F2A43] text-white shadow-sm" : "text-[#66727C] hover:bg-white hover:text-[#0F2A43]"}`}>{isAdmin ? "Quản lý ca" : "Ca của tôi"}</button>
       </nav>
     </section>
 
-    {isStaff && viewMode !== "statistics" && <section className="ops-panel overflow-hidden rounded-xl border"><div className="ops-section-header px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#D8C398]">Trạng thái hiện tại</p><h2 className="mt-1 text-lg font-bold text-white">{currentSchedule ? "Bạn đang trong ca làm việc" : attendanceHero ? "Ca làm việc tiếp theo" : "Chưa có ca được phân công"}</h2></div>{attendanceHero ? <div className="grid gap-5 p-5 lg:grid-cols-[1fr_auto] lg:items-center"><div className="flex min-w-0 gap-4"><span className="mt-1 h-12 w-2 shrink-0 rounded-full" style={{ backgroundColor: attendanceHero.shiftColor }} /><div><div className="flex flex-wrap items-center gap-2"><h3 className="font-serif text-2xl font-bold text-[#0F2A43]">{attendanceHero.shiftName}</h3><ScheduleStatusBadge schedule={attendanceHero} />{attendanceHero.late && <span className="rounded-full bg-orange-100 px-2.5 py-1 text-[10px] font-bold text-orange-800">Muộn {attendanceHero.lateMinutes} phút</span>}</div><p className="mt-2 text-sm font-semibold text-[#27445F]">{formatWorkDateTime(attendanceHero.scheduledStartUtc)} → {formatWorkDateTime(attendanceHero.scheduledEndUtc)}</p><p className="mt-2 text-xs leading-5 text-[#66727C]">{currentSchedule ? `Check-in lúc ${formatWorkDateTime(currentSchedule.actualCheckInUtc)} · Ca thu ngân #${currentSchedule.cashierShiftId || "đang đồng bộ"}` : `Có thể check-in sớm ${attendanceHero.checkInEarlyMinutes} phút; sau ngưỡng ${attendanceHero.lateToleranceMinutes} phút sẽ ghi nhận đi muộn.`}</p></div></div><div className="flex flex-wrap gap-2 lg:justify-end">{currentSchedule ? <button type="button" disabled={submitting} onClick={() => { setCheckoutTarget(currentSchedule); setAttendanceNote(""); setAttendanceError(""); }} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] transition hover:bg-[#C7A865] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Check-out cuối ca"}</button> : <button type="button" disabled={submitting || !isCheckInAvailable(attendanceHero, now)} onClick={() => void checkIn(attendanceHero)} className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white transition hover:bg-[#173D5F] disabled:cursor-not-allowed disabled:opacity-45">{submitting ? "Đang xử lý..." : isCheckInAvailable(attendanceHero, now) ? "Check-in bắt đầu ca" : "Chưa đến giờ check-in"}</button>}</div></div> : <EmptySchedule admin={false} />}</section>}
+    {isStaff && viewMode !== "statistics" && <section className="ops-panel overflow-hidden rounded-xl border"><div className="ops-section-header px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#D8C398]">Trạng thái hiện tại</p><h2 className="mt-1 text-lg font-bold text-white">{currentSchedule ? localize("Bạn đang trong ca làm việc", "You are on shift") : attendanceHero ? localize("Ca làm việc tiếp theo", "Next shift") : localize("Không có ca đang làm hoặc sắp tới trong khoảng đang xem", "No active or upcoming shift in this period")}</h2></div>{attendanceHero ? <div className="grid gap-5 p-5 lg:grid-cols-[1fr_auto] lg:items-center"><div className="flex min-w-0 gap-4"><span className="mt-1 h-12 w-2 shrink-0 rounded-full" style={{ backgroundColor: attendanceHero.shiftColor }} /><div><div className="flex flex-wrap items-center gap-2"><h3 className="font-serif text-2xl font-bold text-[#0F2A43]">{attendanceHero.shiftName}</h3><ScheduleStatusBadge schedule={attendanceHero} />{attendanceHero.late && <span className="rounded-full bg-orange-100 px-2.5 py-1 text-[10px] font-bold text-orange-800">Muộn {attendanceHero.lateMinutes} phút</span>}</div><p className="mt-2 text-sm font-semibold text-[#27445F]">{formatWorkDateTime(attendanceHero.scheduledStartUtc)} → {formatWorkDateTime(attendanceHero.scheduledEndUtc)}</p><p className="mt-2 text-xs leading-5 text-[#66727C]">{currentSchedule ? `Check-in lúc ${formatWorkDateTime(currentSchedule.actualCheckInUtc)} · Ca thu ngân #${currentSchedule.cashierShiftId || "đang đồng bộ"}` : `Có thể check-in sớm ${attendanceHero.checkInEarlyMinutes} phút; sau ngưỡng ${attendanceHero.lateToleranceMinutes} phút sẽ ghi nhận đi muộn.`}</p></div></div><div className="flex flex-wrap gap-2 lg:justify-end">{currentSchedule ? <button type="button" disabled={submitting} onClick={() => { setCheckoutTarget(currentSchedule); setBlockers([]); setAttendanceNote(""); setAttendanceError(""); }} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] transition hover:bg-[#C7A865] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Check-out cuối ca"}</button> : <button type="button" disabled={submitting || !isCheckInAvailable(attendanceHero, now)} onClick={() => void checkIn(attendanceHero)} className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white transition hover:bg-[#173D5F] disabled:cursor-not-allowed disabled:opacity-45">{submitting ? "Đang xử lý..." : isCheckInAvailable(attendanceHero, now) ? "Check-in bắt đầu ca" : "Chưa đến giờ check-in"}</button>}</div></div> : <p className="p-5 text-sm text-[#66727C]">{localize("Xem lịch sử chấm công trong mục Ca của tôi.", "See attendance history in My shifts.")}</p>}</section>}
 
     {viewMode === "calendar" ? (
       <WorkforceMonthCalendar
@@ -559,7 +623,8 @@ export default function WorkSchedulesPage() {
             setCancelError("");
           }}
           onCheckout={(schedule) => {
-            setCheckoutTarget(schedule);
+            setBlockers([]);
+          setCheckoutTarget(schedule);
             setAttendanceNote("");
             setAttendanceError("");
           }}
@@ -585,7 +650,16 @@ export default function WorkSchedulesPage() {
 
     <ViewportModal open={Boolean(cancelTarget)} onClose={() => { setCancelTarget(null); setCancelError(""); setCalendarOverlayActive(false); }} labelledBy="cancel-schedule-title" busy={submitting} panelClassName="max-w-lg" backdropClassName="bg-[#091E30]/48 backdrop-blur-[2px]" zIndexClassName="z-[115]"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-rose-700">Thay đổi lịch</p><h2 id="cancel-schedule-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Hủy lịch làm việc</h2></header><div className="p-5"><p className="text-sm leading-6 text-[#66727C]">{cancelTarget && `Hủy ${cancelTarget.shiftName} của ${cancelTarget.employeeName} ngày ${formatWorkDate(cancelTarget.workDate)}.`}</p><label className="mt-4 block"><span className={labelClass}>Lý do hủy *</span><textarea data-modal-autofocus value={cancelReason} maxLength={500} onChange={(event) => { setCancelReason(event.target.value); if (cancelError) setCancelError(""); }} rows={4} className={`${inputClass} resize-y`} /></label>{cancelError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{cancelError}</p>}</div><footer className="flex justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => { setCancelTarget(null); setCancelError(""); setCalendarOverlayActive(false); }} className="min-h-11 rounded-lg border px-4 text-sm font-bold">{calendarOverlayActive ? "Quay lại chi tiết ca" : "Quay lại"}</button><button type="button" disabled={submitting} onClick={() => void cancelSchedule()} className="min-h-11 rounded-lg bg-rose-700 px-5 text-sm font-bold text-white disabled:opacity-60">{submitting ? "Đang hủy..." : "Xác nhận hủy"}</button></footer></div></ViewportModal>
 
-    <ViewportModal open={Boolean(checkoutTarget)} onClose={() => setCheckoutTarget(null)} labelledBy="work-checkout-title" busy={submitting} panelClassName="max-w-lg"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">Kết thúc phiên làm việc</p><h2 id="work-checkout-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Check-out cuối ca</h2></header><div className="p-5"><p className="rounded-lg bg-[#0F2A43]/5 p-3 text-sm leading-6 text-[#27445F]">Ca thu ngân liên kết sẽ được đóng tự động trong cùng giao dịch. Nếu thao tác lỗi, cả hai trạng thái đều được giữ nguyên.</p><label className="mt-4 block"><span className={labelClass}>{checkoutTarget && now.getTime() < new Date(checkoutTarget.scheduledEndUtc).getTime() ? "Lý do checkout sớm *" : "Ghi chú bàn giao"}</span><textarea data-modal-autofocus value={attendanceNote} maxLength={1000} onChange={(event) => setAttendanceNote(event.target.value)} rows={4} className={`${inputClass} resize-y`} /></label>{attendanceError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{attendanceError}</p>}</div><footer className="flex justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => setCheckoutTarget(null)} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Chưa kết thúc</button><button type="button" disabled={submitting} onClick={() => void checkOut()} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Xác nhận check-out"}</button></footer></div></ViewportModal>
+    <ViewportModal open={Boolean(checkoutTarget)} onClose={() => setCheckoutTarget(null)} labelledBy="work-checkout-title" busy={submitting} panelClassName="max-w-lg"><div className="flex min-h-0 flex-1 flex-col"><header className="border-b px-5 py-4"><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">Kết thúc phiên làm việc</p><h2 id="work-checkout-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Check-out cuối ca</h2></header><div className="min-h-0 overflow-y-auto p-5"><p className="rounded-lg bg-[#0F2A43]/5 p-3 text-sm leading-6 text-[#27445F]">{localize("Ca thu ngân đóng cùng phiên làm việc. Nếu bị chặn, cả hai vẫn mở. Khi mất kết nối, hãy kiểm tra trạng thái ca.", "The cashier shift closes with the work session. Both stay open if blocked. Check shift status if disconnected.")}</p><label className="mt-4 block"><span className={labelClass}>{checkoutTarget && now.getTime() < new Date(checkoutTarget.scheduledEndUtc).getTime() ? "Lý do checkout sớm *" : "Ghi chú bàn giao"}</span><textarea data-modal-autofocus value={attendanceNote} maxLength={1000} onChange={(event) => setAttendanceNote(event.target.value)} rows={4} className={`${inputClass} resize-y`} /></label>{attendanceError && <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{attendanceError}</p>}
+        {attendanceError && blockers.length>0 && <div className="mt-3 max-h-48 space-y-2 overflow-auto text-sm">
+          <b>{blockers.length} {localize("khoản hoàn còn vướng", "unresolved refunds")}</b>
+          {blockers.map(r=><div key={r.refundId} className="rounded-lg bg-amber-50 p-3">
+            {r.reservationCode || r.refundCode} · {r.amount.toLocaleString("vi-VN")} ₫
+            <p>{r.payoutReconciliationRequired || r.reportedCash ? localize("Chờ đối soát. Không giao lại.", "Awaiting reconciliation. Do not pay again.") :
+              localize("Kiểm tra kết quả. Chỉ bàn giao cho quản lý sau khi xác minh chưa chi.", "Check the result. Hand over to a manager only after confirming no cash was paid.")}</p>
+            <a className="inline-flex min-h-11 items-center font-bold underline" href={"/dashboard/reservations?refund="+encodeURIComponent(r.refundId)}>{localize("Xem khoản hoàn", "View refund")}</a>
+          </div>)}
+        </div>}</div><footer className="flex shrink-0 justify-end gap-2 border-t px-5 py-4"><button type="button" onClick={() => setCheckoutTarget(null)} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Chưa kết thúc</button><button type="button" disabled={submitting} onClick={() => void checkOut()} className="min-h-11 rounded-lg bg-[#B8944F] px-5 text-sm font-bold text-[#0F2A43] disabled:opacity-60">{submitting ? "Đang xử lý..." : "Xác nhận check-out"}</button></footer></div></ViewportModal>
 
     <WorkDailyShiftModals
       action={dailyShiftAction}

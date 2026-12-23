@@ -1,9 +1,118 @@
+import { withDatabaseLock } from './session-lock';
+import { browserLocal } from './browser-storage';
+import { clearChatSession, getChatStorage } from './chat-session';
 import axios, { AxiosError, type AxiosRequestConfig, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import { deleteCookie } from './cookie-helper';
 import { invalidatePublicRoomTypes } from './public-catalog';
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || '/backend_proxy';
 let accessToken: string | null = null;
+let deskOperator: string | null = null;
+let operatorChanged = false;
+let sessionGeneration = 0;
+
+function rotationDeadline(value?: number): number {
+  const key = 'hotel:rotating-until';
+  try {
+    if (value === 0) browserLocal.removeItem(key);
+    else if (value) browserLocal.setItem(key, String(value));
+    else return Number(browserLocal.getItem(key)) || 0;
+  } catch {
+    // Private browsing can disable storage. Web Locks still serialize live requests.
+  }
+  return 0;
+}
+
+// Staff sessions have a single rotating HttpOnly cookie shared by all tabs.
+// Keep the first authenticated retry inside the lock. Never persist or broadcast bearer tokens.
+export async function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return action();
+  const run = async () => {
+    // A navigation releases Web Locks before a keepalive response installs its cookie.
+    // Only wait for an interrupted rotation, never for an ordinary page transition.
+    const remaining = Math.min(3000, rotationDeadline() - Date.now());
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
+    return action();
+  };
+  return navigator.locks ? navigator.locks.request('hotel:session', run) : withDatabaseLock(run);
+}
+
+// A staff refresh also revokes the previous access token. Restoring /me
+// alone leaves a window in which a second tab invalidates the first reads.
+// Release the cookie lock before mounting. Share only a bounded deadline.
+type DashboardStartup = {
+  reads: Set<InternalAxiosRequestConfig>;
+  mounted: boolean;
+  release: () => void;
+};
+let startup: DashboardStartup | undefined;
+
+const bootKey = 'hotel:dashboard-reads-until';
+
+async function restoreDashboard<T>(restore: () => Promise<T>): Promise<T> {
+  return withSessionLock(async () => {
+    // Wait for the previous tab's initial reads. Keep the deadline short
+    // and independent of refresh rotation so navigation cannot orphan a lock.
+    const remaining = Math.min(3000, Number(browserLocal.getItem(bootKey)) - Date.now());
+    if (remaining > 0) {
+      await new Promise<void>(resolve => {
+        const timeout = window.setTimeout(done, remaining);
+        function done() {
+          window.clearTimeout(timeout);
+          window.removeEventListener('storage', changed);
+          resolve();
+        }
+        function changed(event: StorageEvent) {
+          if (event.key === bootKey && !browserLocal.getItem(bootKey)) done();
+        }
+        window.addEventListener('storage', changed);
+        if (!browserLocal.getItem(bootKey)) done();
+      });
+    }
+    const response = await restore();
+    if (!deskOperator) return response;
+    const deadline = String(Date.now() + 3000);
+    browserLocal.setItem(bootKey, deadline);
+    const timeout = window.setTimeout(release, 3000);
+    function release() {
+      window.clearTimeout(timeout);
+      window.removeEventListener('pagehide', release);
+      if (startup?.release !== release) return;
+      startup = undefined;
+      if (browserLocal.getItem(bootKey) === deadline) browserLocal.removeItem(bootKey);
+    }
+    startup = { reads: new Set(), mounted: false, release };
+    window.addEventListener('pagehide', release);
+    return response;
+  });
+}
+
+export function dashboardMounted() {
+  const batch = startup;
+  if (!batch) return;
+  // Child effects have started their reads. Let Axios run its request hooks.
+  queueMicrotask(() => {
+    batch.mounted = true;
+    if (!batch.reads.size) batch.release();
+  });
+}
+
+function finishStartupRead(config?: InternalAxiosRequestConfig) {
+  if (config && startup?.reads.delete(config) && startup.mounted && !startup.reads.size) {
+    startup.release();
+  }
+}
+
+function operatorOf(profile?: { role?: string; type?: string; id?: number }) {
+  const role = String(profile?.role || profile?.type || "").toUpperCase().replace(/^ROLE_/, "");
+  return profile?.id && (role === "ADMIN" || role === "STAFF") ? `${role}:${profile.id}` : null;
+}
+
+export class OperatorChangedError extends Error {
+  constructor() {
+    super("Tài khoản đã đổi. Hãy tải lại trang và kiểm tra lịch sử trước khi tiếp tục.");
+  }
+}
 
 type AuthAwareRequestConfig = {
   skipAuthRedirect?: boolean;
@@ -11,6 +120,7 @@ type AuthAwareRequestConfig = {
 
 type RetriableRequestConfig = InternalAxiosRequestConfig & AuthAwareRequestConfig & {
   _retry?: boolean;
+  _session?: number;
 };
 
 export interface ApiErrorPayload {
@@ -133,7 +243,7 @@ export const cachedGet = <T = any>(
       return response;
     })
     .finally(() => {
-      getRequestsInFlight.delete(key);
+      if (getRequestsInFlight.get(key) === request) getRequestsInFlight.delete(key);
     });
   getRequestsInFlight.set(key, request as Promise<AxiosResponse<unknown>>);
   return request;
@@ -141,6 +251,9 @@ export const cachedGet = <T = any>(
 
 export const invalidateGetCache = (urlPrefix?: string) => {
   getCacheGeneration += 1;
+  for (const key of getRequestsInFlight.keys()) {
+    if (!urlPrefix || key.startsWith(urlPrefix)) getRequestsInFlight.delete(key);
+  }
   if (!urlPrefix) {
     getResponseCache.clear();
     return;
@@ -152,9 +265,27 @@ export const invalidateGetCache = (urlPrefix?: string) => {
 
 apiClient.interceptors.request.use(
   (config) => {
+    const request = config as RetriableRequestConfig;
+    if (config.url === '/auth/login') requireAccountSignal();
+    request._session ??= sessionGeneration;
+    if (request._session !== sessionGeneration || (operatorChanged && config.url?.startsWith("/api/"))) {
+      throw new OperatorChangedError();
+    }
     if (accessToken && config.headers) {
       config.headers.Authorization = `Bearer ${accessToken}`;
     }
+    // Preserve the original operator across retries, including a refresh from a shared browser.
+    const path = config.url?.split(/[?#]/, 1)[0] ?? "";
+    const publicLookup = (config.method === "get"
+      && (path === "/api/reservations/availability" || path === "/api/rooms/available"))
+      || (config.method === "post" && path === "/api/reservations/lookup");
+    const deskRequest = /^\/api\/(?:accounting|payments|refund-proofs|reservation-operations|reservations|rooms)(?:\/|$)/.test(path);
+    if (deskOperator && deskRequest && !publicLookup) requireAccountSignal();
+    if (deskOperator && deskRequest && !publicLookup
+      && !config.headers.has("X-Walk-In-Operator") && !config.headers.has("X-Desk-Operator")) {
+      config.headers.set("X-Desk-Operator", deskOperator);
+    }
+    if (startup && !startup.mounted && config.method === 'get') startup.reads.add(config);
     return config;
   },
   (error) => {
@@ -164,17 +295,59 @@ apiClient.interceptors.request.use(
 
 let refreshPromise: Promise<string> | null = null;
 
-const clearAuthSession = () => {
+function retireSession({ accountChanged = false } = {}) {
+  // Chat survives a reload and a guest's first login, but never an account change.
+  // Clear only this tab's conversation, leaving guest booking links intact.
+  if (accountChanged || accessToken || deskOperator || browserLocal.getItem('user')) {
+    clearChatSession(getChatStorage());
+  }
+  sessionGeneration++;
+  refreshPromise = null;
   accessToken = null;
+  deskOperator = null;
+  operatorChanged = true;
   invalidateGetCache();
+}
+
+const channelName = 'hotel:account-change';
+
+function accountChannel() {
+  try { return new window.BroadcastChannel(channelName); } catch { return null; }
+}
+
+// Avoid silently leaving another operator active on a shared workstation.
+export function requireAccountSignal() {
+  if (typeof window === 'undefined' || typeof window.BroadcastChannel === 'function') return;
+  try {
+    window.localStorage.setItem('hotel:signal-check', '1');
+    window.localStorage.removeItem('hotel:signal-check');
+  } catch {
+    throw new Error('Không thể đồng bộ thay đổi tài khoản giữa các tab. Hãy cho phép lưu trữ và tải lại trang.');
+  }
+}
+
+// A message invalidates the previous document only. It never supplies identity.
+let signalSource: string | undefined;
+function notifyOtherTabs() {
+  const channel = accountChannel();
+  if (!channel) return;
+  signalSource ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
+  channel.postMessage({ action: 'retire', source: signalSource });
+  channel.close();
+}
+
+const clearAuthSession = (announce = true) => {
+  retireSession({ accountChanged: announce });
+  operatorChanged = false;
   // Dọn dữ liệu cũ từ phiên bản trước. Refresh token mới là cookie HttpOnly.
   deleteCookie('token');
   deleteCookie('refreshToken');
   if (typeof window !== 'undefined') {
-    localStorage.removeItem('user');
-    localStorage.removeItem('token');
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refreshToken');
+    if (announce) notifyOtherTabs();
+    browserLocal.removeItem('user');
+    browserLocal.removeItem('token');
+    browserLocal.removeItem('access_token');
+    browserLocal.removeItem('refreshToken');
   }
 };
 
@@ -187,26 +360,64 @@ const canRefreshAfterUnauthorized = (error: AxiosError) => {
   return error.response?.status === 401 && !isAuthenticationRequest;
 };
 
-const refreshAccessToken = async () => {
+const refreshAccessToken = async (generation: number) => {
+  const coordinated = typeof window !== 'undefined';
+  if (coordinated) rotationDeadline(Date.now() + 3000);
   const response = await axios.post(
     `${API_BASE_URL}/auth/refresh-token`,
     null,
     {
       withCredentials: true,
+      timeout: 20_000,
+      adapter: 'fetch',
+      fetchOptions: { keepalive: true },
     }
-  );
+  ).catch((error: unknown) => {
+    // During navigation Chrome may reject the document's promise while the
+    // keepalive request still rotates the HttpOnly cookie. Leave the existing
+    // bounded deadline for the next document until receipt is certain.
+    if (coordinated && axios.isAxiosError(error) && error.response) rotationDeadline(0);
+    throw error;
+  });
+  if (coordinated) rotationDeadline(0);
+  if (generation !== sessionGeneration) throw new OperatorChangedError();
 
   const nextAccessToken = response.data?.accessToken;
   if (!nextAccessToken) {
     throw new Error('Invalid refresh token response');
   }
 
+  if (deskOperator) {
+    const profile = await axios.get(`${API_BASE_URL}/api/user/me`, {
+      timeout: 20_000,
+      headers: { Authorization: `Bearer ${nextAccessToken}` },
+    });
+    if (generation !== sessionGeneration) throw new OperatorChangedError();
+    if (operatorOf(profile.data?.data) !== deskOperator) {
+      // Freeze this tab. Another refresh would invalidate the new operator's session again.
+      operatorChanged = true;
+      invalidateGetCache();
+      throw new OperatorChangedError();
+    }
+  }
   accessToken = nextAccessToken;
   return nextAccessToken;
 };
 
 apiClient.interceptors.response.use(
   (response) => {
+    finishStartupRead(response.config);
+    const generation = (response.config as RetriableRequestConfig)._session;
+    if (generation != null && generation !== sessionGeneration) throw new OperatorChangedError();
+    if (response.config.url === "/api/user/me") {
+      const operator = operatorOf(response.data?.data);
+      if (deskOperator && operator !== deskOperator) {
+        operatorChanged = true;
+        invalidateGetCache();
+        throw new OperatorChangedError();
+      }
+      deskOperator = operator;
+    }
     const method = String(response.config.method || 'get').toLowerCase();
     if (!['get', 'head', 'options'].includes(method)) {
       invalidateGetCache();
@@ -215,6 +426,7 @@ apiClient.interceptors.response.use(
     return response;
   },
   async (error: AxiosError) => {
+    finishStartupRead(error.config);
     const originalRequest = error.config as RetriableRequestConfig | undefined;
 
     if (!originalRequest || originalRequest._retry || !canRefreshAfterUnauthorized(error)) {
@@ -222,32 +434,91 @@ apiClient.interceptors.response.use(
     }
 
     originalRequest._retry = true;
+    const generation = originalRequest._session ?? sessionGeneration;
+    const attempted = originalRequest.headers?.Authorization;
 
-    try {
-      if (!refreshPromise) {
-        refreshPromise = refreshAccessToken().finally(() => {
-          refreshPromise = null;
-        });
+    const lock = !attempted && originalRequest.url === '/api/user/me'
+      && typeof window !== 'undefined' && window.location.pathname.startsWith('/dashboard')
+      ? restoreDashboard : withSessionLock;
+    return lock(async () => {
+      if (generation !== sessionGeneration || operatorChanged) throw new OperatorChangedError();
+      // A delayed 401 may belong to the token just replaced by another request.
+      if (!accessToken || attempted === `Bearer ${accessToken}`) {
+        try {
+          if (!refreshPromise) {
+            refreshPromise = refreshAccessToken(generation).finally(() => {
+              if (generation === sessionGeneration) refreshPromise = null;
+            });
+          }
+          await refreshPromise;
+        } catch (refreshError) {
+          if (generation !== sessionGeneration || refreshError instanceof OperatorChangedError) {
+            throw new OperatorChangedError();
+          }
+          if (axios.isAxiosError(refreshError) && [400, 401, 403].includes(refreshError.response?.status ?? 0)) {
+            clearAuthSession(false);
+            if (typeof window !== 'undefined' && !originalRequest.skipAuthRedirect) window.location.href = '/login';
+          }
+          throw refreshError;
+        }
       }
-
-      const newAccessToken = await refreshPromise;
-      originalRequest.headers = originalRequest.headers || {};
-      originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+      if (generation !== sessionGeneration || operatorChanged) throw new OperatorChangedError();
       return apiClient(originalRequest);
-    } catch (refreshError) {
-      clearAuthSession();
-      if (typeof window !== 'undefined' && !originalRequest.skipAuthRedirect) {
-        window.location.href = '/login';
-      }
-      return Promise.reject(refreshError);
-    }
+    });
   }
 );
 
+// Only the server authorizes the operator. A changed shared profile can revoke
+// this tab, but can never install another person's token or grant a role.
+export function watchAccountChange(onChanged: () => void) {
+  let retired = false;
+  const retire = () => {
+    if (retired) return;
+    retired = true;
+    retireSession({ accountChanged: true });
+    onChanged();
+  };
+  const handle = (event: StorageEvent) => {
+    if (event.key !== 'user' && event.key !== null) return;
+    try {
+      if (event.storageArea !== window.localStorage) return;
+      const before = event.oldValue && JSON.parse(event.oldValue)?.username;
+      const after = event.newValue && JSON.parse(event.newValue)?.username;
+      if ((!before && after && !deskOperator) || (before && before === after)) return;
+    } catch {
+      // Invalid user data cannot authorize the current tab.
+    }
+    retire();
+  };
+  const channel = accountChannel();
+  if (channel) channel.onmessage = event => {
+    if (event.data?.action === 'retire' && event.data.source !== signalSource) retire();
+  };
+  window.addEventListener('storage', handle);
+  return () => {
+    channel?.close();
+    window.removeEventListener('storage', handle);
+  };
+}
+
+// Protected screens must distinguish an unavailable profile from a signed-out guest.
+// The screen owns navigation so the interceptor cannot redirect it a second time.
+export async function verifyProfile<T extends { type?: string; role?: string; username?: string }>() {
+  const response = await cachedGet<{ data?: T }>('/api/user/me', {
+    config: { skipAuthRedirect: true, timeout: 20_000 } as AxiosRequestConfig & AuthAwareRequestConfig,
+  });
+  const profile = response.data?.data;
+  if (!profile?.username || !(profile.type || profile.role)) throw new Error('Incomplete profile');
+  return profile;
+}
+
 export const authSession = {
-  clear: clearAuthSession,
+  clear: () => clearAuthSession(),
   setAccessToken: (token: string) => {
+    retireSession();
+    operatorChanged = false;
     accessToken = token;
+    if (typeof window !== 'undefined') notifyOtherTabs();
   },
   /**
    * Khôi phục phiên từ refresh cookie HttpOnly và lấy user từ backend.

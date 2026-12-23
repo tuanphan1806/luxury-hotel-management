@@ -279,7 +279,7 @@ export default function DashboardServicesPage() {
     return (
       <div className="ops-page mx-auto max-w-3xl p-6">
         <div className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-rose-800">
-          <h1 className="text-xl font-bold">{localize("Chỉ ADMIN được quản lý dịch vụ thêm", "Only ADMIN can manage add-on services")}</h1>
+          <h1 className="text-xl font-bold">{localize("Chỉ quản lý được thay đổi dịch vụ thêm", "Only managers can manage add-on services")}</h1>
         </div>
       </div>
     );

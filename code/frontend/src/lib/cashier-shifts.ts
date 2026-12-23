@@ -74,13 +74,16 @@ export function formatVnd(value: number | null | undefined): string {
   }).format(Number(value || 0));
 }
 
-export function movementLabel(type: CashMovementType): string {
+export function movementLabel(
+  type: CashMovementType,
+  localize: (vi: string, en: string) => string = (vi) => vi,
+): string {
   return {
     OPENING_FLOAT: "Tiền đầu ca",
     CASH_PAYMENT: "Thu tiền đặt phòng",
     CASH_REFUND: "Hoàn tiền khách",
-    CASH_IN: "Thu khác",
-    CASH_OUT: "Chi khác",
+    CASH_IN: localize("Tiền vào quỹ nội bộ", "Internal cash in"),
+    CASH_OUT: localize("Tiền ra khỏi quỹ nội bộ", "Internal cash out"),
     ADJUSTMENT: "Điều chỉnh",
   }[type];
 }

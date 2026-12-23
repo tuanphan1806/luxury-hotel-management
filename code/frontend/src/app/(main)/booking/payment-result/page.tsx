@@ -1,14 +1,19 @@
 /* eslint-disable @next/next/no-img-element */
 "use client";
 
+import { browserSession } from '@/lib/browser-storage';
 import React, { Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
-import { publicApiClient } from "@/lib/api";
+import { apiClient, authSession, publicApiClient } from "@/lib/api";
 import { clearGuestReservationToken, getGuestReservationToken } from "@/lib/guest-reservation-token";
 
+import { needsAccount, type CustomerRefund } from "@/components/refunds/RefundProgressCard";
+import { bookingMessage, receiptMessage, type BookingSnapshot } from "@/lib/booking-messages";
+
 interface VerifiedPaymentResult {
+  acceptedAmount?: number;
   transactionId: string;
   transactionReference?: string;
   bookingId: number;
@@ -29,6 +34,7 @@ interface VerifiedPaymentResult {
   accountHolder?: string;
   expectedAmount?: number;
   receivedAmount?: number;
+  orderMatched?: boolean;
   refundedAmount?: number;
   refundOutstandingAmount?: number;
   refundChannel?: string;
@@ -70,6 +76,7 @@ function PaymentResultContent() {
   const { localeTag, localize } = useLanguage();
   const transactionId = searchParams?.get("transactionId")?.trim() || "";
   const [verification, setVerification] = React.useState<VerificationState>({ state: "loading", payment: null });
+  const [booking, setBooking] = React.useState<(BookingSnapshot & { id: number; refunds?: CustomerRefund[]; viaGuest: boolean })>();
   const [pollAttempt, setPollAttempt] = React.useState(0);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   const [copiedField, setCopiedField] = React.useState<"amount" | "account" | "content" | null>(null);
@@ -82,6 +89,8 @@ function PaymentResultContent() {
 
   React.useEffect(() => {
     paymentRef.current = null;
+    setStaffRoomFolio(false);
+    setBooking(undefined);
     setPollAttempt(0);
     setNowMs(Date.now());
     setVerification(transactionId ? { state: "loading", payment: null } : { state: "unverified", payment: null });
@@ -122,9 +131,14 @@ function PaymentResultContent() {
           throw new Error("Invalid payment verification response");
         }
 
+        const prior = paymentRef.current;
+        if (prior?.status !== payment.status || prior.refundStatus !== payment.refundStatus
+          || prior.refundOutstandingAmount !== payment.refundOutstandingAmount || prior.acceptedAmount !== payment.acceptedAmount) {
+          setBooking(undefined);
+        }
         paymentRef.current = payment;
         setVerification({ state: "verified", payment });
-        const fromRoomFolio = sessionStorage.getItem("staff_room_folio_transaction") === transactionId;
+        const fromRoomFolio = browserSession.getItem("staff_room_folio_transaction") === transactionId;
         setStaffRoomFolio(fromRoomFolio);
 
         const normalizedStatus = payment.status.toUpperCase();
@@ -136,40 +150,51 @@ function PaymentResultContent() {
               if (active) setPollAttempt((attempt) => attempt + 1);
             }, 3000);
           }
-          return;
+          if (fromRoomFolio || payment.purpose !== "DEPOSIT") return;
         }
 
         const bookingId = String(payment.bookingId);
         if (fromRoomFolio) {
-          sessionStorage.removeItem("staff_room_folio_transaction");
+          browserSession.removeItem("staff_room_folio_transaction");
           router.replace(`/dashboard/reservations?roomFolioId=${encodeURIComponent(bookingId)}`);
           return;
         }
-        const staffFinalPaymentId = sessionStorage.getItem("staff_final_payment_reservation_id");
-        if (staffFinalPaymentId === bookingId) {
-          sessionStorage.removeItem("staff_final_payment_reservation_id");
+        const staffFinalPaymentId = browserSession.getItem("staff_final_payment_reservation_id");
+        if (!PENDING_STATUSES.has(normalizedStatus) && staffFinalPaymentId === bookingId) {
+          browserSession.removeItem("staff_final_payment_reservation_id");
           router.replace(`/dashboard/reservations?finalPaymentId=${bookingId}`);
           return;
         }
 
+        // Booking and payment are independent reads. Only show a booking the viewer can access.
         const guestToken = getGuestReservationToken(bookingId);
-        if (guestToken) {
-          try {
-            const reservationResponse = await publicApiClient.get(`/api/reservations/${bookingId}`, {
-              headers: { "X-Guest-Token": guestToken },
-            });
-            const reservation = reservationResponse.data?.data ?? reservationResponse.data;
-            if (["CHECKED_OUT", "NO_SHOW"].includes(String(reservation?.status || ""))) {
-              clearGuestReservationToken(bookingId);
-            }
-          } catch {
-            // Kết quả thanh toán đã được xác minh độc lập; lỗi dọn guest token không làm đổi kết quả.
+        try {
+          if (!guestToken && !(await authSession.isAuthenticated())) {
+            if (active) setBooking(undefined);
+            return;
           }
+          if (!active) return;
+          const client = guestToken ? publicApiClient : apiClient;
+          const config = { signal: controller.signal, skipAuthRedirect: true,
+            headers: guestToken ? { "X-Guest-Token": guestToken } : undefined };
+          const result = await client.get(`/api/reservations/${bookingId}`, config);
+          if (!active) return;
+          const item = result.data?.data ?? result.data;
+          if (item?.id !== payment.bookingId || !item.status) throw new Error("Booking unavailable");
+          setBooking({ ...item, viaGuest: !!guestToken });
+          if (guestToken && ["CHECKED_OUT", "NO_SHOW"].includes(item.status)
+            && !item.refunds?.some(needsAccount)) {
+            clearGuestReservationToken(bookingId);
+          }
+        } catch {
+          if (active) setBooking(undefined);
         }
       })
       .catch(() => {
         if (!active || controller.signal.aborted) return;
         const lastPayment = paymentRef.current;
+        setVerification({ state: "unverified", payment: null });
+        setBooking(undefined);
         const lastStatus = lastPayment?.status?.toUpperCase() || "";
         const lastExpiryTime = getExpiryTime(lastPayment?.expiresAt);
         const shouldRetryKnownPayment = Boolean(
@@ -185,7 +210,7 @@ function PaymentResultContent() {
           }, 3000);
           return;
         }
-        if (!lastPayment) setVerification({ state: "unverified", payment: null });
+
       });
 
     return () => {
@@ -218,15 +243,14 @@ function PaymentResultContent() {
     if (copyResetTimerRef.current !== undefined) window.clearTimeout(copyResetTimerRef.current);
   }, []);
 
-  const payment = verification.payment;
-  const guestReservationToken = payment?.bookingId
-    ? getGuestReservationToken(payment.bookingId)
-    : null;
-  const reservationHref = verification.state === "unverified"
-    ? "/my-bookings"
-    : guestReservationToken
-      ? `/booking/lookup#token=${encodeURIComponent(guestReservationToken)}`
-      : "/my-bookings";
+  const payment = verification.payment?.transactionId === transactionId ? verification.payment : null;
+  const current = payment || (paymentRef.current?.transactionId === transactionId ? paymentRef.current : null);
+  const details = current && booking?.id === current.bookingId ? booking : undefined;
+  const guestReservationToken = current ? getGuestReservationToken(current.bookingId) : null;
+  const reservationHref = guestReservationToken
+    ? `/booking/lookup#token=${encodeURIComponent(guestReservationToken)}${details?.refunds?.some(needsAccount) ? "&refund=1" : ""}`
+    : details && current && !details.viaGuest
+      ? `/my-bookings#booking-${current.bookingId}` : null;
   const status = payment?.status?.toUpperCase() || "";
   const purpose = payment?.purpose?.toUpperCase() || "";
   const provider = payment?.provider?.toUpperCase() || "";
@@ -267,12 +291,14 @@ function PaymentResultContent() {
     && refundedAmount > 0;
   const isSuccess = verification.state === "verified"
     && status === "SUCCESS"
+    && payment?.acceptedAmount !== 0
+    && payment?.orderMatched !== false
     && !isPartiallyRefunded
     && !isRefundPending;
   const isRawPending = verification.state === "verified" && PENDING_STATUSES.has(status);
   const isExpired = verification.state === "verified"
     && (status === "EXPIRED" || (isRawPending && remainingSeconds === 0));
-  const isPending = isRawPending && !isExpired;
+  const isPending = isRawPending && !isExpired && !isRefundPending;
   const isFailure = verification.state === "verified"
     && !isSuccess
     && !isPartiallyRefunded
@@ -283,21 +309,27 @@ function PaymentResultContent() {
   const isDeposit = purpose === "DEPOSIT";
   const expectedAmount = payment?.expectedAmount ?? payment?.amount;
   const receivedAmount = payment?.receivedAmount;
-  const remainingAmount = typeof expectedAmount === "number" && typeof receivedAmount === "number"
-    ? Math.max(0, expectedAmount - receivedAmount)
-    : undefined;
-  const showSepayInstructions = isPending && provider === "SEPAY";
+  const showSepayInstructions = isPending && status === "PENDING" && !isRefundPending
+    && !(isDeposit && details && (details.status !== "PAYMENT_PENDING" || !!details.paidAmount))
+    && !payment?.acceptedAmount && !receivedAmount && provider === "SEPAY" && Boolean(payment?.qrCodeUrl);
+  const checkFirst = localize("Nếu đã chuyển, đừng chuyển lại. Hãy kiểm tra trạng thái đơn hoặc liên hệ khách sạn kèm mã giao dịch.",
+    "If you have paid, do not send money again. Check your booking or contact the hotel with the transaction reference.");
 
   const handleAbandonPayment = async () => {
     if (!transactionId || isAbandoning) return;
     setIsAbandoning(true);
     setAbandonError("");
     try {
-      await publicApiClient.post(
-        `/api/payments/result/${encodeURIComponent(transactionId)}/abandon`,
-      );
+      const path = `/api/payments/result/${encodeURIComponent(transactionId)}/abandon`;
+      if (isDeposit && guestReservationToken) {
+        await publicApiClient.post(path, null, { headers: { "X-Guest-Token": guestReservationToken } });
+      } else {
+        // Check the actor again before a protected write.
+        if (!(await authSession.isAuthenticated())) throw new Error("Session unavailable");
+        await apiClient.post(path);
+      }
       if (staffRoomFolio && paymentRef.current) {
-        sessionStorage.removeItem("staff_room_folio_transaction");
+        browserSession.removeItem("staff_room_folio_transaction");
         router.replace(`/dashboard/reservations?roomFolioId=${paymentRef.current.bookingId}`);
       } else router.replace("/rooms");
     } catch {
@@ -311,39 +343,27 @@ function PaymentResultContent() {
       setIsAbandoning(false);
     }
   };
-  const completedRefundDescription = refundChannel === "MANUAL_BANK_TRANSFER"
-    ? localize(
-        `Khoản hoàn QR ${formatCurrency(refundedAmount, localeTag)} đã được ngân hàng đối soát thành công.`,
-        `The ${formatCurrency(refundedAmount, localeTag)} QR refund was successfully reconciled by the bank.`,
-      )
-    : refundChannel === "CASH_AT_COUNTER"
-      ? localize(
-          `Nhân viên đã xác nhận hoàn ${formatCurrency(refundedAmount, localeTag)} bằng tiền mặt tại quầy.`,
-          `Staff confirmed a ${formatCurrency(refundedAmount, localeTag)} cash refund at the front desk.`,
-        )
-      : localize(
-          `Sổ đối soát đã ghi nhận hoàn thành ${formatCurrency(refundedAmount, localeTag)}.`,
-          `The refund ledger records ${formatCurrency(refundedAmount, localeTag)} as completed.`,
-        );
-  const pendingRefundDescription = refundChannel === "MANUAL_BANK_TRANSFER"
-    ? refundStatus === "FAILED"
-      ? localize(
-          `Khoản hoàn ${formatCurrency(refundOutstandingAmount, localeTag)} chưa chuyển thành công. Khách sạn phải đối soát và thực hiện lại; hệ thống chưa ghi nhận đã hoàn.`,
-          `The ${formatCurrency(refundOutstandingAmount, localeTag)} refund has not been transferred successfully. The hotel must reconcile and retry it; the system does not mark it as refunded.`,
-        )
-      : localize(
-          `Khách sạn đang xử lý khoản hoàn QR ${formatCurrency(refundOutstandingAmount, localeTag)}. Bạn có thể theo dõi kết quả đối chiếu và biên lai trong chi tiết đơn.`,
-          `The hotel is processing a ${formatCurrency(refundOutstandingAmount, localeTag)} QR refund. You can track bank confirmation and view the receipt in your booking details.`,
-        )
-    : refundChannel === "CASH_AT_COUNTER"
-      ? localize(
-          `Đang chờ nhân viên giao ${formatCurrency(refundOutstandingAmount, localeTag)} tiền mặt và xác nhận tại quầy.`,
-          `Waiting for staff to hand over and confirm the ${formatCurrency(refundOutstandingAmount, localeTag)} cash refund at the front desk.`,
-        )
-      : localize(
-          `Hệ thống đang theo dõi khoản hoàn ${formatCurrency(refundOutstandingAmount, localeTag)}; chưa ghi nhận là đã hoàn.`,
-          `The system is tracking a ${formatCurrency(refundOutstandingAmount, localeTag)} refund; it is not yet recorded as completed.`,
-        );
+  // Public totals cover all refunds on the transaction. Channel/status belong to the latest one only.
+  const completedRefundDescription = refundedAmount > 0
+    ? localize(`Đã ghi nhận hoàn ${formatCurrency(refundedAmount, localeTag)}.`,
+      `Completed refund · ${formatCurrency(refundedAmount, localeTag)}.`)
+    : localize("Đã ghi nhận hoàn tiền. Xem từng khoản trong đơn.", "Refund recorded. See the booking for details.");
+  const needsRecipient = Boolean(details?.refunds?.some(needsAccount));
+  const refundTotal = refundOutstandingAmount > 0
+    ? localize(`Bạn có ${formatCurrency(refundOutstandingAmount, localeTag)} chờ hoàn.`,
+      `Refund pending · ${formatCurrency(refundOutstandingAmount, localeTag)}.`)
+    : localize("Có khoản đang chờ hoàn.", "A refund is pending.");
+  const nextStep = needsRecipient
+    ? localize("Mở đơn và bổ sung hoặc sửa tài khoản ở từng khoản có yêu cầu.", "Open the booking and add an account or correct it where requested.")
+    : details?.refunds?.some(row => row.payoutReconciliationRequired || row.needsPayoutReview)
+      ? localize("Khách sạn đang đối soát. Hãy theo dõi từng phiếu trong đơn.", "The hotel is reconciling a payment. Track each refund in your booking.")
+      : refundStatus === "FAILED"
+        ? localize("Khoản hoàn gần nhất chưa thành công. Liên hệ khách sạn để đối chiếu.", "The latest refund failed. Contact the hotel for review.")
+        : refundStatus === "AWAITING_CUSTOMER_INFO" && !details
+          ? localize("Mở đúng đơn để kiểm tra thông tin nhận tiền còn thiếu.", "Open the booking to check which details are missing.")
+          : localize("Mở đơn để theo dõi từng khoản và cách nhận tiền.", "Open your booking to check each refund and how to receive it.");
+  const pendingRefundDescription = `${refundTotal} ${nextStep}`;
+
   const isConfirmedOutcome = isSuccess || isPartiallyRefunded || isRefunded;
 
   React.useEffect(() => {
@@ -400,49 +420,49 @@ function PaymentResultContent() {
           : isExpired
             ? localize("Phiên thanh toán đã hết hạn", "Payment session expired")
           : isFailure
-            ? localize("Thanh toán không thành công", "Payment unsuccessful")
+            ? localize("Chưa xác nhận thanh toán", "Payment not confirmed")
             : localize("Không thể xác minh giao dịch", "Payment could not be verified");
 
   const description = isLoading
     ? localize("Hệ thống đang đối chiếu trực tiếp với dữ liệu thanh toán.", "We are checking the server-side payment record.")
     : isPartiallyRefunded
-      ? `${completedRefundDescription} ${localize("Phần tiền còn lại vẫn được ghi nhận cho đơn đặt phòng.", "The remaining amount is still recorded against the reservation.")}`
+      ? completedRefundDescription
     : isSuccess
-      ? isDeposit
-        ? localize("Tiền đặt cọc đã được ghi nhận. Đơn đang chờ khách sạn xác nhận.", "Your deposit was recorded. The reservation is awaiting hotel confirmation.")
-        : purpose === "WALK_IN"
-          ? localize("Thanh toán cho đơn walk-in đã được ghi nhận.", "The walk-in payment was recorded.")
-          : localize("Khoản thanh toán cuối đã được ghi nhận vào đơn đặt phòng.", "The final payment was recorded on the reservation.")
-      : isRefunded
+      ? receiptMessage(isDeposit ? details : undefined, localize, localeTag,
+            payment?.acceptedAmount ?? receivedAmount, true)
+        : isRefunded
         ? completedRefundDescription
       : isRefundPending
         ? pendingRefundDescription
         : isPending
-          ? provider === "SEPAY"
-            ? localize("Quét mã hoặc chuyển khoản đúng thông tin bên dưới. Hệ thống tự kiểm tra giao dịch mỗi 3 giây.", "Scan the QR code or transfer using the exact details below. The system checks the transaction every 3 seconds.")
-            : localize(`${providerLabel} chưa xác nhận kết quả cuối cùng. Vui lòng không thanh toán lại ngay.`, `${providerLabel} has not confirmed the final result. Please do not pay again yet.`)
+          ? provider === "SEPAY" && !showSepayInstructions
+            ? localize("Tạm dừng chuyển khoản. Hãy kiểm tra lại số tiền và các khoản hoàn với lễ tân.",
+              "Do not transfer money. Check the current balance and refunds with reception.")
+          : provider === "SEPAY"
+            ? localize("Chỉ quét mã nếu bạn chưa chuyển tiền. Nếu đã chuyển, hãy chờ hệ thống kiểm tra.", "Only scan if you have not paid. If you have paid, wait for verification.")
+              : localize(`${providerLabel} chưa xác nhận kết quả cuối cùng. Vui lòng không thanh toán lại ngay.`, `${providerLabel} has not confirmed the final result. Please do not pay again yet.`)
           : isExpired
-            ? localize("Mã thanh toán không còn hiệu lực. Không chuyển khoản bằng thông tin cũ; hãy tạo một phiên thanh toán mới.", "This payment code is no longer valid. Do not transfer using the old details; create a new payment session.")
-          : isFailure
-            ? payment?.message || localize("Giao dịch không được ghi nhận thành công.", "The payment was not completed.")
-            : localize("Đường dẫn thiếu mã giao dịch hợp lệ hoặc giao dịch không tồn tại. Không có khoản thanh toán nào được xác nhận từ thông tin trên URL.", "The link has no valid transaction ID or the transaction does not exist. No payment is confirmed from URL data alone.");
+            ? localize("Không dùng mã đã hết hạn. ", "Do not use the expired code. ") + checkFirst
+              : checkFirst;
 
   const statusLabel = isLoading
     ? localize("ĐANG KIỂM TRA", "CHECKING")
     : isPartiallyRefunded
       ? localize("ĐÃ HOÀN MỘT PHẦN", "PARTIALLY REFUNDED")
     : isSuccess
-      ? localize("ĐÃ XÁC NHẬN", "VERIFIED")
+      ? localize("ĐÃ NHẬN TIỀN", "PAYMENT RECEIVED")
       : isRefunded
         ? localize("ĐÃ HOÀN TIỀN", "REFUNDED")
       : isRefundPending
-        ? localize("CHỜ HOÀN TIỀN", "REFUND PENDING")
+        ? payment?.orderMatched === false
+          ? localize("CHỜ ĐỐI SOÁT", "RECONCILIATION PENDING")
+          : localize("CHỜ HOÀN TIỀN", "REFUND PENDING")
         : isPending
           ? localize("ĐANG XỬ LÝ", "PROCESSING")
           : isExpired
             ? localize("ĐÃ HẾT HẠN", "EXPIRED")
           : isFailure
-            ? localize("KHÔNG THÀNH CÔNG", "UNSUCCESSFUL")
+            ? localize("CHƯA XÁC NHẬN", "UNCONFIRMED")
             : localize("CHƯA XÁC MINH", "UNVERIFIED");
 
   const bannerClass = isSuccess
@@ -475,7 +495,7 @@ function PaymentResultContent() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#F1F0EA] px-3 py-8 sm:px-6 sm:py-14">
-      <section className={`payment-receipt-print-root w-full overflow-hidden rounded-2xl border border-[#0F2A43]/10 bg-white shadow-[0_24px_70px_rgba(15,42,67,0.14)] ${showSepayInstructions ? "max-w-5xl" : "max-w-xl"}`}>
+      <section data-keep-clear-on-mobile className={`payment-receipt-print-root w-full overflow-hidden rounded-2xl border border-[#0F2A43]/10 bg-white shadow-[0_24px_70px_rgba(15,42,67,0.14)] ${showSepayInstructions ? "max-w-5xl" : "max-w-xl"}`}>
         <header className={`relative flex flex-col items-center gap-4 px-5 py-6 text-center text-white sm:flex-row sm:px-8 sm:py-7 sm:text-left ${bannerClass}`}>
           <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/25 bg-white/10" aria-hidden="true">
             {isLoading ? (
@@ -489,10 +509,10 @@ function PaymentResultContent() {
           <div className="min-w-0 flex-1">
             <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-[#D8C398]">{providerLabel}</p>
             <h1 className="mt-1 text-2xl font-bold tracking-tight sm:text-3xl">{heading}</h1>
-            <p className="mt-1 text-xs font-semibold text-white/70">
+            <p className="mt-1 break-all text-xs font-semibold text-white/70">
               {payment?.reservationCode
                 ? `${localize("Mã đặt phòng", "Reservation")}: ${payment.reservationCode}`
-                : localize("Kết quả được đối chiếu từ máy chủ", "Result verified from the server")}
+                : localize("Tra cứu kết quả giao dịch", "Payment lookup")}
             </p>
           </div>
           {isPending && (
@@ -507,11 +527,23 @@ function PaymentResultContent() {
         </header>
         <p className="sr-only" aria-live="polite">{heading}. {description}</p>
 
-        <div className="space-y-6 p-4 sm:p-8">
+        <div className="space-y-6 p-4 [overflow-wrap:anywhere] sm:p-8">
           <div className="space-y-2 text-center">
             <p className="text-sm font-medium leading-6 text-[#091E30]">{description}</p>
-            {isSuccess && isDeposit && (
-              <p className="text-xs font-medium text-[#66727C]">{localize("Phòng tiếp tục được giữ theo đơn DRAFT cho đến khi nhân viên xác nhận.", "Rooms remain held under the DRAFT reservation until staff confirms it.")}</p>
+            {current && !staffRoomFolio && !isLoading && (
+              <p className="font-semibold text-[#0F2A43] [overflow-wrap:anywhere]">
+                {current.reservationCode} · {bookingMessage(details, localize)}
+              </p>
+            )}
+            {current && !reservationHref && !staffRoomFolio && !isLoading && (
+              <p className="text-sm">{localize("Dùng liên kết tra cứu trong email đặt phòng hoặc đăng nhập đúng tài khoản và mở Đơn của tôi.",
+                "Use the booking link in your email or sign in to the booking account and open My bookings.")}</p>
+            )}
+            {!staffRoomFolio && !isLoading && reservationHref && (
+              <a href={reservationHref} className="inline-flex min-h-11 items-center text-sm font-bold text-[#0F2A43] underline underline-offset-4">
+                {needsRecipient ? localize("Mở đơn để bổ sung hoặc sửa tài khoản nhận hoàn", "Open booking to add or correct refund account")
+                  : localize("Xem đơn đặt phòng", "View reservation")}
+              </a>
             )}
           </div>
 
@@ -579,12 +611,6 @@ function PaymentResultContent() {
                         </button>
                       )}
                     </div>
-                    {typeof receivedAmount === "number" && receivedAmount > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs font-semibold text-[#66727C]">
-                        <span>{localize("Đã ghi nhận", "Received")}: {formatCurrency(receivedAmount, localeTag)}</span>
-                        {typeof remainingAmount === "number" && remainingAmount > 0 && <span>{localize("Còn thiếu", "Remaining")}: {formatCurrency(remainingAmount, localeTag)}</span>}
-                      </div>
-                    )}
                   </div>
 
                   {payment?.bankAccountNumber && (
@@ -634,7 +660,7 @@ function PaymentResultContent() {
                     {[
                       localize("Quét QR", "Scan QR"),
                       localize("Chuyển đúng tiền", "Pay exact amount"),
-                      localize("Chờ tự xác nhận", "Wait for auto-confirmation"),
+                      localize("Chờ ghi nhận tiền", "Wait for receipt"),
                     ].map((step, index) => (
                       <li key={step} className="flex items-center gap-2 rounded-lg border border-[#0F2A43]/10 bg-white p-3 text-xs font-bold text-[#0F2A43]">
                         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#0F2A43] text-[11px] text-white">{index + 1}</span>
@@ -645,7 +671,7 @@ function PaymentResultContent() {
 
                   <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs font-semibold leading-5 text-emerald-900">
                     <span className="relative mt-1 flex h-2.5 w-2.5 shrink-0" aria-hidden="true"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-60 motion-reduce:animate-none" /><span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-600" /></span>
-                    <span>{localize("Hệ thống đang chờ thông báo từ ngân hàng và sẽ tự chuyển sang trạng thái thành công. Bạn có thể chuyển sang ứng dụng ngân hàng rồi quay lại trang này; phiên vẫn được giữ đến khi hết 5 phút.", "The system is waiting for the bank notification and will switch to successful automatically. You may open your banking app and return here; the session remains active until the five-minute limit.")}</span>
+                    <span>{localize("Trang sẽ cập nhật khi nhận kết quả ngân hàng. Khách sạn xác nhận đơn riêng.", "This page updates on bank confirmation. Hotel confirmation is separate.")}</span>
                   </div>
                   <p className={`min-h-5 text-xs font-semibold ${copyError ? "text-rose-700" : "text-emerald-700"}`} role="status" aria-live="polite">
                     {copyError || (copiedField
@@ -664,7 +690,7 @@ function PaymentResultContent() {
           <dl className="space-y-3 rounded-xl border border-[#0F2A43]/10 bg-[#F1F0EA] p-5 text-xs">
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
               <dt className="font-semibold text-[#66727C]">{localize("Mã đặt phòng", "Reservation code")}</dt>
-              <dd className="font-bold text-[#0F2A43]">{payment?.reservationCode || "—"}</dd>
+              <dd className="break-all font-bold text-[#0F2A43]">{current?.reservationCode || "—"}</dd>
             </div>
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
               <dt className="font-semibold text-[#66727C]">
@@ -674,20 +700,29 @@ function PaymentResultContent() {
               </dt>
               <dd className="max-w-[60%] break-all text-right font-mono font-semibold text-[#091E30]">
                 {provider === "SEPAY"
-                  ? payment?.transferContent || payment?.transactionReference || "—"
-                  : payment?.transactionReference || payment?.transactionId || "—"}
+                  ? payment?.transferContent || payment?.transactionReference || payment?.transactionId || "—"
+                  : current?.transactionReference || transactionId || "—"}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
-              <dt className="font-semibold text-[#66727C]">{localize("Số tiền", "Amount")}</dt>
+              <dt className="font-semibold text-[#66727C]">{localize("Số tiền yêu cầu", "Amount requested")}</dt>
               <dd className="font-bold tabular-nums text-[#0F2A43]">{formatCurrency(expectedAmount, localeTag)}</dd>
             </div>
             {typeof receivedAmount === "number" && (
               <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
-                <dt className="font-semibold text-[#66727C]">{localize("Đã ghi nhận", "Received")}</dt>
+                <dt className="font-semibold text-[#66727C]">{localize("Số tiền đã nhận", "Amount received")}</dt>
                 <dd className="font-bold tabular-nums text-[#0F2A43]">{formatCurrency(receivedAmount, localeTag)}</dd>
               </div>
             )}
+              {payment?.orderMatched === false && typeof receivedAmount === "number" && typeof expectedAmount === "number" && (
+                <div className="rounded-lg bg-amber-50 p-3 text-sm font-bold text-amber-950">
+                  <dt>{localize("Chưa khớp lệnh QR", "QR order not matched")}</dt>
+                  <dd>{receivedAmount === expectedAmount
+                    ? localize("Kiểm tra lại hiệu lực của mã và khoản hoàn.", "Check QR validity and refund details.")
+                    : (receivedAmount < expectedAmount ? localize("Chuyển thiếu", "Short by") : localize("Chuyển dư", "Over by")) + " "
+                      + formatCurrency(Math.abs(receivedAmount - expectedAmount), localeTag)}</dd>
+                </div>
+              )}
             {refundedAmount > 0 && (
               <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
                 <dt className="font-semibold text-[#66727C]">{localize("Đã hoàn thực tế", "Completed refund")}</dt>
@@ -702,12 +737,12 @@ function PaymentResultContent() {
             )}
             {(refundedAmount > 0 || refundOutstandingAmount > 0) && (
               <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
-                <dt className="font-semibold text-[#66727C]">{localize("Kênh hoàn", "Refund channel")}</dt>
+                <dt className="font-semibold text-[#66727C]">{localize("Kênh hoàn gần nhất", "Latest refund channel")}</dt>
                 <dd className="max-w-[60%] text-right font-semibold text-[#091E30]">{refundChannelLabel}</dd>
               </div>
             )}
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/10 pb-3">
-              <dt className="font-semibold text-[#66727C]">{localize("Trạng thái", "Status")}</dt>
+              <dt className="font-semibold text-[#66727C]">{localize("Thanh toán", "Payment")}</dt>
               <dd className={`rounded-full border px-2.5 py-1 font-bold ${statusClass}`}>{statusLabel}</dd>
             </div>
             {formattedExpiry && (
@@ -724,8 +759,8 @@ function PaymentResultContent() {
             </div>
           </dl>
 
-          <div className="payment-receipt-no-print flex flex-col gap-3 pt-1 sm:flex-row">
-            {isPending && (isDeposit || staffRoomFolio) && (
+          <div className="payment-receipt-no-print flex flex-col gap-3 pt-1 sm:flex-row sm:flex-wrap">
+            {isPending && (isDeposit || staffRoomFolio) && (provider !== "SEPAY" || showSepayInstructions) && (
               <button
                 type="button"
                 onClick={() => void handleAbandonPayment()}
@@ -742,16 +777,7 @@ function PaymentResultContent() {
                 {localize("In biên nhận thanh toán", "Print payment receipt")}
               </button>
             )}
-            {!staffRoomFolio && !isConfirmedOutcome && !isLoading && (guestReservationToken ? (
-              <a href={reservationHref} className="flex min-h-11 flex-1 items-center justify-center rounded-lg border border-[#0F2A43] px-5 text-center text-xs font-bold text-[#0F2A43] hover:bg-[#0F2A43]/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
-                {localize("Xem đơn đặt phòng", "View reservation")}
-              </a>
-            ) : (
-              <Link href={reservationHref} className="flex min-h-11 flex-1 items-center justify-center rounded-lg border border-[#0F2A43] px-5 text-center text-xs font-bold text-[#0F2A43] hover:bg-[#0F2A43]/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
-                {verification.state === "unverified" ? localize("Tra cứu đặt phòng", "Look up reservation") : localize("Xem đơn đặt phòng", "View reservation")}
-              </Link>
-            ))}
-            {(isPending || isExpired) && (
+            {transactionId && !isLoading && (
               <button
                 type="button"
                 onClick={() => setPollAttempt((attempt) => attempt + 1)}
@@ -761,12 +787,12 @@ function PaymentResultContent() {
                 {localize("Kiểm tra lại thanh toán", "Check payment again")}
               </button>
             )}
-            <Link href={staffRoomFolio && payment ? `/dashboard/reservations?roomFolioId=${payment.bookingId}` : "/"} className="flex min-h-11 flex-1 items-center justify-center rounded-lg bg-[#0F2A43] px-5 text-center text-xs font-bold text-white hover:bg-[#091E30] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
-              {staffRoomFolio ? localize("Về phiếu phòng", "Back to folio") : localize("Về trang chủ", "Back to home")}
+            <Link href={staffRoomFolio && current ? `/dashboard/reservations?roomFolioId=${current.bookingId}` : "/"} className="flex min-h-11 flex-1 items-center justify-center rounded-lg bg-[#0F2A43] px-5 text-center text-xs font-bold text-white hover:bg-[#091E30] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
+              {staffRoomFolio && current ? localize("Về phiếu phòng", "Back to folio") : localize("Về trang chủ", "Back to home")}
             </Link>
           </div>
             {abandonError && <p className="text-center text-xs font-semibold text-rose-700" role="alert">{abandonError}</p>}
-            {(isPending || isExpired) && <p id="payment-refresh-help" className="text-center text-xs font-medium text-[#66727C]">{localize("Nút kiểm tra chỉ tải lại trạng thái từ máy chủ, không tự xác nhận đã thanh toán.", "The check button only reloads the server status; it never marks the payment as successful.")}</p>}
+            {transactionId && !isLoading && <p id="payment-refresh-help" className="text-center text-xs font-medium text-[#66727C]">{localize("Nút kiểm tra chỉ tải lại trạng thái từ máy chủ, không tự xác nhận đã thanh toán.", "The check button only reloads the server status; it never marks the payment as successful.")}</p>}
         </div>
       </section>
     </div>

@@ -148,6 +148,7 @@ public class RefundRecipientService {
 
         String accountNumber = normalizeAccountNumber(request.getAccountNumber());
         String accountHolderName = normalizeText(request.getAccountHolderName());
+        StayRefundRights.requireHolder(refund, accountHolderName);
         String bankCode = VietQrBankCatalog.canonicalCode(normalizeText(request.getBankCode()));
         String bankName = normalizeText(request.getBankName());
 
@@ -161,11 +162,15 @@ public class RefundRecipientService {
                 throw new AppException(ErrorCode.INVALID_REQUEST,
                         "Thông tin vẫn giống tài khoản đã báo sai. Vui lòng kiểm tra và sửa lại.");
             }
-            if (current.getPaymentRefund() == null) {
-                current.setPaymentRefund(refund);
-                recipientRepository.save(current);
+            if (!refund.needsRecipientConfirmation()) {
+                if (current.getPaymentRefund() == null && !CancellationPayee.applies(refund)) {
+                    current.setPaymentRefund(refund);
+                    recipientRepository.save(current);
+                }
+                return masked(current, false);
             }
-            return masked(current, false);
+            // Explicitly saving the same destination for a different refund
+            // must create its own snapshot and advance the refund version.
         }
         if (current != null && current.getPaymentRefund() != null
                 && java.util.Objects.equals(current.getPaymentRefund().getId(), refund.getId())
@@ -198,6 +203,7 @@ public class RefundRecipientService {
                     Map.of("recipientContactPaused", true), Map.of("recipientContactPaused", false),
                     Map.of("refundCode", refund.getRefundCode(), "reason", "Đã nhận thông tin tài khoản."), null, null);
         }
+        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().changeDestination());
         refund.setRecipient(recipient);
         refund.setRecipientCorrectionRequestedAt(null);
         refund.setStatus(RefundStatus.REQUESTED);
@@ -223,10 +229,17 @@ public class RefundRecipientService {
     }
 
     @Transactional(readOnly = true)
-    public RefundRecipientResponse getMaskedForRefund(
-            String refundId,
-            User currentUser,
-            String guestToken) {
+    public RefundRecipientResponse getRecipientForDisplay(String refundId, User currentUser, String guestToken) {
+        return readRecipient(refundId, currentUser, guestToken, true);
+    }
+
+    @Transactional(readOnly = true)
+    public RefundRecipientResponse getMaskedForRefund(String refundId, User currentUser, String guestToken) {
+        return readRecipient(refundId, currentUser, guestToken, false);
+    }
+
+    private RefundRecipientResponse readRecipient(
+            String refundId, User currentUser, String guestToken, boolean forDisplay) {
         PaymentRefund refund = refundRepository.findById(refundId)
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy yêu cầu hoàn tiền"));
@@ -238,7 +251,9 @@ public class RefundRecipientService {
                     "Refund unmatched chỉ Staff/Admin được xem người nhận");
         }
         RefundRecipient recipient = refund.getRecipient();
-        if (recipient == null) {
+        // A legacy snapshot can belong to another transfer on this same booking.
+        // Keep write replay intact. The editor must start empty for an unconfirmed source.
+        if (recipient == null || (forDisplay && !refund.isRecipientLocked() && refund.needsRecipientConfirmation())) {
             boolean editable = canEditRecipient(refund);
             return RefundRecipientResponse.builder()
                     .refundId(refundId)
@@ -254,10 +269,12 @@ public class RefundRecipientService {
     }
 
     boolean canEditRecipient(PaymentRefund refund) {
+        if (PayoutAuthority.required(refund) && bankEvents.blocksPayout(refund)) return false;
         if (!EDITABLE_REFUND_STATUSES.contains(refund.getStatus()) || refund.isRecipientLocked()) return false;
         boolean checkBankDebit = refund.isWaitingForRecipientCorrection()
                 || (refund.getCancellationId() != null && refund.getStatus() == RefundStatus.AWAITING_CUSTOMER_INFO);
-        return !checkBankDebit || !bankEvents.hasOutgoingRefundEvidence(refund.getRefundCode());
+        return !bankEvents.legacyPayoutHold(refund)
+                && (!checkBankDebit || !bankEvents.blocksPayout(refund));
     }
 
     @Transactional(readOnly = true)

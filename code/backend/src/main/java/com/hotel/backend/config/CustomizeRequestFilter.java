@@ -33,7 +33,7 @@ import com.hotel.backend.repository.UserTokenRepository;
 import com.hotel.backend.service.JwtService;
 import com.hotel.backend.service.UserServiceDetail;
 
-import io.jsonwebtoken.ExpiredJwtException;
+import com.hotel.backend.exception.ExpiredSessionTokenException;
 
 @Component
 @Slf4j(topic = "CUSTOMIZE-REQUEST-FILTER")
@@ -64,7 +64,7 @@ public class CustomizeRequestFilter extends OncePerRequestFilter {
             String username ="";
             try {
                 username = jwtService.extractUsername(authHeader, TokenType.ACCESS_TOKEN);
-            } catch (ExpiredJwtException e) {
+            } catch (ExpiredSessionTokenException e) {
                 // Access token hết hạn → báo FE dùng refresh token
                 log.warn("Access token expired for request: {}", request.getRequestURI());
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);

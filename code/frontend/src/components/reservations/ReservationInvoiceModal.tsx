@@ -1,5 +1,6 @@
 "use client";
 
+import { invoiceRefundTotals, receiptRefund } from "@/lib/invoice-refund";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationServiceItem } from "@/lib/add-on-services";
@@ -55,6 +56,9 @@ export interface ReservationInvoice {
     amount: number;
     receivedAmount?: number | null;
     refundAmount?: number;
+    completedRefundAmount?: number;
+    completedRefundByChannel?: Record<string, number>;
+    refundOutstandingAmount?: number;
     refundProvider?: string;
     refundChannel?: string;
     paidAt?: string;
@@ -133,19 +137,27 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
     const normalizedValue = value?.toUpperCase() || "";
     return labels[normalizedValue]?.[locale] || value || localize("Không xác định", "Unknown");
   };
-  const refundLabel = (status: string) => {
-    if (status === "REFUNDED") return localize("Đã hoàn", "Refunded");
-    if (status === "REFUND_PENDING") return localize("Đang hoàn", "Refund in progress");
-    return localize("Yêu cầu hoàn chưa thành công", "Refund request not completed");
+  const refundTotals = invoiceRefundTotals(invoice);
+  const refundLine = (payment: ReservationInvoice["payments"][number]) => {
+    const { completed, outstanding, full, channels, unverified } = receiptRefund(payment, refundTotals.legacySettled);
+    const channel = channels.length === 1 ? refundChannelLabel(channels[0][0])
+      : channels.length > 1 ? "" : refundChannelLabel(payment.refundChannel, payment.refundProvider);
+    return <>
+      {completed > 0 && <p className="mt-1 text-xs font-bold text-emerald-800">
+        {full ? localize("Đã hoàn đủ", "Fully refunded") : localize("Đã hoàn một phần", "Partially refunded")} · {money(completed)}{channel && " · " + channel}
+      </p>}
+      {channels.length > 1 && <ul className="mt-1 space-y-1 text-xs text-emerald-800">
+        {channels.map(([key, value]) => <li className="flex flex-wrap justify-between gap-x-3" key={key}>
+          <span>{refundChannelLabel(key)}</span><b className="tabular-nums">{money(value)}</b>
+        </li>)}
+      </ul>}
+      {outstanding > 0 && <p className="mt-1 text-xs font-bold text-amber-800">{localize("Chờ hoàn", "Refund pending")} · {money(outstanding)}</p>}
+      {unverified > 0 && <p className="mt-1 text-xs">{localize("Khoản hoàn cần đối soát", "Refund to reconcile")} · {money(unverified)}</p>}
+    </>;
   };
-  const refundTone = (status: string) =>
-    status === "REFUNDED"
-      ? "text-emerald-700"
-      : status === "REFUND_PENDING"
-        ? "text-amber-700"
-        : "text-rose-700";
   const refundChannelLabel = (channel?: string, provider?: string) => {
     const labels: Record<string, { vi: string; en: string }> = {
+      OTHER: { vi: "Kênh khác", en: "Other" },
       MANUAL_BANK_TRANSFER: { vi: "Chuyển khoản ngân hàng", en: "Bank transfer" },
       CASH_AT_COUNTER: { vi: "Tiền mặt tại quầy", en: "Cash at front desk" },
       SEPAY: { vi: "SePay VietQR", en: "SePay VietQR" },
@@ -173,7 +185,7 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
   const billableServices = (invoice.services || []).filter(
     (service) => service.status === "CONFIRMED" || service.status === "FULFILLED",
   );
-  const settled = invoice.settlementStatus === "PAID" && invoice.balanceAmount === 0;
+  const settled = !refundTotals.pending && invoice.settlementStatus === "PAID" && invoice.balanceAmount === 0;
   const isPricingV2 = invoice.pricingVersion === "MOTEL_PACKAGE_V2";
   const showActualRoomLines = isPricingV2 || Boolean(invoice.roomFolios?.length);
 
@@ -186,16 +198,16 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
       backdropClassName="invoice-modal-backdrop bg-[#091E30]/65"
       zIndexClassName="z-[90]"
     >
-      <div className="invoice-print-root min-h-0 w-full overflow-y-auto bg-white text-[#0F2A43] print:overflow-visible">
-        <div className="invoice-no-print sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-[#0F2A43]/10 bg-white px-5 py-3">
-          {invoice.roomFolios?.length ? <select aria-label={localize("Chứng từ cần in", "Document to print")} value={document} onChange={e => setDocument(e.target.value)} className="min-h-10 min-w-0 rounded-lg border px-2 text-sm font-bold">
+      <div className="invoice-print-root min-h-0 [overflow-wrap:anywhere] w-full overflow-y-auto bg-white text-[#0F2A43] print:overflow-visible">
+        <div className="invoice-no-print sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 sm:flex-nowrap sm:gap-3 border-b border-[#0F2A43]/10 bg-white px-3 py-2 sm:px-5 sm:py-3">
+          {invoice.roomFolios?.length ? <select aria-label={localize("Chứng từ cần in", "Document to print")} value={document} onChange={e => setDocument(e.target.value)} className="min-h-11 w-full min-w-0 sm:w-auto rounded-lg border px-2 text-sm font-bold">
             <option value="ALL">{localize("Tổng hợp cả đơn", "Full reservation invoice")}</option>
             {(groupTotal > 0 || creditAfterIssue > 0 || Boolean(invoice.groupRoomNames?.length)) && <option value="GROUP">{localize("Phần thanh toán chung", "Shared bill")}</option>}
             {invoice.roomFolios.map(f => <option key={f.slotId} value={f.slotId}>{localize("Phiếu căn", "Room folio")} {f.roomName}</option>)}
-          </select> : <p className="text-sm font-bold text-[#0F2A43]">{localize("Xem trước hóa đơn", "Invoice preview")}</p>}
-          <div className="flex gap-2">
-            <button type="button" onClick={onClose} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-4 text-sm font-bold text-[#0F2A43]">{localize("Đóng", "Close")}</button>
-            <button type="button" onClick={() => window.print()} className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white hover:bg-[#091E30]">{localize("In hóa đơn", "Print invoice")}</button>
+          </select> : <p className="min-w-0 flex-1 text-sm font-bold text-[#0F2A43]">{localize("Xem trước hóa đơn", "Invoice preview")}</p>}
+          <div className="ml-auto flex shrink-0 gap-2 whitespace-nowrap">
+            <button type="button" onClick={onClose} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-2.5 sm:px-4 text-sm font-bold text-[#0F2A43]">{localize("Đóng", "Close")}</button>
+            <button type="button" onClick={() => window.print()} className="min-h-11 rounded-lg bg-[#0F2A43] px-2.5 sm:px-5 text-sm font-bold text-white hover:bg-[#091E30]">{localize("In hóa đơn", "Print invoice")}</button>
           </div>
         </div>
 
@@ -279,9 +291,9 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-center tabular-nums">{item.quantity}</td>
-                      <td className="px-4 py-3 text-right tabular-nums">{money(showActualRoomLines && item.actualRoomCharge != null && item.quantity > 0 ? item.actualRoomCharge / item.quantity : item.pricePerRoomForStay)}</td>
-                      <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(showActualRoomLines ? item.actualSubtotal ?? item.plannedSubtotal : item.plannedSubtotal)}</td>
+                      <td data-label={localize("Số lượng", "Quantity")} className="px-4 py-3 text-center tabular-nums">{item.quantity}</td>
+                      <td data-label={localize("Giá mỗi căn", "Unit rate")} className="px-4 py-3 text-right tabular-nums">{money(showActualRoomLines && item.actualRoomCharge != null && item.quantity > 0 ? item.actualRoomCharge / item.quantity : item.pricePerRoomForStay)}</td>
+                      <td data-label={showActualRoomLines ? localize("Thành tiền", "Subtotal") : localize("Tạm tính", "Planned subtotal")} className="px-4 py-3 text-right font-semibold tabular-nums">{money(showActualRoomLines ? item.actualSubtotal ?? item.plannedSubtotal : item.plannedSubtotal)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -313,9 +325,9 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                           </p>
                           {service.notes && <p className="mt-1 text-xs text-[#66727C]">{service.notes}</p>}
                         </td>
-                        <td className="px-4 py-3 text-center tabular-nums">{service.billableQuantity}</td>
-                        <td className="px-4 py-3 text-right tabular-nums">{money(service.unitPrice)}</td>
-                        <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(service.totalPrice)}</td>
+                        <td data-label={localize("Số lượng", "Quantity")} className="px-4 py-3 text-center tabular-nums">{service.billableQuantity}</td>
+                        <td data-label={localize("Đơn giá", "Unit price")} className="px-4 py-3 text-right tabular-nums">{money(service.unitPrice)}</td>
+                        <td data-label={localize("Thành tiền", "Subtotal")} className="px-4 py-3 text-right font-semibold tabular-nums">{money(service.totalPrice)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -324,15 +336,15 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
             </section>
           )}
 
-          <section className="grid gap-6 border-t border-[#0F2A43]/12 py-6 sm:grid-cols-[1fr_320px]">
+          <section className="invoice-settlement grid gap-6 border-t border-[#0F2A43]/12 py-6 sm:grid-cols-[1fr_320px]">
             <div>
               <h2 className="mb-3 text-xs font-extrabold uppercase tracking-[0.12em] text-[#0F2A43]">{localize("Thanh toán", "Payments")}</h2>
               <div className="space-y-3">
                 {invoice.payments.length === 0 ? <p className="text-sm text-[#6B7280]">{localize("Không có giao dịch thanh toán hợp lệ.", "No valid payment transactions.")}</p> : invoice.payments.map((payment) => (
-                  <div key={payment.transactionId} className="border-b border-[#0F2A43]/10 pb-3 text-sm last:border-0">
+                  <div key={payment.transactionId} className="invoice-payment border-b border-[#0F2A43]/10 pb-3 text-sm last:border-0">
                     <div className="flex justify-between gap-3"><span className="font-semibold">{paymentProviderLabel(payment.provider)} · {purposeLabel(payment.purpose)}</span><span className="font-bold tabular-nums">{money(payment.receivedAmount ?? payment.amount)}</span></div>
-                    <div className="mt-1 flex justify-between gap-3 text-xs text-[#6B7280]"><span>{payment.transactionReference} · {statusLabel(payment.status)}</span><span>{dateTime(payment.paidAt || payment.createdAt)}</span></div>
-                    {(payment.refundAmount || 0) > 0 && <p className={`mt-1 text-xs font-bold ${refundTone(payment.status)}`}>{refundLabel(payment.status)}: {money(payment.refundAmount)}{refundChannelLabel(payment.refundChannel, payment.refundProvider) ? ` · ${localize("qua", "via")} ${refundChannelLabel(payment.refundChannel, payment.refundProvider)}` : ""}</p>}
+                    <div className="mt-1 flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-[#596873]"><span>{payment.transactionReference} · {statusLabel(payment.status)}</span><span>{dateTime(payment.paidAt || payment.createdAt)}</span></div>
+                    {refundLine(payment)}
                   </div>
                 ))}
               </div>
@@ -356,13 +368,14 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
                 {creditAfterIssue > 0 && <div>{localize("Giảm trừ sau khi lập phiếu", "Credit after folio issue")} · − {money(creditAfterIssue)}</div>}
                 <div>{localize("Phần thanh toán chung", "Shared bill")} · {money(groupTotal)}</div>
               </div>}
-              {(invoice.refundedAmount || 0) > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(invoice.refundedAmount)}</span></div>}
-              <div className="flex justify-between font-bold"><span>{localize("Thanh toán ròng", "Net paid")}</span><span>{money(invoice.netPaidAmount)}</span></div>
+              {refundTotals.completed > 0 && <div className="flex justify-between text-rose-700"><span>{localize("Đã hoàn", "Refunded")}</span><span>− {money(refundTotals.completed)}</span></div>}
+              {refundTotals.outstanding > 0 && <div className="flex justify-between text-amber-800"><span>{localize("Chờ hoàn", "Refund pending")}</span><span>{money(refundTotals.outstanding)}</span></div>}
+              <div className="flex justify-between font-bold"><span>{refundTotals.pending ? localize("Tạm tính sau hoàn", "Projected after refund") : localize("Thanh toán ròng", "Net paid")}</span><span>{money(invoice.netPaidAmount)}</span></div>
             </div>
           </section>
 
           <footer className="border-t-2 border-[#0F2A43] pt-5 text-center">
-            <p className={`inline-flex rounded-full px-4 py-2 text-sm font-extrabold ${settled ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{settled ? localize("Đã thanh toán đủ", "Paid in full") : `${localize("Cần kiểm tra đối soát", "Reconciliation required")}: ${money(invoice.balanceAmount)}`}</p>
+            <p className={`inline-flex rounded-full px-4 py-2 text-sm font-extrabold ${settled ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>{refundTotals.pending ? localize("Đang chờ hoàn tiền", "Refund pending") : settled ? localize("Đã thanh toán đủ", "Paid in full") : `${localize("Cần kiểm tra đối soát", "Reconciliation required")}: ${money(invoice.balanceAmount)}`}</p>
             <p className="mt-4 text-xs text-[#6B7280]">{localize(`Cảm ơn quý khách đã sử dụng dịch vụ tại ${invoice.hotelName || "Luxury Hotel"}.`, `Thank you for staying at ${invoice.hotelName || "Luxury Hotel"}.`)}</p>
           </footer>
         </article>}

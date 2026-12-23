@@ -8,6 +8,7 @@ import com.hotel.backend.dto.response.RoomFolio;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.service.IdempotencyService;
 import com.hotel.backend.service.RoomDepartureService;
+import com.hotel.backend.service.StaySettlementService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -25,6 +26,23 @@ import java.util.List;
 public class RoomDepartureController {
     private final RoomDepartureService service;
     private final IdempotencyService idempotency;
+    private final StaySettlementService settlements;
+
+    @GetMapping("/settlement")
+    public ApiResponse<StaySettlementService.View> settlement(@PathVariable Long id,
+            @AuthenticationPrincipal User operator) {
+        return ApiResponse.success("Đối soát theo lượt ở", settlements.read(id, operator));
+    }
+
+    @PostMapping("/settlement")
+    public ApiResponse<StaySettlementService.Result> apply(@PathVariable Long id,
+            @Valid @RequestBody StaySettlementService.Command command, @AuthenticationPrincipal User operator,
+            @RequestHeader("Idempotency-Key") String key, HttpServletRequest request) {
+        var result = idempotency.executeSnapshot(key, "STAY_SETTLEMENT", idempotency.actorScope(operator, null),
+                Map.of("id", id, "command", command), "RESERVATION", String.valueOf(id),
+                () -> settlements.execute(id, command, operator, request), StaySettlementService.Result.class);
+        return ApiResponse.success("Đã cập nhật phiếu", result);
+    }
 
     public record BatchQuote(@NotEmpty @Size(max = 100) List<@NotNull @Positive Long> slotIds,
                              @NotNull @Valid RoomFolioSelection selection, RoomBillingMode billingMode) {}
@@ -45,8 +63,9 @@ public class RoomDepartureController {
     }
 
     @PostMapping("/payments/{collectionId}/release")
-    public ApiResponse<Boolean> release(@PathVariable Long id, @PathVariable Long collectionId, @Valid @RequestBody Release release) {
-        service.releaseCollection(id, collectionId, release.expectedReceived());
+    public ApiResponse<Boolean> release(@PathVariable Long id, @PathVariable Long collectionId, @Valid @RequestBody Release release,
+            @AuthenticationPrincipal User operator) {
+        service.releaseCollection(id, collectionId, release.expectedReceived(), operator);
         return ApiResponse.success("Đã đóng phiếu thu", true);
     }
 

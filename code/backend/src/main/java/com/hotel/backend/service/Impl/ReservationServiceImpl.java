@@ -74,7 +74,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -91,6 +90,9 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class ReservationServiceImpl implements ReservationService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.hotel.backend.service.StaySettlementService settlements;
 
     private final ReservationRepository          reservationRepository;
     private final ReservationRoomTypeRepository  reservationRoomTypeRepository;
@@ -362,7 +364,7 @@ public class ReservationServiceImpl implements ReservationService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void activatePaymentHolds(Long reservationId, LocalDateTime expiresAt) {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         if (expiresAt == null || !expiresAt.isAfter(now)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Thời hạn giữ phòng cho mã QR không hợp lệ");
@@ -433,7 +435,7 @@ public class ReservationServiceImpl implements ReservationService {
                     RoomHold hold = rrt.getRoomHold();
                     return hold != null
                             && hold.getStatus() == HoldStatus.ACTIVE
-                            && hold.getExpiresAt().isAfter(LocalDateTime.now());
+                            && hold.getExpiresAt().isAfter(PaymentUtil.hotelNow());
                 });
         if (!holdsAreValid) {
             throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
@@ -451,13 +453,17 @@ public class ReservationServiceImpl implements ReservationService {
         // Thanh toán cọc chỉ hoàn tất bước tạo đơn. Staff vẫn phải xác nhận đơn sau đó.
         reservation.setStatus(ReservationStatus.DRAFT);
         reservationRepository.save(reservation);
+        notifyGuestOfDeposit(reservation);
+        log.info("Reservation {} chuyển sang DRAFT sau khi thanh toán thành công, chờ staff xác nhận", reservationId);
+    }
+
+    private void notifyGuestOfDeposit(Reservation reservation) {
         if (reservation.getGuestToken() != null && reservation.getCustomerProfile() != null) {
             eventPublisher.publishEvent(new GuestBookingCreatedEvent(
                     reservation.getId(),
                     reservation.getCustomerProfile().getEmail(),
                     reservation.getGuestToken()));
         }
-        log.info("Reservation {} chuyển sang DRAFT sau khi thanh toán thành công, chờ staff xác nhận", reservationId);
     }
 
     @Override
@@ -514,12 +520,10 @@ public class ReservationServiceImpl implements ReservationService {
             return false;
         }
         Instant createdAt = payment.getCreatedAt() != null
-                ? payment.getCreatedAt().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant()
+                ? payment.getCreatedAt().atZone(PaymentUtil.HOTEL_ZONE).toInstant()
                 : null;
-        Instant expiresAt = payment.getExpiresAtUtc() != null
-                ? payment.getExpiresAtUtc()
-                : payment.getExpiresAt().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant();
-        if ((createdAt != null && providerOccurredAt.isBefore(createdAt))
+        Instant expiresAt = payment.effectiveExpiryUtc();
+        if ((createdAt != null && providerOccurredAt.isBefore(createdAt.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)))
                 || !providerOccurredAt.isBefore(expiresAt)) {
             return false;
         }
@@ -538,15 +542,20 @@ public class ReservationServiceImpl implements ReservationService {
                 return false;
             }
         }
-        List<RoomHold> holds = roomHoldRepository.findByReservationIdForUpdate(reservationId);
+        roomHoldRepository.findByReservationIdForUpdate(reservationId);
+        // A rejected recovery is committed alongside the refund. Validate every hold first.
         for (ReservationRoomType item : items) {
             RoomHold hold = item.getRoomHold();
-            if (hold == null) return false;
+            if (hold == null || (hold.getStatus() != HoldStatus.EXPIRED
+                    && hold.getStatus() != HoldStatus.ACTIVE && hold.getStatus() != HoldStatus.CONVERTED)) {
+                return false;
+            }
+        }
+        for (ReservationRoomType item : items) {
+            RoomHold hold = item.getRoomHold();
             if (hold.getStatus() == HoldStatus.EXPIRED || hold.getStatus() == HoldStatus.ACTIVE) {
                 hold.setStatus(HoldStatus.CONVERTED);
                 roomHoldRepository.save(hold);
-            } else if (hold.getStatus() != HoldStatus.CONVERTED) {
-                return false;
             }
         }
         reservation.setStatus(ReservationStatus.DRAFT);
@@ -557,6 +566,7 @@ public class ReservationServiceImpl implements ReservationService {
         reservation.setRefundableAmount(BigDecimal.ZERO);
         reservation.setLastActivityAt(LocalDateTime.now());
         reservationRepository.save(reservation);
+        notifyGuestOfDeposit(reservation);
         auditService.record(reservation, ReservationAuditAction.RECOVERED_ON_TIME_PAYMENT,
                 "providerOccurredAt=" + providerOccurredAt);
         return true;
@@ -706,12 +716,24 @@ public class ReservationServiceImpl implements ReservationService {
      * committed together. A SEPAY session is intentionally created by the
      * controller only after this transaction returns and commits.
      */
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public WalkInReservationResponse createWalkInCheckedIn(
-            CreateWalkInCheckedInRequest request,
-            User currentUser,
-            String ipAddress) {
+    private record WalkInPlan(
+            LocalDateTime actualCheckIn,
+            Map<Long, RoomType> lockedRoomTypes,
+            Map<Long, Room> lockedRooms,
+            Map<Long, List<AssignRoomRequest>> assignmentsByRoomType,
+            Map<Long, WalkInPriceOverrideRequest> priceOverrides,
+            WalkInPricingService.Calculation pricingCalculation,
+            Map<Long, BigDecimal> priceByRoomType,
+            Map<Long, BigDecimal> systemPriceByRoomType,
+            Map<Long, WalkInPricingService.CalculatedLine> calculatedLineByRoomType,
+            ReservationAddOnService.BookingQuote bookingServices,
+            int submittedGuestCount,
+            BigDecimal totalAmount,
+            long remainingAmount) {}
+
+    // Both paths validate the same rooms and rates in the same lock order.
+    // No guest, reservation, hold or payment is persisted while quoting.
+    private WalkInPlan prepareWalkIn(CreateWalkInCheckedInRequest request, User currentUser) {
         if (currentUser == null
                 || !List.of(UserType.ADMIN, UserType.STAFF).contains(currentUser.getType())) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -740,18 +762,17 @@ public class ReservationServiceImpl implements ReservationService {
 
         // Discover RoomType IDs without taking Room locks, then follow the
         // canonical lock order: RoomType ascending -> Room ascending.
-        Set<Long> discoveredRoomTypeIds = new HashSet<>();
-        for (Long roomId : requestedRoomIds.stream().sorted().toList()) {
-            Room room = roomRepository.findById(roomId)
-                    .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
-            if (room.getRoomType() == null || room.getRoomType().getId() == null) {
-                throw new AppException(ErrorCode.ROOM_WRONG_TYPE);
-            }
-            discoveredRoomTypeIds.add(room.getRoomType().getId());
+        Map<Long, Long> typeByRoom = new HashMap<>();
+        for (var key : roomRepository.findAssignmentKeys(requestedRoomIds)) {
+            if (key.getTypeId() == null) throw new AppException(ErrorCode.ROOM_WRONG_TYPE);
+            typeByRoom.put(key.getRoomId(), key.getTypeId());
+        }
+        if (!typeByRoom.keySet().equals(requestedRoomIds)) {
+            throw new AppException(ErrorCode.ROOM_NOT_FOUND);
         }
 
         Map<Long, RoomType> lockedRoomTypes = new LinkedHashMap<>();
-        for (Long roomTypeId : discoveredRoomTypeIds.stream().sorted().toList()) {
+        for (Long roomTypeId : typeByRoom.values().stream().distinct().sorted().toList()) {
             RoomType roomType = roomTypeRepository.findByIdForUpdate(roomTypeId)
                     .orElseThrow(() -> new AppException(ErrorCode.ROOM_TYPE_NOT_FOUND));
             requireSellableRoomType(roomType);
@@ -763,9 +784,9 @@ public class ReservationServiceImpl implements ReservationService {
             Room room = roomRepository.findByIdForUpdate(roomId)
                     .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_FOUND));
             Long roomTypeId = room.getRoomType() != null ? room.getRoomType().getId() : null;
-            if (roomTypeId == null || !lockedRoomTypes.containsKey(roomTypeId)) {
+            if (!typeByRoom.get(roomId).equals(roomTypeId)) {
                 throw new AppException(ErrorCode.INVALID_REQUEST,
-                        "Loại phòng đã thay đổi trong lúc tạo walk-in; vui lòng tải lại");
+                        "Hạng phòng đã thay đổi. Vui lòng tải lại danh sách phòng.");
             }
             if (!room.canReceiveGuest()) {
                 throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
@@ -821,7 +842,7 @@ public class ReservationServiceImpl implements ReservationService {
         Map<Long, WalkInPriceOverrideRequest> priceOverrides = new LinkedHashMap<>();
         if (request.getPriceOverrides() != null) {
             for (WalkInPriceOverrideRequest override : request.getPriceOverrides()) {
-                if (!discoveredRoomTypeIds.contains(override.getRoomTypeId())) {
+                if (!lockedRoomTypes.containsKey(override.getRoomTypeId())) {
                     throw new AppException(ErrorCode.INVALID_REQUEST,
                             "Chỉ được thay giá cho loại phòng đã chọn trong walk-in");
                 }
@@ -894,6 +915,40 @@ public class ReservationServiceImpl implements ReservationService {
         totalAmount = totalAmount.add(bookingServices.totalAmount());
 
         long remainingAmount = totalAmount.setScale(0, RoundingMode.CEILING).longValueExact();
+        return new WalkInPlan(actualCheckIn, lockedRoomTypes, lockedRooms, assignmentsByRoomType,
+                priceOverrides, pricingCalculation, priceByRoomType, systemPriceByRoomType,
+                calculatedLineByRoomType, bookingServices, submittedGuestCount, totalAmount, remainingAmount);
+    }
+
+    @Override
+    @Transactional
+    public WalkInQuote quoteWalkIn(CreateWalkInCheckedInRequest request, User currentUser) {
+        WalkInPlan plan = prepareWalkIn(request, currentUser);
+        var shift = cashierShiftService.current(currentUser);
+        return new WalkInQuote(plan.remainingAmount(), shift == null ? 0L : shift.id(), currentUser.getId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public WalkInReservationResponse createWalkInCheckedIn(
+            CreateWalkInCheckedInRequest request,
+            User currentUser,
+            String ipAddress) {
+        WalkInPlan plan = prepareWalkIn(request, currentUser);
+        long remainingAmount = plan.remainingAmount();
+        Guest cashPayer = null;
+        if (request.getPaymentOption() == WalkInPaymentOption.CASH) {
+            if (request.getPaymentAmount() == null || request.getExpectedTotal() == null
+                    || request.getExpectedOperatorId() == null || request.getExpectedShiftId() == null) {
+                throw new AppException(ErrorCode.INVALID_REQUEST,
+                        "Hãy tải lại báo giá và xác nhận số tiền mặt thực nhận trước khi nhận phòng.");
+            }
+            if (!Objects.equals(request.getExpectedOperatorId(), currentUser.getId())
+                    || request.getExpectedTotal() != remainingAmount) {
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                        "Tổng tiền hoặc người thu đã thay đổi. Hãy kiểm tra lại trước khi nhận phòng.");
+            }
+        }
         Long paymentAmount = null;
         if (request.getPaymentOption() != WalkInPaymentOption.UNPAID) {
             paymentAmount = request.getPaymentAmount() != null
@@ -909,37 +964,37 @@ public class ReservationServiceImpl implements ReservationService {
         Reservation reservation = Reservation.builder()
                 .reservationCode(generateCode())
                 .customerProfile(customerProfile)
-                .checkIn(actualCheckIn)
+                .checkIn(plan.actualCheckIn())
                 .checkOut(request.getCheckOut())
-                .actualCheckIn(actualCheckIn)
-                .pricingVersion(priceOverrides.isEmpty()
+                .actualCheckIn(plan.actualCheckIn())
+                .pricingVersion(plan.priceOverrides().isEmpty()
                         ? PricingAlgorithmVersion.MOTEL_PACKAGE_V2
                         : PricingAlgorithmVersion.LEGACY_V1)
-                .displayPackageSummary(priceOverrides.isEmpty()
-                        ? pricingCalculation.displayPackage()
+                .displayPackageSummary(plan.priceOverrides().isEmpty()
+                        ? plan.pricingCalculation().displayPackage()
                         : null)
-                .inventoryProtectedUntil(priceOverrides.isEmpty()
-                        ? pricingCalculation.inventoryProtectedUntil()
+                .inventoryProtectedUntil(plan.priceOverrides().isEmpty()
+                        ? plan.pricingCalculation().inventoryProtectedUntil()
                         : null)
-                .totalAmount(totalAmount)
+                .totalAmount(plan.totalAmount())
                 .paymentPlan(PaymentPlan.PAY_AT_HOTEL)
                 .requiredInitialPayment(BigDecimal.ZERO)
                 .guestCount(request.getGuestCount())
                 .note(request.getNote())
                 .status(ReservationStatus.CHECKED_IN)
-                .lastActivityAt(actualCheckIn)
+                .lastActivityAt(plan.actualCheckIn())
                 .build();
         reservation = reservationRepository.save(reservation);
         reservationAddOnService.attachBookingTime(
-                reservation, bookingServices, currentUser);
+                reservation, plan.bookingServices(), currentUser);
 
         Map<Long, ReservationRoomType> savedReservationLines =
                 new LinkedHashMap<>();
-        for (Map.Entry<Long, List<AssignRoomRequest>> entry : assignmentsByRoomType.entrySet()) {
-            RoomType roomType = lockedRoomTypes.get(entry.getKey());
-            BigDecimal price = priceByRoomType.get(entry.getKey());
+        for (Map.Entry<Long, List<AssignRoomRequest>> entry : plan.assignmentsByRoomType().entrySet()) {
+            RoomType roomType = plan.lockedRoomTypes().get(entry.getKey());
+            BigDecimal price = plan.priceByRoomType().get(entry.getKey());
             WalkInPricingService.CalculatedLine calculatedLine =
-                    calculatedLineByRoomType.get(entry.getKey());
+                    plan.calculatedLineByRoomType().get(entry.getKey());
             BigDecimal subtotal = price
                     .multiply(BigDecimal.valueOf(entry.getValue().size()))
                     .add(calculatedLine.breakdown().extraGuestCharge());
@@ -959,8 +1014,8 @@ public class ReservationServiceImpl implements ReservationService {
             savedReservationLines.put(
                     roomType.getId(), reservationRoomType);
 
-            WalkInPriceOverrideRequest override = priceOverrides.get(entry.getKey());
-            BigDecimal systemPrice = systemPriceByRoomType.get(entry.getKey());
+            WalkInPriceOverrideRequest override = plan.priceOverrides().get(entry.getKey());
+            BigDecimal systemPrice = plan.systemPriceByRoomType().get(entry.getKey());
             if (override != null && systemPrice.compareTo(price) != 0) {
                 auditService.record(
                         reservation,
@@ -985,7 +1040,7 @@ public class ReservationServiceImpl implements ReservationService {
             }
 
             for (AssignRoomRequest assignment : entry.getValue()) {
-                Room room = lockedRooms.get(assignment.getRoomId());
+                Room room = plan.lockedRooms().get(assignment.getRoomId());
                 ensureRoomHasNoOverlappingAssignment(room, reservation);
                 ReservationRoom reservationRoom = reservationRoomRepository.save(
                         ReservationRoom.builder()
@@ -995,7 +1050,7 @@ public class ReservationServiceImpl implements ReservationService {
                                 .status(AssignStatus.CHECKED_IN)
                                 .build());
                 for (GuestRequest guestRequest : assignment.getGuests()) {
-                    guestRepository.save(Guest.builder()
+                    Guest savedGuest = guestRepository.save(Guest.builder()
                             .reservationRoom(reservationRoom)
                             .fullName(guestRequest.getFullName())
                             .phone(guestRequest.getPhone())
@@ -1006,18 +1061,23 @@ public class ReservationServiceImpl implements ReservationService {
                             .nationality(guestRequest.getNationality())
                             .isPrimary(guestRequest.getIsPrimary())
                             .build());
+                    if (request.getPaymentOption() == WalkInPaymentOption.CASH && Boolean.TRUE.equals(guestRequest.getCashPayer())) {
+                        if (cashPayer != null) throw new AppException(ErrorCode.INVALID_REQUEST,
+                                "Chỉ chọn một người thực nộp cho biên nhận này.");
+                        cashPayer = savedGuest;
+                    }
                 }
                 room.setStatus(RoomStatus.CHECKED_IN);
                 roomRepository.save(room);
             }
         }
 
-        if (priceOverrides.isEmpty()) {
+        if (plan.priceOverrides().isEmpty()) {
             rateSnapshotService.createWalkInSnapshots(
                     reservation,
                     savedReservationLines,
-                    pricingCalculation,
-                    bookingServices.totalAmount());
+                    plan.pricingCalculation(),
+                    plan.bookingServices().totalAmount());
         }
 
         PaymentResponse paymentResponse = null;
@@ -1029,6 +1089,8 @@ public class ReservationServiceImpl implements ReservationService {
                             .txnRef(PaymentUtil.generateTxnRef("CASH-WALKIN-" + reservation.getId()))
                             .provider(PaymentProvider.CASH)
                             .purpose(PaymentPurpose.WALK_IN)
+                            .cashOrigin(CashOrigin.confirmed(cashPayer, request.getExternalCashPayer(),
+                                    currentUser.getId(), request.getExpectedShiftId()))
                             .status(PaymentStatus.SUCCESS)
                             .amount(paymentAmount)
                             .expectedAmount(paymentAmount)
@@ -1038,13 +1100,13 @@ public class ReservationServiceImpl implements ReservationService {
                             .currency("VND")
                             .orderInfo("Thu tiền mặt walk-in " + reservation.getReservationCode())
                             .ipAddress(ipAddress)
-                            .paidAt(actualCheckIn)
-                            .paidAtUtc(actualCheckIn.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant())
+                            .paidAt(plan.actualCheckIn())
+                            .paidAtUtc(plan.actualCheckIn().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant())
                             .message("Thanh toán tiền mặt walk-in thành công")
                             .build());
             paymentResponse = PaymentResponse.from(cashPayment);
             paymentCreationStatus = "SUCCESS";
-            cashierShiftService.recordCashPayment(cashPayment, currentUser);
+            cashierShiftService.recordCashPayment(cashPayment, currentUser, request.getExpectedShiftId().toString());
             financialJournalService.postPayment(cashPayment);
             auditService.record(reservation, ReservationAuditAction.PAYMENT_RECEIVED,
                     "Thu tiền mặt walk-in " + paymentAmount + " VND");
@@ -1053,8 +1115,8 @@ public class ReservationServiceImpl implements ReservationService {
         }
 
         auditService.record(reservation, ReservationAuditAction.CHECK_IN,
-                "Tạo walk-in và check-in nguyên tử " + assignments.size()
-                        + " phòng, " + submittedGuestCount + " khách");
+                "Tạo walk-in và check-in nguyên tử " + plan.lockedRooms().size()
+                        + " phòng, " + plan.submittedGuestCount() + " khách");
         ReservationResponse reservationResponse = responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
         return WalkInReservationResponse.builder()
@@ -1080,6 +1142,52 @@ public class ReservationServiceImpl implements ReservationService {
         response.setRooms(responseAssembler.assignedRooms(reservation));
         response.setPaidAmount(BigDecimal.valueOf(getNetPaidAmount(reservation.getId())));
         return response;
+    }
+
+    @Override
+    @Transactional
+    public DepositRecovery depositRecovery(Long reservationId, User currentUser, String guestToken) {
+        // Serialize with QR issuance. A public availability count alone cannot tell
+        // whether this booking is the one currently holding the last room.
+        var booking = reservationRepository.findByIdForUpdate(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        ensureCanAccessReservation(currentUser, booking, guestToken);
+        var payments = paymentTransactionRepository.findByReservationId(reservationId);
+        if (payments.stream().anyMatch(t -> (t.getReceivedAmount() != null && t.getReceivedAmount() > 0)
+                || (t.getAcceptedAmount() != null && t.getAcceptedAmount() > 0)
+                || t.getStatus() == PaymentStatus.SUCCESS || t.getStatus() == PaymentStatus.REFUND_PENDING
+                || t.getStatus() == PaymentStatus.REFUNDED)) {
+            return DepositRecovery.of(DepositRecovery.State.RECEIVED);
+        }
+        var now = PaymentUtil.hotelNow();
+        var holds = roomHoldRepository.findByReservationId(reservationId);
+        if (booking.getStatus() != ReservationStatus.PAYMENT_PENDING) {
+            return DepositRecovery.of(booking.getStatus() == ReservationStatus.CANCELLED
+                    ? DepositRecovery.State.EXPIRED : DepositRecovery.State.CHECK);
+        }
+        var lines = reservationRoomTypeRepository.findDetailsByReservationId(reservationId);
+        if (lines.isEmpty()) return DepositRecovery.of(DepositRecovery.State.CHECK);
+        if (!payments.isEmpty() || !holds.isEmpty()) {
+            if (payments.size() != 1 || holds.size() != lines.size()) {
+                return DepositRecovery.of(DepositRecovery.State.CHECK);
+            }
+            var qr = payments.get(0);
+            if (qr.getPurpose() != PaymentPurpose.DEPOSIT || qr.getProvider() != PaymentProvider.SEPAY) {
+                return DepositRecovery.of(DepositRecovery.State.CHECK);
+            }
+            if (qr.getStatus() == PaymentStatus.CANCELLED || !qr.hasLiveExpiry()
+                    || holds.stream().anyMatch(h -> h.getStatus() != HoldStatus.ACTIVE
+                            || !h.getExpiresAt().isAfter(now))) {
+                return DepositRecovery.of(DepositRecovery.State.EXPIRED);
+            }
+            return qr.getStatus() == PaymentStatus.PENDING
+                    ? new DepositRecovery(DepositRecovery.State.RESUME, qr.getId())
+                    : DepositRecovery.of(DepositRecovery.State.CHECK);
+        }
+        if (!booking.getCheckIn().isAfter(now)) return DepositRecovery.of(DepositRecovery.State.EXPIRED);
+        boolean available = lines.stream().allMatch(line -> hasAvailability(
+                line.getRoomType(), line.getQuantity(), booking.getCheckIn(), availabilityEnd(booking), reservationId));
+        return DepositRecovery.of(available ? DepositRecovery.State.RETRY : DepositRecovery.State.NO_STOCK);
     }
 
     @Override
@@ -1328,7 +1436,7 @@ public class ReservationServiceImpl implements ReservationService {
                 throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
             }
             if (hold.getStatus() == HoldStatus.ACTIVE) {
-                if (hold.getExpiresAt().isBefore(LocalDateTime.now())) {
+                if (hold.getExpiresAt().isBefore(PaymentUtil.hotelNow())) {
                     throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
                 }
                 hold.setStatus(HoldStatus.CONVERTED);
@@ -1745,6 +1853,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Phòng chưa ở trạng thái đang có khách");
         }
 
+        ensureGuestChangesAllowed(reservationRoom);
         GuestRequest guestRequest = request.getGuest();
         validateStayGuest(guestRequest);
         if (Boolean.TRUE.equals(guestRequest.getIsPrimary())) {
@@ -1948,6 +2057,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     ErrorCode.INVALID_REQUEST,
                     "Cả phòng nguồn và phòng đích phải đang có khách");
         }
+        ensureGuestChangesAllowed(sourceRoom);
+        ensureGuestChangesAllowed(targetRoom);
         if (!guestRepository
                 .existsByReservationRoomIdAndIsPrimaryTrueAndCheckedOutAtIsNull(
                 targetRoom.getId())) {
@@ -2054,6 +2165,14 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         return now.isAfter(reservation.getCheckOut())
                 ? now
                 : reservation.getCheckOut();
+    }
+
+    private void ensureGuestChangesAllowed(ReservationRoom room) {
+        if (room.terms().handedOverAt() != null) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Căn " + room.getRoom().getRoomName()
+                            + " đã bàn giao và chốt giá. Chỉ thêm hoặc chuyển khách giữa các căn chưa bàn giao.");
+        }
     }
 
     private void validateStayGuest(GuestRequest guest) {
@@ -2178,7 +2297,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         applyCheckoutPricing(reservation, now, true);
         // Bắt buộc đã thanh toán đủ tổng tiền sau khi đã cộng phụ phí trả muộn.
         long totalAmount = reservation.getTotalAmount().longValue();
-        long outstandingRefund = paymentRefundService.getOutstandingReservedRefundAmount(reservationId);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        long outstandingRefund = funds.reserved();
         if (outstandingRefund > 0L) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     String.format("Còn %,d VND đang chờ hoàn tiền thực tế trước khi check-out",
@@ -2186,9 +2306,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         }
         // Sau đối soát, giao dịch có thể là REFUND_PENDING. Phần tiền không hoàn
         // vẫn là tiền khách đã thanh toán hợp lệ để hoàn tất check-out.
-        long paidAmount = getNetPaidAmount(reservationId);
-        long uncoveredRequiredRefund = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservationId);
+        long paidAmount = funds.paid();
+        long uncoveredRequiredRefund = funds.uncovered();
         if (uncoveredRequiredRefund > 0L) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     String.format("Còn %,d VND nghĩa vụ hoàn chưa được tạo lại trước khi check-out",
@@ -2204,7 +2323,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     String.format("Phải hoàn %,d VND tiền thừa trước khi check-out", refundableAmount));
         }
         CheckoutReconciliationResponse reconciliation = buildCheckoutReconciliation(
-                reservation, now);
+                reservation, now, funds);
         if (reconciliation.getStatus()
                 != com.hotel.backend.constant.CheckoutReconciliationStatus.MATCHED) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -2272,9 +2391,13 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public ReservationResponse extendStay(
-            Long reservationId,
-            ExtendReservationRequest request) {
+    public ExtensionPreview previewExtension(Long reservationId, ExtendReservationRequest request) {
+        return planExtension(reservationId, request).quote();
+    }
+
+    private record ExtensionPlan(Reservation reservation, ExtensionPreview quote) {}
+
+    private ExtensionPlan planExtension(Long reservationId, ExtendReservationRequest request) {
         if (request == null || request.getNewCheckOut() == null) {
             throw new AppException(
                     ErrorCode.INVALID_REQUEST,
@@ -2342,9 +2465,39 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     reservationId);
         }
 
+        List<String> rooms = new java.util.ArrayList<>();
+        for (var line : roomTypeLines) {
+            var assigned = line.getRooms().stream()
+                    .filter(slot -> slot.getDeparture() == null && slot.getRoom() != null)
+                    .map(slot -> slot.getRoom().getRoomName()).toList();
+            rooms.addAll(assigned);
+            int unassigned = line.getQuantity() - assigned.size() - (int) line.getRooms().stream()
+                    .filter(slot -> slot.getDeparture() != null).count();
+            if (unassigned > 0) rooms.add(line.getRoomType().getTypeName() + " × " + unassigned);
+        }
+        rooms.sort(String::compareTo);
+        var services = reservationAddOnService.previewExtension(reservation, newCheckOut, preview.packageCycles());
+        long total = preview.projectedTotalAmount().add(services.additionalCharge()).longValueExact();
+        long paid = getNetPaidAmount(reservationId);
+        return new ExtensionPlan(reservation, new ExtensionPreview(
+                reservationId, reservation.getVersion(), reservation.getStatus().name(), rooms, oldCheckOut, newCheckOut,
+                reservation.getTotalAmount().longValueExact(), preview.deltaAmount().longValueExact(),
+                services.additionalCharge().longValueExact(), total, paid, Math.max(0L, total - paid)));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ReservationResponse extendStay(Long reservationId, ExtendReservationRequest request) {
+        var plan = planExtension(reservationId, request);
+        if (request.getExpectedPreview() != null && !request.getExpectedPreview().equals(plan.quote())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Thông tin gia hạn đã thay đổi. Vui lòng xem lại giá và phạm vi gia hạn.");
+        }
+        Reservation reservation = plan.reservation();
+        LocalDateTime oldCheckOut = reservation.getCheckOut();
+        LocalDateTime newCheckOut = request.getNewCheckOut();
         BigDecimal oldTotal = reservation.getTotalAmount();
-        LocalDateTime oldProtectedUntil =
-                reservation.getInventoryProtectedUntil();
+        LocalDateTime oldProtectedUntil = reservation.getInventoryProtectedUntil();
         reservation.setCheckOut(newCheckOut);
         PricingV2LifecycleService.Projection applied =
                 pricingV2LifecycleService.apply(
@@ -2362,6 +2515,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             reservation.setTotalAmount(
                     reservation.getTotalAmount().add(
                             serviceAdjustment.additionalCharge()));
+        }
+        if (reservation.getTotalAmount().longValueExact() != plan.quote().newTotal()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Giá đã thay đổi. Vui lòng xem lại trước khi xác nhận.");
         }
         reservation.setLastActivityAt(LocalDateTime.now());
         reservationRepository.save(reservation);
@@ -2488,10 +2644,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 reservation, LocalDateTime.now(), false);
         long additionalFee = request.getAdditionalFee();
         long allocatedFee = reservationRoomRepository.findAllByReservationId(reservationId).stream()
-                .map(ReservationRoom::getDeparture).filter(Objects::nonNull).mapToLong(RoomDeparture::getAdditionalFee).sum();
+                .mapToLong(slot -> slot.getDeparture() != null
+                        ? slot.getDeparture().getAdditionalFee() : slot.terms().fee()).sum();
         if (additionalFee < allocatedFee) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Phụ phí của đơn phải đủ phần đã ghi trên các phiếu trả căn: " + allocatedFee + " VND");
+                    "Đã phân bổ " + allocatedFee + " VND cho các căn. Giảm phần phân bổ trên phiếu còn mở trước khi giảm tổng phụ phí.");
         }
         BigDecimal currentAdditionalFee = reservation.getCheckoutAdditionalFee() != null
                 ? reservation.getCheckoutAdditionalFee() : BigDecimal.ZERO;
@@ -2535,18 +2692,34 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Chỉ có thể hoàn tiền khi reservation đang CHECKED_IN");
         }
         ensureNoPendingSettlementPayment(reservationId);
-        applyCheckoutPricing(
-                reservation, LocalDateTime.now(), false);
-        long refundableAmount = Math.max(0L,
-                getNetPaidAmount(reservationId) - reservation.getTotalAmount().longValue());
-        long uncoveredRequiredRefund = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservationId);
+        Long version = reservation.getVersion();
+        applyCheckoutPricing(reservation, LocalDateTime.now(), false);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        boolean bySource = settlements != null && settlements.managed(reservationId);
+        if (bySource && funds.uncovered() == 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy chọn đúng nguồn và người nhận trong Đối soát & trả phòng.");
+        }
+        // Replacing an outside obligation never grants authority over private credit.
+        boolean replaceOnly = funds.uncovered() > 0 && (bySource
+                || reservationRoomRepository.findAllByReservationId(reservationId).size() > 1);
+        long refundableAmount = replaceOnly ? 0L : Math.max(0L, funds.paid() - reservation.getTotalAmount().longValue());
+        long uncoveredRequiredRefund = funds.uncovered();
+        if (request.getExpectedRefundAmount() != null || request.getPaymentRevision() != null
+                || request.getReservationVersion() != null) {
+            if (!Objects.equals(request.getExpectedRefundAmount(), refundableAmount + uncoveredRequiredRefund)
+                    || !Objects.equals(request.getPaymentRevision(), funds.revision())
+                    || request.getReservationVersion() != null && !Objects.equals(request.getReservationVersion(), version)) {
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                        "Số tiền hoàn đã thay đổi. Hãy xem lại đối soát và xác nhận số tiền mới.");
+            }
+        }
         if (uncoveredRequiredRefund > 0L) {
             paymentRefundService.requestRequiredRefundReplacement(
                     reservationId,
                     requireStaffRefundChannel(request.getRefundChannel()),
                     "Tạo lại nghĩa vụ hoàn checkout sau khi refund trước bị hủy",
-                    currentOperator());
+                    currentOperator(), Boolean.TRUE.equals(request.getChannelChangeConfirmed())
+                            && request.getPaymentRevision() != null && request.getReservationVersion() != null);
             uncoveredRequiredRefund = paymentRefundService
                     .getUncoveredRequiredRefundAmount(reservationId);
             if (uncoveredRequiredRefund > 0L) {
@@ -2682,10 +2855,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         ensureCanAccessReservation(currentUser, reservation);
         ProjectedCheckout projected = projectCheckout(reservation, LocalDateTime.now());
         long totalAmount = projected.totalAmount();
-        long paidAmount = getNetPaidAmount(reservationId);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        long paidAmount = funds.paid();
         long remaining = Math.max(0, totalAmount - paidAmount);
-        long refundable = Math.max(0, paidAmount - totalAmount)
-                + paymentRefundService.getUncoveredRequiredRefundAmount(reservationId);
+        long refundable = Math.max(0, paidAmount - totalAmount) + funds.uncovered();
         long lateCheckoutFee = projected.lateCheckoutFee();
         long checkoutAdditionalFee = projected.checkoutAdditionalFee();
         long addOnServiceAmount = projected.addOnServiceAmount();
@@ -2708,7 +2881,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .refundableAmount(refundable)
                 .earlyCheckoutAdjustment(earlyCheckoutAdjustment)
                 .checkoutAdditionalFee(checkoutAdditionalFee)
-                .fullyPaid(remaining <= 0)
+                .refundPending(funds.blocked())
+                .fullyPaid(remaining <= 0 && !funds.blocked())
                 .build();
     }
 
@@ -2720,7 +2894,16 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         Reservation reservation = reservationRepository.findByIdWithDetails(reservationId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         ensureCanAccessReservation(currentUser, reservation);
-        return buildCheckoutReconciliation(reservation, LocalDateTime.now());
+        return buildCheckoutReconciliation(reservation, LocalDateTime.now(), paymentRefundService.checkoutFunds(reservationId));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CheckoutReconciliationResponse reconciliationForAutoClose(Long reservationId) {
+        var reservation = reservationRepository.findByIdWithDetails(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        return buildCheckoutReconciliation(reservation, LocalDateTime.now(),
+                paymentRefundService.checkoutFunds(reservationId));
     }
 
     @Override
@@ -2921,86 +3104,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             reservationRepository.save(reservation);
             return;
         }
-        if (LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
-            var projection = legacyDeparturePricing.project(reservation, now);
-            reservation.setTotalAmount(projection.total());
-            reservation.setEarlyCheckoutAdjustment(projection.early());
-            reservation.setLateCheckoutFee(projection.late());
-            reservationRepository.save(reservation);
-            return;
-        }
-        applyEarlyCheckoutAdjustment(reservation, now);
-        applyLateCheckoutFee(reservation, now);
-    }
-
-    private void applyEarlyCheckoutAdjustment(Reservation reservation, LocalDateTime now) {
-        BigDecimal currentAdjustment = reservation.getEarlyCheckoutAdjustment() != null
-                ? reservation.getEarlyCheckoutAdjustment() : BigDecimal.ZERO;
-
-        // A preview is not the final checkout. If the guest later stays until (or
-        // beyond) the planned checkout, restore the persisted early-checkout
-        // discount before applyLateCheckoutFee calculates any late charge.
-        if (!now.isBefore(reservation.getCheckOut()) || reservation.getActualCheckIn() == null) {
-            if (currentAdjustment.compareTo(BigDecimal.ZERO) > 0) {
-                reservation.setTotalAmount(reservation.getTotalAmount().add(currentAdjustment));
-                reservation.setEarlyCheckoutAdjustment(BigDecimal.ZERO);
-                reservationRepository.save(reservation);
-            }
-            return;
-        }
-
-        long bookedHours = pricingService.billableHours(reservation.getCheckIn(), reservation.getCheckOut());
-        // A reconciliation can be opened in the same clock tick as check-in.
-        // Pricing still has a one-hour minimum, so keep the interval valid instead of rejecting it.
-        LocalDateTime effectiveCheckout = now.isAfter(reservation.getActualCheckIn())
-                ? now
-                : reservation.getActualCheckIn().plusNanos(1);
-        long actualHours = pricingService.billableHours(reservation.getActualCheckIn(), effectiveCheckout);
-
-        BigDecimal actualUsageTotal = reservation.getRoomTypes().stream()
-                .map(item -> {
-                    BigDecimal snapshotBasePrice = pricingService.recoverFirstHourPrice(item.getRoomPrice(), bookedHours);
-                    BigDecimal actualPricePerRoom = pricingService.calculatePricePerRoom(snapshotBasePrice, actualHours);
-                    return actualPricePerRoom.multiply(BigDecimal.valueOf(item.getQuantity()));
-                })
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-        BigDecimal additionalFee = reservation.getCheckoutAdditionalFee() != null
-                ? reservation.getCheckoutAdditionalFee() : BigDecimal.ZERO;
-        // Tổng dự kiến gốc không bao gồm phụ phí do staff nhập. Giữ phụ phí tách biệt
-        // để các lần xem lại final-payment không vô tình trừ mất khoản vừa đối soát.
-        BigDecimal originalBookedTotal = reservation.getTotalAmount()
-                .add(currentAdjustment)
-                .subtract(additionalFee);
-        BigDecimal difference = originalBookedTotal.subtract(actualUsageTotal).max(BigDecimal.ZERO);
-        BigDecimal requiredAdjustment = difference;
-
-        BigDecimal requiredTotal = originalBookedTotal.subtract(requiredAdjustment).add(additionalFee);
-        if (requiredAdjustment.compareTo(currentAdjustment) != 0
-                || requiredTotal.compareTo(reservation.getTotalAmount()) != 0) {
-            reservation.setTotalAmount(requiredTotal);
-            reservation.setEarlyCheckoutAdjustment(requiredAdjustment);
-            reservationRepository.save(reservation);
-        }
-    }
-
-    private void applyLateCheckoutFee(Reservation reservation, LocalDateTime now) {
-        BigDecimal currentFee = reservation.getLateCheckoutFee() != null
-                ? reservation.getLateCheckoutFee() : BigDecimal.ZERO;
-        BigDecimal requiredFee = BigDecimal.ZERO;
-        if (now.isAfter(reservation.getCheckOut())) {
-            long lateMinutes = ChronoUnit.MINUTES.between(reservation.getCheckOut(), now);
-            long lateHours = Math.max(1, (lateMinutes + 59) / 60);
-            int roomCount = reservation.getRoomTypes().stream()
-                    .mapToInt(item -> item.getQuantity() != null ? item.getQuantity() : 0)
-                    .sum();
-            requiredFee = pricingService.calculateLateCheckoutFee(lateHours, roomCount);
-        }
-        if (requiredFee.compareTo(currentFee) > 0) {
-            reservation.setTotalAmount(reservation.getTotalAmount().add(requiredFee.subtract(currentFee)));
-            reservation.setLateCheckoutFee(requiredFee);
-            reservationRepository.save(reservation);
-        }
+        var projection = legacyDeparturePricing.project(reservation, now);
+        reservation.setTotalAmount(projection.total());
+        reservation.setEarlyCheckoutAdjustment(projection.early());
+        reservation.setLateCheckoutFee(projection.late());
+        reservationRepository.save(reservation);
     }
 
     /**
@@ -3047,61 +3155,12 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     PricingAlgorithmVersion.MOTEL_PACKAGE_V2);
         }
 
-        if (reservation.getStatus() == ReservationStatus.CHECKED_IN && LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
+        long guestCharge = LegacyRoomDeparturePricing.guestCharge(reservation).longValueExact();
+        if (reservation.getStatus() == ReservationStatus.CHECKED_IN) {
             var mixed = legacyDeparturePricing.project(reservation, now);
             return new ProjectedCheckout(mixed.total().longValueExact(), mixed.early().longValueExact(), mixed.late().longValueExact(),
                     additionalFee.longValueExact(), addOnServiceAmount.longValueExact(), mixed.planned().longValueExact(),
-                    mixed.actualBase().longValueExact(), List.of(), 0, List.of(), mixed.late().longValueExact(), PricingAlgorithmVersion.LEGACY_V1);
-        }
-        if (reservation.getStatus() == ReservationStatus.CHECKED_IN) {
-            if (!now.isBefore(reservation.getCheckOut()) || reservation.getActualCheckIn() == null) {
-                if (projectedEarly.signum() > 0) {
-                    projectedTotal = projectedTotal.add(projectedEarly);
-                    projectedEarly = BigDecimal.ZERO;
-                }
-            } else {
-                long bookedHours = pricingService.billableHours(
-                        reservation.getCheckIn(), reservation.getCheckOut());
-                LocalDateTime effectiveCheckout = now.isAfter(reservation.getActualCheckIn())
-                        ? now : reservation.getActualCheckIn().plusNanos(1);
-                long actualHours = pricingService.billableHours(
-                        reservation.getActualCheckIn(), effectiveCheckout);
-                BigDecimal actualUsageTotal = reservation.getRoomTypes().stream()
-                        .map(item -> {
-                            BigDecimal snapshotBasePrice = pricingService.recoverFirstHourPrice(
-                                    item.getRoomPrice(), bookedHours);
-                            BigDecimal actualPricePerRoom = pricingService.calculatePricePerRoom(
-                                    snapshotBasePrice, actualHours);
-                            return actualPricePerRoom.multiply(
-                                    BigDecimal.valueOf(item.getQuantity()));
-                        })
-                        .reduce(BigDecimal.ZERO, BigDecimal::add);
-                BigDecimal originalBookedTotal = projectedTotal
-                        .add(projectedEarly)
-                        .subtract(additionalFee)
-                        .subtract(addOnServiceAmount);
-                projectedEarly = originalBookedTotal
-                        .subtract(actualUsageTotal)
-                        .max(BigDecimal.ZERO);
-                projectedTotal = originalBookedTotal
-                        .subtract(projectedEarly)
-                        .add(additionalFee)
-                        .add(addOnServiceAmount);
-            }
-
-            BigDecimal requiredLate = BigDecimal.ZERO;
-            if (now.isAfter(reservation.getCheckOut())) {
-                long lateMinutes = ChronoUnit.MINUTES.between(reservation.getCheckOut(), now);
-                long lateHours = Math.max(1, (lateMinutes + 59) / 60);
-                int roomCount = reservation.getRoomTypes().stream()
-                        .mapToInt(item -> item.getQuantity() != null ? item.getQuantity() : 0)
-                        .sum();
-                requiredLate = pricingService.calculateLateCheckoutFee(lateHours, roomCount);
-            }
-            if (requiredLate.compareTo(projectedLate) > 0) {
-                projectedTotal = projectedTotal.add(requiredLate.subtract(projectedLate));
-                projectedLate = requiredLate;
-            }
+                    mixed.actualBase().longValueExact(), List.of(), guestCharge, List.of(), mixed.late().longValueExact(), PricingAlgorithmVersion.LEGACY_V1);
         }
 
         long actualRoomCharge = Math.max(
@@ -3109,7 +3168,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 projectedTotal.longValue()
                         - projectedLate.longValue()
                         - additionalFee.longValue()
-                        - addOnServiceAmount.longValue());
+                        - addOnServiceAmount.longValue() - guestCharge);
         return new ProjectedCheckout(
                 projectedTotal.longValue(),
                 projectedEarly.longValue(),
@@ -3119,7 +3178,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 actualRoomCharge + projectedEarly.longValue(),
                 actualRoomCharge,
                 List.of(),
-                0L,
+                guestCharge,
                 List.of(),
                 projectedLate.longValue(),
                 PricingAlgorithmVersion.LEGACY_V1);
@@ -3214,13 +3273,12 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
 
     private CheckoutReconciliationResponse buildCheckoutReconciliation(
             Reservation reservation,
-            LocalDateTime now) {
+            LocalDateTime now,
+            PaymentRefundService.CheckoutFunds funds) {
         ProjectedCheckout projected = projectCheckout(reservation, now);
-        long acceptedAmount = getNetPaidAmount(reservation.getId());
-        long reservedRefundAmount = paymentRefundService
-                .getOutstandingReservedRefundAmount(reservation.getId());
-        long uncoveredRefundAmount = paymentRefundService
-                .getUncoveredRequiredRefundAmount(reservation.getId());
+        long acceptedAmount = funds.paid();
+        long reservedRefundAmount = funds.reserved();
+        long uncoveredRefundAmount = funds.uncovered();
         boolean paymentPending = paymentTransactionRepository
                 .existsByReservationIdAndPurposeAndStatus(
                         reservation.getId(), PaymentPurpose.FINAL_PAYMENT, PaymentStatus.PENDING)
@@ -3228,7 +3286,13 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                         reservation.getId(), PaymentPurpose.WALK_IN, PaymentStatus.PENDING);
         long outstandingAmount = Math.max(0L, projected.totalAmount() - acceptedAmount);
         long deltaAmount = acceptedAmount - projected.totalAmount();
+        var scoped = settlements == null ? null : settlements.current(reservation);
+        if (scoped != null) outstandingAmount = scoped.due();
         List<String> blockers = new ArrayList<>();
+        if (scoped != null && scoped.unresolvedTransfer()) {
+            blockers.add("Chưa xác định được nguồn tiền chuyển chung. Hãy đối soát trước khi chốt đơn.");
+        }
+        if (scoped != null && scoped.surplus() > 0) blockers.add("Còn dư theo nguồn " + scoped.surplus() + " VND cần xử lý");
         if (reservation.getStatus() != ReservationStatus.CHECKED_IN) {
             blockers.add("Reservation không ở trạng thái CHECKED_IN");
         }
@@ -3239,24 +3303,32 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
             blockers.add("Còn dịch vụ đang REQUESTED hoặc CONFIRMED");
         }
         if (paymentPending) blockers.add("Còn payment cuối đang PENDING");
-        if (outstandingAmount > 0L) blockers.add("Còn thiếu " + outstandingAmount + " VND");
+        if (!funds.blocked() && outstandingAmount > 0L) blockers.add("Còn thiếu " + outstandingAmount + " VND");
         if (deltaAmount > 0L) blockers.add("Còn thừa " + deltaAmount + " VND cần hoàn");
         if (reservedRefundAmount > 0L) {
-            blockers.add("Còn " + reservedRefundAmount + " VND refund chưa hoàn tất");
+            blockers.add("Còn " + reservedRefundAmount + " VND đang chờ hoàn tiền");
         }
         if (uncoveredRefundAmount > 0L) {
             blockers.add("Còn " + uncoveredRefundAmount + " VND nghĩa vụ hoàn chưa được tạo lại");
         }
         boolean matched = blockers.isEmpty();
+        var review = reservedRefundAmount > 0
+                ? paymentRefundService.checkoutReview(reservation.getId()) : null;
         return CheckoutReconciliationResponse.builder()
+                .outdatedCheckoutRefundId(review == null ? null : review.proposalId())
+                .checkoutPayoutNeedsReview(review != null && review.inProgress())
                 .reservationId(reservation.getId())
                 .reservationCode(reservation.getReservationCode())
                 .calculatedAt(now)
+                .paymentRevision(funds.revision())
+                .reservationVersion(reservation.getVersion())
                 .requiredAmount(projected.totalAmount())
                 .acceptedAmount(acceptedAmount)
                 .reservedRefundAmount(reservedRefundAmount)
                 .uncoveredRefundAmount(uncoveredRefundAmount)
+                .previousRefundChannels(uncoveredRefundAmount > 0 ? paymentRefundService.previousChannels(reservation.getId()) : null)
                 .outstandingAmount(outstandingAmount)
+                .privateSurplus(scoped == null ? 0L : scoped.surplus() - scoped.groupSurplus())
                 .deltaAmount(deltaAmount)
                 .pricingVersion(projected.pricingVersion())
                 .plannedRoomCharge(projected.plannedRoomCharge())
@@ -3271,8 +3343,10 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .checkoutAdditionalFee(projected.checkoutAdditionalFee())
                 .addOnServiceAmount(projected.addOnServiceAmount())
                 .paymentPending(paymentPending)
+                .pendingWholeStayAmount(funds.pendingWholeStayAmount())
+                .qrMismatch(funds.qrMismatch())
                 .roomFolioInProgress(roomFolioInProgress)
-                .refundPending(reservedRefundAmount > 0L || uncoveredRefundAmount > 0L)
+                .refundPending(funds.blocked())
                 .status(matched
                         ? com.hotel.backend.constant.CheckoutReconciliationStatus.MATCHED
                         : com.hotel.backend.constant.CheckoutReconciliationStatus.MISMATCH)

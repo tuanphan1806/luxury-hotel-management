@@ -3,6 +3,7 @@ package com.hotel.backend.service;
 import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.repository.ReservationRoomTypeRepository;
 import com.hotel.backend.repository.RoomDemandPeriod;
+import com.hotel.backend.util.PaymentUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -32,7 +33,7 @@ public class RoomInventoryService {
         LocalDateTime lastEnd = endsByType.values().stream().max(LocalDateTime::compareTo).orElseThrow();
         LocalDateTime overdueAsOf = arrival.toLocalDate().isAfter(now.toLocalDate()) ? null : now;
         var periods = reservationLines.findInventoryPeriods(
-                endsByType.keySet(), excludeReservationId, arrival, lastEnd, now, overdueAsOf);
+                endsByType.keySet(), excludeReservationId, arrival, lastEnd, PaymentUtil.hotelNow(), overdueAsOf);
         Map<Long, Calendar> calendars = new HashMap<>();
         for (RoomDemandPeriod period : periods) {
             LocalDateTime requestedEnd = endsByType.get(period.getRoomTypeId());

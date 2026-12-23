@@ -1,6 +1,7 @@
 package com.hotel.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hotel.backend.entity.PaymentRefund;
 import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentPurpose;
@@ -39,6 +40,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -47,7 +50,6 @@ import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -59,10 +61,15 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.hotel.backend.util.PaymentUtil.HOTEL_ZONE;
+
 @Slf4j(topic = "SEPAY-SERVICE")
 @Service
 @RequiredArgsConstructor
 public class SePayService {
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.context.annotation.Lazy
+    private com.hotel.backend.service.StaySettlementService settlements;
 
     private static final Pattern PAYMENT_CODE = Pattern.compile("(?i)LP[0-9A-Z]{8,38}");
     private static final Pattern REFUND_CODE = Pattern.compile(
@@ -73,7 +80,6 @@ public class SePayService {
             RefundStatus.PROCESSING,
             RefundStatus.READY_FOR_MANUAL_TRANSFER,
             RefundStatus.SUCCEEDED);
-    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private final SePayConfig config;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
@@ -90,6 +96,7 @@ public class SePayService {
     private final SePayEventIdentity eventIdentity;
     private final FinancialJournalService financialJournalService;
     private final RoomFolioCollectionRepository folioCollections;
+    private final PaymentSessionExpiryService expiryService;
 
     public void validateCheckoutConfig() {
         validateQrConfig();
@@ -139,7 +146,7 @@ public class SePayService {
     }
 
     public LocalDateTime newExpiryTime() {
-        return LocalDateTime.now().plusMinutes(config.getPaymentTimeoutMinutes());
+        return LocalDateTime.now(HOTEL_ZONE).plusMinutes(config.getPaymentTimeoutMinutes());
     }
 
     public SePayPaymentInstructions instructionsFor(PaymentTransaction transaction) {
@@ -248,14 +255,52 @@ public class SePayService {
                         String.valueOf(transferAmount))));
     }
 
+    private boolean cancellationDebit(PaymentProviderEvent e) {
+        String code = e.getPaymentCode();
+        if ("in".equalsIgnoreCase(e.getTransferType()) && code == null && e.getRefundAttempt() != null)
+            code = e.getRefundAttempt().split(" ")[0];
+        else if (!"out".equalsIgnoreCase(e.getTransferType())) return false;
+        return hasText(code) && refundRepository.findByRefundCode(code)
+                .filter(r -> r.cancellationAllocation() && !r.requiresCashClaim()).isPresent();
+    }
+
     @Transactional(readOnly = true)
     public List<SePayReviewEventResponse> getReviewQueue() {
         return providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
                         PaymentProvider.SEPAY,
                         PaymentProviderEventStatus.REVIEW_REQUIRED)
                 .stream()
-                .map(SePayReviewEventResponse::from)
+                .map(e -> SePayReviewEventResponse.from(e, cancellationDebit(e)))
                 .toList();
+    }
+
+    public record ReviewPage(List<SePayReviewEventResponse> items, long total, int pages) {}
+
+    @Transactional(readOnly = true)
+    public ReviewPage reviewPage(String term, int page, int size) {
+        if (term.length() > 128 || size < 1 || size > 50 || page < 0 || (long) page * size > Integer.MAX_VALUE) {
+            throw new AppException(ErrorCode.INVALID_REQUEST);
+        }
+        var rows = providerEventRepository.reviewPage(PaymentProvider.SEPAY,
+                PaymentProviderEventStatus.REVIEW_REQUIRED, term.trim(), PageRequest.of(page, size));
+        return new ReviewPage(rows.stream().map(e -> SePayReviewEventResponse.from(e, cancellationDebit(e)))
+                .toList(), rows.getTotalElements(), rows.getTotalPages());
+    }
+
+    public record MatchTarget(String transactionId, String transactionReference, String reservationCode,
+                              Long amount, PaymentStatus status, LocalDateTime createdAt) {}
+
+    // Exact, unique QR reference or internal ID. Matching still requires an explicit choice and PATCH.
+    @Transactional(readOnly = true)
+    public List<MatchTarget> matchTargets(String code) {
+        if (code.isBlank() || code.length() > 128) throw new AppException(ErrorCode.INVALID_REQUEST);
+        return java.util.stream.Stream.of(transactionRepository.findByTxnRef(code.trim()),
+                        transactionRepository.findById(code.trim()))
+                .flatMap(java.util.Optional::stream)
+                .filter(tx -> tx.getProvider() == PaymentProvider.SEPAY)
+                .map(tx -> new MatchTarget(tx.getId(), tx.getTxnRef(), tx.getReservation().getReservationCode(),
+                        tx.getAmount(), tx.getStatus(), tx.getCreatedAt()))
+                .distinct().toList();
     }
 
     @Transactional(readOnly = true)
@@ -264,7 +309,49 @@ public class SePayService {
                 .filter(item -> item.getProvider() == PaymentProvider.SEPAY)
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy sự kiện SePay"));
-        return SePayReviewEventResponse.from(event);
+        return SePayReviewEventResponse.from(event, cancellationDebit(event));
+    }
+
+    public record CheckoutLink(String eventId, String bankReference, String providerEventId,
+                               Instant occurredAtUtc, Long amount, String transactionId, String transactionReference) {}
+
+    @Transactional(readOnly = true)
+    public List<CheckoutLink> checkoutLinks(Long reservationId) {
+        var targets = transactionRepository.findByReservationId(reservationId).stream()
+                .filter(t -> t.getProvider() == PaymentProvider.SEPAY
+                        && t.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                        && (t.getStatus() == PaymentStatus.PENDING || t.getStatus() == PaymentStatus.CANCELLED))
+                .toList();
+        if (targets.isEmpty()) return List.of();
+        return providerEventRepository.findByProviderAndStatusOrderByCreatedAtAsc(
+                        PaymentProvider.SEPAY, PaymentProviderEventStatus.REVIEW_REQUIRED).stream()
+                .filter(e -> !cancellationDebit(e))
+                .flatMap(e -> targets.stream().filter(t -> isCheckoutLink(e, t, reservationId))
+                        .map(t -> new CheckoutLink(e.getId(),
+                                hasText(e.getBankReferenceCode()) ? e.getBankReferenceCode() : e.getProviderReference(),
+                                e.getProviderEventId(), e.getProviderOccurredAtUtc(), e.getAmount(),
+                                t.getId(), t.getTxnRef())))
+                .toList();
+    }
+
+    private boolean isCheckoutLink(PaymentProviderEvent event, PaymentTransaction target, Long reservationId) {
+        return reservationId.equals(target.getReservation().getId())
+                && target.getProvider() == PaymentProvider.SEPAY
+                && target.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                && target.getCreatedAt() != null && target.effectiveExpiryUtc() != null
+                && event.getProvider() == PaymentProvider.SEPAY
+                && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED
+                && event.getPaymentTransaction() == null
+                && "in".equalsIgnoreCase(event.getTransferType())
+                && hasText(event.getMerchantAccountId())
+                && event.getMerchantAccountId().equals(configuredMerchantAccountId())
+                && (!hasText(event.getPaymentCode()) || event.getPaymentCode().equalsIgnoreCase(target.getTxnRef()))
+                && event.getAmount() != null && event.getAmount() > 0
+                && event.getAmount().equals(target.effectiveExpectedAmount())
+                && (target.getStatus() == PaymentStatus.PENDING
+                    ? canAcceptSuccessfulPayment(target, event.getProviderOccurredAtUtc())
+                    : target.getStatus() == PaymentStatus.CANCELLED
+                        && canResumeTimedOutSettlement(target, event.getProviderOccurredAtUtc()));
     }
 
     @Transactional(readOnly = true)
@@ -284,6 +371,8 @@ public class SePayService {
             SePayEventMatchRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ giao dịch tiền vào mới được match với payment");
@@ -296,6 +385,7 @@ public class SePayService {
                     "Review event SePay chỉ được match với payment SePay");
         }
 
+        entityManager.detach(snapshot);
         reservationRepository.findByIdForUpdate(snapshot.getReservation().getId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         PaymentTransaction transaction = transactionRepository
@@ -366,7 +456,21 @@ public class SePayService {
             String eventId,
             ManualPaymentReconciliationRequest request,
             User reviewer) {
+        return applyManualReconciliation(eventId, request, reviewer, null);
+    }
+
+    // Only the exception queue requires a full, same-reservation correction.
+    @Transactional
+    public void linkCheckoutPayment(String eventId, ManualPaymentReconciliationRequest request,
+                                    User reviewer, Long reservationId) {
+        applyManualReconciliation(eventId, request, reviewer, java.util.Objects.requireNonNull(reservationId));
+    }
+
+    private SePayReviewEventResponse applyManualReconciliation(
+            String eventId, ManualPaymentReconciliationRequest request, User reviewer, Long reservationId) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Chỉ giao dịch tiền vào mới được đối soát payment thủ công");
@@ -393,12 +497,10 @@ public class SePayService {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Event SePay chỉ được đối soát với payment SePay");
         }
-        if (!List.of(PaymentStatus.PENDING, PaymentStatus.CANCELLED, PaymentStatus.FAILED)
-                .contains(snapshot.getStatus())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Payment không còn ở trạng thái cho phép khôi phục; không được ghi đè giao dịch đã chốt");
+        if (reservationId != null && !reservationId.equals(snapshot.getReservation().getId())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Giao dịch không thuộc đơn đang đối soát.");
         }
-
+        entityManager.detach(snapshot);
         reservationRepository.findByIdForUpdate(snapshot.getReservation().getId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         PaymentTransaction transaction = transactionRepository
@@ -406,6 +508,16 @@ public class SePayService {
                 .orElseThrow(() -> new AppException(
                         ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy payment cần đối soát"));
 
+        if (!List.of(PaymentStatus.PENDING, PaymentStatus.CANCELLED, PaymentStatus.FAILED)
+                .contains(transaction.getStatus())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Payment không còn ở trạng thái cho phép khôi phục; không được ghi đè giao dịch đã chốt");
+        }
+
+        if (reservationId != null && !isCheckoutLink(event, transaction, reservationId)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Báo có không còn phù hợp với lệnh thu của đơn. Hãy tải lại và đối chiếu chứng từ.");
+        }
         String oldPaymentStatus = transaction.getStatus().name();
         String oldReservationStatus = transaction.getReservation().getStatus().name();
         String correlationId = UUID.randomUUID().toString();
@@ -432,6 +544,10 @@ public class SePayService {
                 "SEPAY",
                 event.getProviderOccurredAt(),
                 "sepay_admin_reconciliation");
+        if (reservationId != null && (event.getStatus() != PaymentProviderEventStatus.PROCESSED
+                || !event.getAmount().equals(transaction.getAcceptedAmount()))) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Không thể ghi nhận đủ khoản này cho đơn. Hãy đối chiếu lại.");
+        }
         event.setReviewNote(event.getReviewNote() + "; outcome=" + outcome);
         providerEventRepository.save(event);
 
@@ -469,6 +585,10 @@ public class SePayService {
             SePayEventIgnoreRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Báo nợ hoàn cọc phải được quản lý đối soát trên đúng phiếu hoàn.");
+        }
         event.setStatus(PaymentProviderEventStatus.IGNORED);
         event.setReviewedBy(reviewerName(reviewer));
         event.setReviewedAtUtc(Instant.now());
@@ -491,6 +611,8 @@ public class SePayService {
             SePayEventRefundRequest request,
             User reviewer) {
         PaymentProviderEvent event = requireReviewEventForUpdate(eventId);
+        if (cancellationDebit(event)) throw new AppException(ErrorCode.INVALID_REQUEST,
+                "Đối chiếu tiền về trên đúng phiếu hoàn.");
         if (!"in".equalsIgnoreCase(value(event.getTransferType()))) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Không được tạo thêm refund từ giao dịch tiền ra chưa khớp");
@@ -626,6 +748,10 @@ public class SePayService {
         String eventId = hasText(providerTransactionId)
                 ? providerTransactionId : "missing-" + payloadHash.substring(0, 24);
         String paymentCode = resolvePaymentCode(extractedCode, content);
+        if ("out".equalsIgnoreCase(transferType)) {
+            var codes = resolveRefundCodes(content);
+            paymentCode = codes.size() == 1 ? codes.iterator().next() : null;
+        }
         String merchantAccountId = eventIdentity.merchantAccountId(accountNumber);
         String dedupKey = eventIdentity.canonicalDedupKey(
                 merchantAccountId,
@@ -640,28 +766,37 @@ public class SePayService {
         Instant providerOccurredAtUtc = eventIdentity.parseProviderOccurredAt(transactionDate);
         PaymentProviderEvent duplicateEvent = findExistingEvent(
                 dedupKey, eventId, durableReference);
+        if (duplicateEvent != null && "out".equalsIgnoreCase(transferType) && hasText(paymentCode)
+                && payloadHash.equals(duplicateEvent.getPayloadHash()) && missingLegacyCode(duplicateEvent)
+                && awaitingLegacyRecovery(duplicateEvent)) {
+            // An old sender may redeliver the only copy of the memo before the
+            // recovery scan. Do not take ownership or shorten a retry deadline.
+            var held = reloadProcessingEvent(duplicateEvent);
+            if (missingLegacyCode(held) && payloadHash.equals(held.getPayloadHash())
+                    && merchantAccountId.equals(held.getMerchantAccountId()) && held.getProviderOccurredAtUtc() != null
+                    && receivedAmount != null && receivedAmount > 0 && receivedAmount.equals(held.getAmount())) {
+                if (needsOriginalDebit(held)) {
+                    held.setRefundAttempt(refundAttempt(transferType,paymentCode,content));
+                    held.setLastError(null);
+                    return applyOutgoingToRefund(held, content, held.getAmount());
+                }
+                if (held.getStatus() == PaymentProviderEventStatus.PROCESSING
+                        || held.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE) {
+                    held.setPaymentCode(paymentCode);
+                    held.setRefundAttempt(refundAttempt(transferType,paymentCode,content));
+                    held.setMessage(receiptMessage(source, transferType, paymentCode, content));
+                    providerEventRepository.save(held);
+                }
+            }
+            String outcome = existingEventOutcome(held);
+            return outcome != null ? outcome : "retry_scheduled";
+        }
         String duplicateOutcome = existingEventOutcome(duplicateEvent);
         if (duplicateOutcome != null) return duplicateOutcome;
 
         PaymentProviderEvent event;
         if (duplicateEvent != null) {
-            // RECEIVED/FAILED_RETRYABLE may be retried. Terminal states and an
-            // in-flight PROCESSING event returned above.
             event = duplicateEvent;
-            event.setPayloadHash(payloadHash);
-            event.setProviderTxnId(providerTransactionId);
-            event.setBankReferenceCode(providerReference);
-            event.setMerchantAccountId(merchantAccountId);
-            event.setDedupKey(dedupKey);
-            event.setTransferType(transferType);
-            event.setAccountNumberMasked(maskAccount(accountNumber));
-            event.setAmount(receivedAmount);
-            event.setPaymentCode(paymentCode);
-            event.setProviderOccurredAt(transactionDate);
-            event.setProviderOccurredAtUtc(providerOccurredAtUtc);
-            if (event.getReceivedAtUtc() == null) {
-                event.setReceivedAtUtc(Instant.now());
-            }
         } else {
             event = PaymentProviderEvent.builder()
                     .provider(PaymentProvider.SEPAY)
@@ -680,7 +815,8 @@ public class SePayService {
                     .providerOccurredAt(transactionDate)
                     .providerOccurredAtUtc(providerOccurredAtUtc)
                     .receivedAtUtc(Instant.now())
-                    .message("Đã nhận sự kiện từ " + source)
+                    .refundAttempt(refundAttempt(transferType,paymentCode,content))
+                    .message(receiptMessage(source, transferType, paymentCode, content))
                     .build();
         }
 
@@ -693,25 +829,65 @@ public class SePayService {
         String racedOutcome = existingEventOutcome(event);
         if (racedOutcome != null) return racedOutcome;
 
-        if (providerOccurredAtUtc == null) {
-            markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
-                    "Timestamp provider không hợp lệ; cần đối soát thủ công", null);
-            return "invalid_provider_time_review_required";
-        }
+        return processClaim(providerEventService.startProcessing(event), payloadHash, content, gateway, source);
+    }
 
+    @Transactional(rollbackFor = Exception.class)
+    public void recoverInterrupted(PaymentProviderEvent snapshot) {
+        processClaim(snapshot, null, null, null, "sepay_recovery");
+    }
+
+    private String processClaim(PaymentProviderEvent event, String payloadHash, String content,
+                                String gateway, String source) {
+        if (event == null) return "processing_in_progress";
+        int attempt = event.getProcessingAttempts();
+        var retry = new RetryOnRollback(event.getId(), attempt);
         try {
-            event = providerEventService.startProcessing(event);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(retry);
+            }
             // ingest/startProcessing commit in REQUIRES_NEW transactions. The
             // surrounding persistence context may still contain an older
             // @Version snapshot (especially on webhook/reconciliation retry).
             // Detach it and lock a fresh managed instance so the terminal event
             // update commits atomically with payment/refund side effects.
             event = reloadProcessingEvent(event);
-
+            if (event.getStatus() != PaymentProviderEventStatus.PROCESSING
+                    || event.getProcessingAttempts() != attempt) {
+                String outcome = existingEventOutcome(event);
+                return outcome != null ? outcome : "retry_scheduled";
+            }
+            // Re-read amounts and identity under the same lock as all financial writes.
+            // Never merge an altered redelivery into a durable receipt.
+            Long receivedAmount = event.getAmount();
+            String transferType = event.getTransferType();
+            String paymentCode = event.getPaymentCode();
+            String transactionDate = event.getProviderOccurredAt();
+            String providerTransactionId = event.getProviderTxnId();
+            String durableReference = event.getProviderReference();
+            if (payloadHash == null || !payloadHash.equals(event.getPayloadHash())) {
+                gateway = null;
+                if (missingLegacyCode(event)) {
+                    // An earlier build persisted no refund code until the outer
+                    // transaction committed. This may already be a manual payout.
+                    event.setLastError(LEGACY_DEBIT);
+                    markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                            "Giao dịch tiền ra cũ thiếu mã hoàn. Cần đối soát với chứng từ gốc trước khi chi tiếp.", null);
+                    return "outgoing_refund_review_required";
+                }
+                content = "out".equalsIgnoreCase(transferType) ? debitMemo(event) : null;
+            }
             if (receivedAmount == null || receivedAmount <= 0L) {
                 markEvent(event, PaymentProviderEventStatus.IGNORED,
                         "Số tiền giao dịch SePay không hợp lệ", null);
                 return "ignored_invalid_amount";
+            }
+            if (event.getProviderOccurredAtUtc() == null || !hasText(event.getMerchantAccountId())
+                    || !event.getMerchantAccountId().equals(configuredMerchantAccountId())
+                    || (event.getProcessingAttempts() != null && event.getProcessingAttempts() > 5)) {
+                markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                        "Cần kiểm tra thời điểm, tài khoản nhận hoặc số lần thử lại của giao dịch", null);
+                return "payment_review_required";
             }
             if ("out".equalsIgnoreCase(value(transferType))) {
                 return applyOutgoingToRefund(event, content, receivedAmount);
@@ -723,6 +899,11 @@ public class SePayService {
             }
             // Lookup theo paymentCode không lọc trạng thái. Giao dịch FAILED/CANCELLED
             // vẫn phải được tìm thấy để ghi nhận tiền đến muộn và tạo yêu cầu hoàn.
+            if (event.getRefundAttempt() != null && cancellationDebit(event)) {
+                markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
+                        "Có báo có liên quan đến lần hoàn cọc. Đối chiếu trước khi xử lý.", null);
+                return "payment_review_required";
+            }
             PaymentTransaction transaction = findPayment(paymentCode, content);
             if (transaction == null || transaction.getProvider() != PaymentProvider.SEPAY) {
                 markEvent(event, PaymentProviderEventStatus.REVIEW_REQUIRED,
@@ -737,6 +918,7 @@ public class SePayService {
                 return "payment_review_required";
             }
 
+            entityManager.detach(transaction);
             reservationRepository.findByIdForUpdate(transaction.getReservation().getId())
                     .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
             transaction = transactionRepository.findByTxnRefForUpdate(transaction.getTxnRef())
@@ -753,8 +935,33 @@ public class SePayService {
                     transactionDate,
                     source);
         } catch (RuntimeException failure) {
-            providerEventService.markRetryable(event.getId(), failure);
+            retry.cause = failure;
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                providerEventService.markRetryable(event.getId(), attempt, failure);
+            }
             throw failure;
+        }
+    }
+
+    // The durable event is in a separate transaction. Wait for the row lock to be
+    // released, including rollbacks raised by listeners or the final database flush.
+    private final class RetryOnRollback implements TransactionSynchronization {
+        private final String eventId;
+        private RuntimeException cause;
+
+        private final int attempt;
+
+        private RetryOnRollback(String eventId, int attempt) {
+            this.attempt = attempt;
+            this.eventId = eventId;
+        }
+
+        @Override
+        public void afterCompletion(int status) {
+            if (status == STATUS_ROLLED_BACK) {
+                providerEventService.markRetryable(eventId, attempt, cause != null ? cause :
+                        new IllegalStateException("Giao dịch ghi nhận sự kiện đã bị hủy khi lưu"));
+            }
         }
     }
 
@@ -806,6 +1013,69 @@ public class SePayService {
                         r.isVoidedByRestoration() ? "Giao dịch tiền ra đến sau khi khôi phục. Cần đối soát khoản " + code : reason,
                         null, null, java.util.Map.of("amount", amount, "refundCode", code),
                         null, "refund-debit-review:" + event.getId()));
+    }
+
+    // Keep paymentCode equal to the bare RF code: the refund pause and correction
+    // checks (including older apps) query it even before the debit is processed.
+    // The initial receipt message lives until markEvent. Persist only the signed
+    // revision, never the bank memo or the recipient's account.
+    private static final String DEBIT_RECEIPT = "SEPAY_DEBIT_V1 ";
+    private static final String LEGACY_DEBIT = "SEPAY_LEGACY_DEBIT_NEEDS_ORIGINAL";
+
+    private boolean missingLegacyCode(PaymentProviderEvent event) {
+        return "out".equalsIgnoreCase(event.getTransferType())
+                && !value(event.getPaymentCode()).startsWith("RF")
+                && !value(event.getMessage()).startsWith(DEBIT_RECEIPT);
+    }
+
+    private boolean awaitingLegacyRecovery(PaymentProviderEvent event) {
+        return needsOriginalDebit(event) || event.getStatus() == PaymentProviderEventStatus.PROCESSING
+                || (event.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE
+                    && event.getNextRetryAtUtc() != null && event.getNextRetryAtUtc().isAfter(Instant.now()));
+    }
+
+    private boolean needsOriginalDebit(PaymentProviderEvent event) {
+        return event != null && event.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED
+                && "out".equalsIgnoreCase(event.getTransferType()) && LEGACY_DEBIT.equals(event.getLastError())
+                && event.getReviewedAtUtc() == null && event.getReviewedBy() == null;
+    }
+
+    // Persist only an unambiguous RF and TK. Do not treat an incoming LP payment as a return.
+    private String refundAttempt(String direction, String paymentCode, String content) {
+        if (!"out".equalsIgnoreCase(direction) &&
+                (!"in".equalsIgnoreCase(direction) || hasText(paymentCode) ||
+                        PAYMENT_CODE.matcher(value(content)).find())) return null;
+        var codes = resolveRefundCodes(content);
+        if (codes.size() != 1) return null;
+        String code = codes.iterator().next();
+        var matcher = Pattern.compile("(?i)(?<![A-Z0-9])" + Pattern.quote(code)
+                + "[^A-Z0-9]*(TK[0-9]{1,19})(?![A-Z0-9])").matcher(value(content));
+        if (!matcher.find()) return "out".equalsIgnoreCase(direction) ? "NO_REVISION" : null;
+        String attempt = code + " " + matcher.group(1).toUpperCase(Locale.ROOT);
+        return matcher.find() ? ("out".equalsIgnoreCase(direction) ? "NO_REVISION" : null) : attempt;
+    }
+
+    private String receiptMessage(String source, String direction, String code, String memo) {
+        if ("out".equalsIgnoreCase(direction) && hasText(code)) {
+            var matcher = Pattern.compile("(?i)(?<![A-Z0-9])" + Pattern.quote(code)
+                    + "[^A-Z0-9]*(TK[0-9]{1,19})(?![A-Z0-9])").matcher(value(memo));
+            if (matcher.find()) {
+                return DEBIT_RECEIPT + code + " " + matcher.group(1).toUpperCase(Locale.ROOT);
+            }
+        }
+        return "out".equalsIgnoreCase(direction) ? DEBIT_RECEIPT + "NO_REVISION" : "Đã nhận sự kiện từ " + source;
+    }
+
+    private String debitMemo(PaymentProviderEvent receipt) {
+        String code = receipt.getPaymentCode();
+        String message = value(receipt.getMessage());
+        String prefix = DEBIT_RECEIPT + code + " ";
+        if (hasText(code) && message.startsWith(prefix) && message.substring(prefix.length()).matches("TK[0-9]{1,19}")) {
+            return message.substring(DEBIT_RECEIPT.length());
+        }
+        // Old receipts without a revision must go through the normal manual
+        // review guard when a recipient was corrected. Never infer the revision.
+        return code;
     }
 
     private LinkedHashSet<String> resolveRefundCodes(String content) {
@@ -876,6 +1146,12 @@ public class SePayService {
             return "additional_transfer_refund_pending";
         }
 
+        // Use the same expiry transition whether the job or the delayed webhook wins the lock.
+        if (transaction.getPurpose() == PaymentPurpose.DEPOSIT
+                && transaction.getStatus() == PaymentStatus.PENDING
+                && transaction.effectiveExpiryUtc() != null && !transaction.hasLiveExpiry()) {
+            expiryService.timeout(transaction.getId());
+        }
         long expected = transaction.getExpectedAmount() != null
                 ? transaction.getExpectedAmount() : transaction.getAmount();
         transaction.setExpectedAmount(expected);
@@ -892,7 +1168,7 @@ public class SePayService {
         transaction.setPaidAtUtc(event.getProviderOccurredAtUtc() != null
                 ? event.getProviderOccurredAtUtc() : Instant.now());
 
-        boolean recoveredOnTime = transaction.getStatus() == PaymentStatus.CANCELLED
+        boolean recoveredOnTime = receivedAmount >= expected && transaction.getStatus() == PaymentStatus.CANCELLED
                 && (transaction.getPurpose() == PaymentPurpose.DEPOSIT ? reservationService.recoverOnTimeDepositPayment(
                 transaction.getReservation().getId(), transaction.getId(),
                 event.getProviderOccurredAtUtc()) : canResumeTimedOutSettlement(transaction, event.getProviderOccurredAtUtc()));
@@ -900,6 +1176,9 @@ public class SePayService {
                 || (!recoveredOnTime && transaction.getStatus() == PaymentStatus.CANCELLED)
                 || (!recoveredOnTime && !canAcceptSuccessfulPayment(
                 transaction, event.getProviderOccurredAtUtc()));
+        if (!latePayment && transaction.getStayTender() != null) {
+            latePayment = !settlements.acceptInstruction(transaction, receivedAmount < expected);
+        }
         if (latePayment || receivedAmount < expected) {
             boolean underpayment = !latePayment && receivedAmount < expected;
             transaction.setStatus(PaymentStatus.SUCCESS);
@@ -946,12 +1225,17 @@ public class SePayService {
                 ? reservationService.getProjectedCheckoutTotal(reservation.getId())
                 : reservation.getTotalAmount().longValue();
         long acceptedCapacity = Math.max(0L, reservationTotal - paidBefore);
-        long acceptedAmount = Math.min(expected, acceptedCapacity);
+        // An advance is authorized only by the original order. A lower bill cannot enlarge
+        // it and a transfer above the QR still goes through the existing excess workflow.
+        long acceptedAmount = transaction.getStayTender() == null
+                ? Math.min(expected, acceptedCapacity + transaction.authorizedAdvance()) : expected;
 
         transaction.setStatus(PaymentStatus.SUCCESS);
         transaction.setAcceptedAmount(acceptedAmount);
         transaction.setRefundRequiredAmount(Math.max(0L, receivedAmount - acceptedAmount));
-        transaction.setMessage("SePay đã xác nhận tiền vào tài khoản khách sạn");
+        transaction.setMessage(Boolean.FALSE.equals(transaction.wholeStayQrMatched())
+                ? "Đã nhận tiền nhưng chưa khớp lệnh QR. Hãy kiểm tra khoản chênh lệch."
+                : "SePay đã xác nhận tiền vào tài khoản khách sạn");
         transactionRepository.save(transaction);
         financialJournalService.postSePayPayment(event, transaction);
         if (transaction.getPurpose() == PaymentPurpose.DEPOSIT) {
@@ -1054,7 +1338,7 @@ public class SePayService {
         }
         providerEventRepository.save(event);
         if (status == PaymentProviderEventStatus.REVIEW_REQUIRED) {
-            financialJournalService.postUnmatchedProviderMovement(event);
+            if (!needsOriginalDebit(event)) financialJournalService.postUnmatchedProviderMovement(event);
             Map<String, Object> detail = new LinkedHashMap<>();
             detail.put("providerEventId", event.getProviderEventId());
             detail.put("transferType", event.getTransferType());
@@ -1193,9 +1477,20 @@ public class SePayService {
         Long reservationId = transaction.getReservation().getId();
         Long openFolio = folioCollections.findByReservationIdAndClosedAtIsNull(reservationId)
                 .map(com.hotel.backend.entity.RoomFolioCollection::getId).orElse(null);
-        return java.util.Objects.equals(openFolio, transaction.getRoomFolioCollectionId())
-                && !transactionRepository.hasOtherSettlementSince(reservationId, PaymentPurpose.FINAL_PAYMENT,
+        if (!java.util.Objects.equals(openFolio, transaction.getRoomFolioCollectionId())) return false;
+        var tender = transaction.getStayTender();
+        if (tender == null || tender.slotId() == null) {
+            return !transactionRepository.hasOtherSettlementSince(reservationId, PaymentPurpose.FINAL_PAYMENT,
                     transaction.getId(), transaction.getCreatedAt());
+        }
+        // Only another explicitly scoped room is independent. A whole-stay receipt or
+        // new attempt for this room supersedes the QR. acceptInstruction rechecks holds.
+        return transactionRepository.findByReservationId(reservationId).stream()
+                .filter(other -> other.getPurpose() == PaymentPurpose.FINAL_PAYMENT
+                        && !transaction.getId().equals(other.getId())
+                        && (other.getCreatedAt() == null || !other.getCreatedAt().isBefore(transaction.getCreatedAt())))
+                .noneMatch(other -> other.getStayTender() == null || other.getStayTender().slotId() == null
+                        || tender.slotId().equals(other.getStayTender().slotId()));
     }
 
     private boolean canAcceptSuccessfulPayment(

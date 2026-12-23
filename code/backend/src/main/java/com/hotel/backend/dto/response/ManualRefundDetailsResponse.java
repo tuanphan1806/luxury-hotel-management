@@ -14,7 +14,22 @@ public class ManualRefundDetailsResponse {
     public record CorrectionEmail(long noticeId, AuditNotificationStatus status, String deliveryStatus, Instant sentAt,
             Instant nextAttemptAt, Instant resendAvailableAt, boolean canResendNow, boolean acceptanceUncertain) {}
 
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private CancellationReceipt cancellationReceipt;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean earlierTransferOnly;
     private String refundId;
+    private String transactionId;
+    private Instant validUntil;
+    private boolean verificationRequired;
+    private String verifiedReceiver;
+    private String verifiedReceiverKey;
+    private String receiptPayer;
+    private String receiptPayerKey;
+    private boolean collectedByProxy;
+    private String mandate;
+    private boolean otherScreen;
+    private boolean mayReportUnknown;
     private Long refundVersion;
     private Long reservationId;
     private String reservationCode;
@@ -57,5 +72,9 @@ public class ManualRefundDetailsResponse {
     private String confirmedBy;
     private String fallbackReason;
     private String completionMethod;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private BankDebitReview debitReview;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long debitRevision;
     private String bankReferenceCode;
 }

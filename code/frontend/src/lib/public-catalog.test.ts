@@ -35,6 +35,25 @@ describe("public catalog cache", () => {
     expect(third).toEqual(first);
   });
 
+  it("exposes only a fresh, completed public room read without extending its lifetime", async () => {
+    vi.useFakeTimers();
+    const rooms = [{ id: 1, typeName: "Standard" }];
+    const fetchMock = vi.fn().mockImplementation(async () => Response.json({ data: rooms }));
+    vi.stubGlobal("fetch", fetchMock);
+    const catalog = await import("./public-catalog");
+    const pending = catalog.getPublicRoomTypes();
+    expect(catalog.cachedPublicRoomTypes()).toBeNull();
+    await pending;
+    vi.advanceTimersByTime(29_999);
+    expect(catalog.cachedPublicRoomTypes()).toEqual(rooms);
+    vi.advanceTimersByTime(1);
+    expect(catalog.cachedPublicRoomTypes()).toBeNull();
+    await catalog.getPublicRoomTypes();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    catalog.invalidatePublicRoomTypes();
+    expect(catalog.cachedPublicRoomTypes()).toBeNull();
+  });
+
   it("does not cache an upstream error", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 400 });
     vi.stubGlobal("fetch", fetchMock);

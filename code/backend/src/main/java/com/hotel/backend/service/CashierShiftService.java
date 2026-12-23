@@ -1,5 +1,6 @@
 package com.hotel.backend.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.hotel.backend.constant.CashMovementDirection;
 import com.hotel.backend.constant.CashMovementSourceType;
 import com.hotel.backend.constant.CashMovementType;
@@ -43,6 +44,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -103,8 +106,13 @@ public class CashierShiftService {
     @Transactional
     public CashierShiftResponse open(OpenCashierShiftRequest request, User currentUser) {
         User actor = requireOperator(currentUser);
+        lockAdminDrawerOwner(actor);
         if (shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES).isPresent()) {
             throw new AppException(ErrorCode.CASHIER_SHIFT_ALREADY_OPEN);
+        }
+        if (actor.getType() == UserType.ADMIN && shiftRepository.reservedForHandover(actor.getId(), null, actor.getUsername(), "") > 0) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Bạn đang xử lý hoàn tiền mặt ngoài ca. Hãy đối chiếu và hoàn tất giao tiền trước khi mở ca quỹ.");
         }
 
         Instant now = clock.instant();
@@ -225,18 +233,16 @@ public class CashierShiftService {
             movementRepository.summarizeByCashierShiftIds(shiftIds)
                     .forEach(summary -> summaries.put(summary.getShiftId(), summary));
         }
+        Set<Long> counted = verifiedCounts(shifts.getContent());
         return shifts.map(shift -> {
             CashMovementRepository.CashShiftMovementSummary summary = summaries.get(shift.getId());
             BigDecimal currentExpected = summary != null
                     ? nullSafeMoney(summary.getExpectedCash())
                     : BigDecimal.ZERO;
-            long movementCount = summary != null && summary.getMovementCount() != null
-                    ? summary.getMovementCount()
-                    : 0L;
             BigDecimal expected = ACTIVE_STATUSES.contains(shift.getStatus())
                     ? currentExpected
                     : shift.getExpectedCashAmount();
-            return toResponse(shift, false, expected, movementCount);
+            return toResponse(shift, false, expected, summary, counted.contains(shift.getId()));
         });
     }
 
@@ -341,20 +347,23 @@ public class CashierShiftService {
 
     /** System fallback for an employee who forgot to check out. */
     @Transactional
-    public CashierShiftResponse closeForWorkSessionAutomatically(
+    public boolean closeForWorkSessionAutomatically(
             WorkShiftSession session) {
         CashierShift shift = shiftRepository
                 .findByWorkShiftSessionIdForUpdate(session.getId())
                 .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
         if (shift.getStatus() == CashierShiftStatus.CLOSED) {
-            return toResponse(shift, true);
+            return true;
         }
         ensureOpen(shift);
-        return closeLocked(
+        // Defer this one drawer without rolling back the rest of the scheduler batch.
+        if (hasCashHandover(shift)) return false;
+        closeLocked(
                 shift,
                 null,
                 "Hệ thống tự động đóng vì nhân viên chưa checkout sau thời gian ân hạn",
                 "WORK_SCHEDULE_AUTO_CHECKOUT");
+        return true;
     }
 
     private CashierShiftResponse closeLocked(
@@ -363,14 +372,17 @@ public class CashierShiftService {
             String closeNote,
             String trackingMode) {
 
+        if (hasCashHandover(shift)) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Còn khoản hoàn tiền mặt đã nhận xử lý. Hãy đối chiếu và hoàn tất giao tiền trước khi đóng ca.");
+        }
         BigDecimal expected = expectedCash(shift.getId());
 
         Instant now = clock.instant();
         shift.setExpectedCashAmount(expected);
-        // Compatibility columns remain populated, but operators no longer
-        // re-enter a total already derived from completed transactions.
-        shift.setCountedCashAmount(expected);
-        shift.setVarianceAmount(BigDecimal.ZERO);
+        // Closing the ledger has no physical count, including when its balance is zero.
+        shift.setCountedCashAmount(null);
+        shift.setVarianceAmount(null);
         shift.setClosedBy(actor);
         shift.setClosedByName(actor != null ? displayName(actor) : "Hệ thống");
         shift.setClosedByRole(actor != null ? actor.getType().name() : "SYSTEM");
@@ -402,6 +414,12 @@ public class CashierShiftService {
     /** Records a successful CASH payment in the caller's transaction. */
     @Transactional
     public void recordCashPayment(PaymentTransaction payment, User currentUser) {
+        recordCashPayment(payment, currentUser, null);
+    }
+
+    // A zero identifies an administrator confirming outside a shift. Older clients omit the field.
+    @Transactional
+    public void recordCashPayment(PaymentTransaction payment, User currentUser, String expectedShift) {
         if (payment == null || payment.getProvider() != PaymentProvider.CASH) return;
         User actor = requireOperator(currentUser);
         BigDecimal amount = BigDecimal.valueOf(
@@ -412,6 +430,9 @@ public class CashierShiftService {
                 .findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
                 .filter(activeShift -> activeShift.getStatus() == CashierShiftStatus.OPEN)
                 .orElse(null);
+        if (expectedShift != null && !expectedShift.equals(shift == null ? "0" : shift.getId().toString())) {
+            throw new AppException(ErrorCode.CASHIER_SHIFT_CHANGED);
+        }
         // STAFF physically operates a cashier drawer, so an open shift remains
         // mandatory. ADMIN can resolve a reservation without opening a front-desk
         // shift; the caller still persists the payment, financial journal and
@@ -444,11 +465,100 @@ public class CashierShiftService {
     }
 
     @Transactional
-    public void requireCashRefundDrawer(User currentUser) {
+    public Long requireCashRefundDrawer(User currentUser) {
+        CashierShift shift = refundDrawer(requireOperator(currentUser));
+        return shift == null ? null : shift.getId();
+    }
+
+    // Staff handovers require a real drawer. Lock it before summing
+    // both posted movements and live claims. A claim is its own reservation.
+    @Transactional
+    public Long requireFundedDrawer(User actor, PaymentRefund refund) {
+        var position = cashPosition(actor, refund, refund.getCashSource());
+        if (position.choose()) throw new AppException(ErrorCode.INVALID_REQUEST, "Chọn nguồn thực chi.");
+        if (position.available() != null && position.available() < refund.getAmount())
+            throw new AppException(ErrorCode.INVALID_REQUEST, shortage(refund.getAmount(), position.available()));
+        return position.drawer();
+    }
+
+    record Position(Long drawer, Long available, boolean choose) {}
+
+    Position cashPosition(User actor, PaymentRefund refund, String requested) {
+        actor = requireOperator(actor);
+        if ("OFF_SHIFT".equals(requested)) {
+            if (actor.getType() != UserType.ADMIN) throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
+            return new Position(null, null, false);
+        }
+        CashierShift drawer = refundDrawer(actor);
+        if (actor.getType() == UserType.ADMIN) {
+            if (drawer == null && requested != null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+            return new Position(drawer == null ? null : drawer.getId(), null, drawer != null && requested == null);
+        }
+        if (drawer == null) throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED,
+                "Hãy mở ca có quỹ tiền mặt trước khi giao tiền.");
+        if (refund.getPayoutStartedAt() != null && (!drawer.getId().equals(refund.getCashClaimShiftId())
+                || !actor.getId().equals(refund.getCashClaimUserId()))) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Ca hoặc người giao tiền đã thay đổi.");
+        }
+        return new Position(drawer.getId(), available(drawer,
+                refund.getPayoutStartedAt() == null ? "" : refund.getId()).longValueExact(), false);
+    }
+
+    private BigDecimal available(CashierShift drawer, String ownClaim) {
+        var owner = drawer.getOpenedBy();
+        long held = shiftRepository.reservedForHandover(owner.getId(), drawer.getId(), owner.getUsername(), ownClaim);
+        return expectedCash(drawer.getId()).subtract(BigDecimal.valueOf(held));
+    }
+
+    static String shortage(long amount, long available) {
+        var vnd = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("vi-VN"));
+        return "Cần hoàn " + vnd.format(amount) + " ₫. Quỹ ca hiện có " + vnd.format(available)
+                + " ₫, còn thiếu " + vnd.format(amount - available) + " ₫. Vui lòng liên hệ quản lý.";
+    }
+
+    private void requireAvailable(CashierShift drawer, BigDecimal amount, String ownClaim, String action) {
+        var available = available(drawer, ownClaim);
+        if (amount.compareTo(available) <= 0) return;
+        var vnd = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("vi-VN"));
+        throw new AppException(ErrorCode.INVALID_REQUEST, action + " " + vnd.format(amount)
+                + " ₫. Quỹ hiện có " + vnd.format(available) + " ₫, còn thiếu "
+                + vnd.format(amount.subtract(available)) + " ₫. Vui lòng bổ sung quỹ trước khi giao tiền.");
+    }
+
+    private boolean hasCashHandover(CashierShift shift) {
+        return shiftRepository.reservedForHandover(shift.getOpenedBy().getId(), shift.getId(),
+                shift.getOpenedBy().getUsername(), "") > 0;
+    }
+
+    void lockHandoverDrawer(PaymentRefund refund) {
+        var shift = shiftRepository.findByIdForUpdate(refund.getCashClaimShiftId())
+                .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
+        ensureOpen(shift);
+        if (!shift.getOpenedBy().getId().equals(refund.getCashClaimUserId())
+                || !"STAFF".equals(shift.getOpenedByRole()))
+            throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
+    }
+
+    private void lockAdminDrawerOwner(User actor) {
+        if (actor.getType() == UserType.ADMIN) lockCashOperator(actor);
+    }
+
+    User lockCashOperator(User currentUser) {
         User actor = requireOperator(currentUser);
-        if (actor.getType() != UserType.ADMIN && shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
-                .filter(s -> s.getStatus() == CashierShiftStatus.OPEN).isEmpty())
+        return shiftRepository.lockDrawerOwner(actor.getId())
+                .filter(u -> u.getStatus() == com.hotel.backend.constant.UserStatus.ACTIVE && u.getType() == actor.getType())
+                .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN,
+                        "Tài khoản hoặc quyền xử lý đã thay đổi. Hãy đăng nhập lại."));
+    }
+
+    private CashierShift refundDrawer(User actor) {
+        CashierShift shift = shiftRepository.findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES).orElse(null);
+        // ADMIN may continue without a drawer only when there is no active shift.
+        if (shift == null && actor.getType() == UserType.ADMIN) return null;
+        if (shift == null || shift.getStatus() != CashierShiftStatus.OPEN) {
             throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+        }
+        return shift;
     }
 
     /** Records a completed counter CASH refund in the caller's transaction. */
@@ -462,17 +572,13 @@ public class CashierShiftService {
                 refund.getActualRefundAmount() != null
                         ? refund.getActualRefundAmount()
                         : refund.getAmount());
-        CashierShift shift = shiftRepository
-                .findActiveByUserIdForUpdate(actor.getId(), ACTIVE_STATUSES)
-                .filter(activeShift -> activeShift.getStatus() == CashierShiftStatus.OPEN)
-                .orElse(null);
-        // STAFF must work inside a cashier shift. ADMIN may resolve an
-        // exceptional refund without opening a front-desk shift; the refund
-        // remains part of the canonical financial report.
-        if (shift == null) {
-            if (actor.getType() == UserType.ADMIN) return;
-            throw new AppException(ErrorCode.CASHIER_SHIFT_REQUIRED);
+        CashierShift shift = actor.getType() == UserType.ADMIN && "OFF_SHIFT".equals(refund.getCashSource())
+                ? null : refundDrawer(actor);
+        if (refund.getPayoutStartedAt() == null || !actor.getId().equals(refund.getCashClaimUserId())
+                || !java.util.Objects.equals(shift == null ? null : shift.getId(), refund.getCashClaimShiftId())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Người phụ trách hoặc ca thu ngân đã thay đổi.");
         }
+        if (shift == null) return;
         CashMovement existing = movementRepository
                 .findBySourceTypeAndSourceIdAndMovementType(
                         CashMovementSourceType.PAYMENT_REFUND,
@@ -506,14 +612,35 @@ public class CashierShiftService {
         User actor = requireOperator(currentUser);
         CashierShift shift = shiftRepository.findByIdForUpdate(shiftId)
                 .orElseThrow(() -> new AppException(ErrorCode.CASHIER_SHIFT_NOT_FOUND));
-        ensureOwner(actor, shift);
-        ensureOpen(shift);
+        boolean funding = direction == CashMovementDirection.IN;
         String sourceId = shiftId + ":" + idempotencyKey.trim();
+        String reason = request.getReason().trim();
+        if (funding) {
+            // This action documents a physical transfer from the external safe,
+            // never from another tracked drawer. Receipt identity survives retries.
+            if (actor.getType() != UserType.ADMIN) throw new AppException(ErrorCode.CASHIER_SHIFT_FORBIDDEN);
+            if (!request.isExternalHandoverConfirmed() || !hasText(request.getFundingReference())
+                    || reason.length() < 5 || reason.length() > 300)
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Đối chiếu chứng từ cấp quỹ và ghi lý do bàn giao.");
+            String ref = request.getFundingReference().trim().toUpperCase(java.util.Locale.ROOT);
+            sourceId = "safe:" + ref;
+            reason = "Két ngoài quầy · " + ref + " · nhận #" + shift.getOpenedBy().getId() + " · " + reason;
+        } else {
+            ensureOwner(actor, shift);
+        }
+        ensureOpen(shift);
         CashMovement existing = movementRepository
                 .findBySourceTypeAndSourceIdAndMovementType(
                         CashMovementSourceType.MANUAL, sourceId, type)
                 .orElse(null);
-        if (existing != null) return toResponse(existing);
+        if (existing != null) {
+            if (!existing.getCashierShift().getId().equals(shiftId)
+                    || !actor.getId().equals(existing.getCreatedBy().getId())
+                    || existing.getAmount().compareTo(request.getAmount()) != 0 || !reason.equals(existing.getReason()))
+                throw new AppException(ErrorCode.DUPLICATE_RESOURCE, "Chứng từ đã ghi cho giao dịch khác.");
+            return toResponse(existing);
+        }
+        if (!funding) requireAvailable(shift, request.getAmount(), "", "Cần chi");
 
         CashMovement movement = appendMovement(
                 shift,
@@ -526,7 +653,7 @@ public class CashierShiftService {
                 null,
                 null,
                 actor,
-                request.getReason().trim());
+                reason);
         auditMovement(actor, movement, direction == CashMovementDirection.IN
                 ? "Thu tiền khác" : "Chi tiền khác");
         return toResponse(movement);
@@ -640,22 +767,53 @@ public class CashierShiftService {
         return value == null ? BigDecimal.ZERO : value;
     }
 
+    // Older automatic closes copied the ledger into the count fields. A legacy
+    // physical count (even zero) has its own evidence in the close audit.
+    private Set<Long> verifiedCounts(List<CashierShift> shifts) {
+        Map<String, CashierShift> candidates = new HashMap<>();
+        for (CashierShift shift : shifts) {
+            if (shift.getStatus() == CashierShiftStatus.CLOSED
+                    && shift.getCountedCashAmount() != null && shift.getVarianceAmount() != null) {
+                candidates.put(shift.getId().toString(), shift);
+            }
+        }
+        if (candidates.isEmpty()) return Set.of();
+        Set<Long> counted = new HashSet<>();
+        for (var entry : shiftRepository.findCloseEvidence(candidates.keySet())) {
+            CashierShift shift = candidates.get(entry.getTargetId());
+            JsonNode detail = entry.getDetailJson();
+            if (shift != null && detail != null
+                    && matches(detail.path("expectedCashAmount"), shift.getExpectedCashAmount())
+                    && matches(detail.path("countedCashAmount"), shift.getCountedCashAmount())
+                    && matches(detail.path("varianceAmount"), shift.getVarianceAmount())) {
+                counted.add(shift.getId());
+            }
+        }
+        return counted;
+    }
+
+    private static boolean matches(JsonNode field, BigDecimal amount) {
+        return field.isNumber() && amount != null && field.decimalValue().compareTo(amount) == 0;
+    }
+
     private CashierShiftResponse toResponse(CashierShift shift, boolean includeMovements) {
-        return toResponse(shift, includeMovements, null, null);
+        return toResponse(shift, includeMovements, null);
     }
 
     private CashierShiftResponse toResponse(
             CashierShift shift,
             boolean includeMovements,
             BigDecimal expectedOverride) {
-        return toResponse(shift, includeMovements, expectedOverride, null);
+        return toResponse(shift, includeMovements, expectedOverride, null,
+                verifiedCounts(List.of(shift)).contains(shift.getId()));
     }
 
     private CashierShiftResponse toResponse(
             CashierShift shift,
             boolean includeMovements,
             BigDecimal expectedOverride,
-            Long movementCountOverride) {
+            CashMovementRepository.CashShiftMovementSummary summary,
+            boolean counted) {
         List<CashMovementResponse> movements = includeMovements
                 ? movementRepository.findAllByCashierShiftIdOrderByOccurredAtUtcAscIdAsc(shift.getId())
                         .stream().map(this::toResponse).toList()
@@ -666,20 +824,22 @@ public class CashierShiftService {
                     || shift.getStatus() == CashierShiftStatus.CLOSING
                     ? expectedCash(shift.getId())
                     : shift.getExpectedCashAmount();
-        BigDecimal cashIncome = movements.stream()
+        // History has a single aggregate query per page. It intentionally
+        // omits movement details, while reporting the same money as GET by ID.
+        BigDecimal cashIncome = summary != null ? nullSafeMoney(summary.getCashIncome()) : movements.stream()
                 .filter(movement ->
                         movement.movementType() == CashMovementType.CASH_PAYMENT
                                 && movement.direction() == CashMovementDirection.IN)
                 .map(CashMovementResponse::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal cashRefund = movements.stream()
+        BigDecimal cashRefund = summary != null ? nullSafeMoney(summary.getCashRefund()) : movements.stream()
                 .filter(movement ->
                         movement.movementType() == CashMovementType.CASH_REFUND
                                 && movement.direction() == CashMovementDirection.OUT)
                 .map(CashMovementResponse::amount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal transferIncome = BigDecimal.ZERO;
-        BigDecimal transferRefund = BigDecimal.ZERO;
+        BigDecimal transferIncome = summary != null ? nullSafeMoney(summary.getTransferIncome()) : BigDecimal.ZERO;
+        BigDecimal transferRefund = summary != null ? nullSafeMoney(summary.getTransferRefund()) : BigDecimal.ZERO;
         Instant reportingTo = shift.getClosedAtUtc() != null
                 ? shift.getClosedAtUtc()
                 : clock.instant();
@@ -715,15 +875,13 @@ public class CashierShiftService {
                 shift.getClosedAtUtc(),
                 shift.getOpeningCashAmount(),
                 expected,
-                shift.getCountedCashAmount(),
-                shift.getVarianceAmount(),
+                counted ? shift.getCountedCashAmount() : null,
+                counted ? shift.getVarianceAmount() : null,
                 shift.getNote(),
                 shift.getCloseNote(),
                 includeMovements
                         ? movements.size()
-                        : movementCountOverride != null
-                            ? movementCountOverride
-                            : movementRepository.countByCashierShiftId(shift.getId()),
+                        : summary != null && summary.getMovementCount() != null ? summary.getMovementCount() : 0L,
                 movements,
                 cashIncome,
                 transferIncome,

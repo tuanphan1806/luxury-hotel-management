@@ -1235,16 +1235,60 @@ html.hotel-reduce-motion *::after {
   }
 }
 
+/* Stack invoice details on small screens. Printing keeps the original table. */
+@media screen and (max-width: 639px) {
+  .invoice-print-root :is(table, tbody, tr, td) {
+    display: block;
+    width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .invoice-print-root thead { display: none; }
+  .invoice-print-root tr { padding: 0.625rem 0.75rem; }
+  .invoice-print-root td { padding: 0.25rem 0; }
+  .invoice-print-root td[data-label] {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    text-align: right;
+    flex-wrap: wrap;
+  }
+  .invoice-print-root td[data-label]::before {
+    content: attr(data-label);
+    font-weight: 400;
+    color: #536373;
+    text-align: left;
+  }
+}
+
 @media print {
   @page { size: A4 portrait; margin: 10mm; }
   html,
   body { overflow: visible !important; background: #fff !important; }
   body * { visibility: hidden !important; }
-  .invoice-modal-backdrop {
+  /* The invoice is a body portal. Invisible dashboard siblings still take up
+     paper. Remove only those siblings while an invoice is being printed. */
+  body:has(> .invoice-modal-backdrop) > :not(.invoice-modal-backdrop) {
+    display: none !important;
+  }
+  body:has(> .invoice-modal-backdrop),
+  .invoice-modal-backdrop,
+  .invoice-modal-backdrop > [role="dialog"],
+  .invoice-modal-backdrop .invoice-print-root {
     position: static !important;
     display: block !important;
+    animation: none !important;
+    transform: none !important;
     overflow: visible !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
     padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
     background: #fff !important;
   }
   .invoice-print-root,
@@ -1253,7 +1297,6 @@ html.hotel-reduce-motion *::after {
   .payment-receipt-print-root *,
   .finance-report-print-root,
   .finance-report-print-root * { visibility: visible !important; }
-  .invoice-print-root,
   .payment-receipt-print-root,
   .finance-report-print-root {
     position: absolute !important;
@@ -1268,8 +1311,24 @@ html.hotel-reduce-motion *::after {
   .invoice-no-print,
   .payment-receipt-no-print,
   .finance-report-no-print { display: none !important; }
+  .invoice-print-root > article { padding: 6px !important; }
+  .invoice-print-root > article > * { margin-block: 10px !important; }
+  .invoice-print-root :is(header, footer, section, td, th) { padding-block: 6px !important; }
   .invoice-print-root table { break-inside: auto; }
-  .invoice-print-root tr { break-inside: avoid; }
+  .invoice-print-root thead { display: table-header-group; }
+  .invoice-print-root :is(tr, footer, .invoice-payment, .invoice-settlement > div:last-child) {
+    break-inside: avoid;
+  }
+  .invoice-print-root :is(h2, h3) { break-after: avoid; }
+  /* Let long payment histories use the page width. Keep totals with the closing note. */
+  .invoice-settlement:has(.invoice-payment:nth-child(7)) { display: block; }
+  .invoice-settlement > div:last-child { break-after: avoid; }
+  .invoice-settlement:has(.invoice-payment:nth-child(7)) > div:last-child {
+    margin: 12px 0 0 auto;
+    max-width: 100mm;
+  }
+  .invoice-print-root .overflow-hidden:has(> table) { overflow: visible !important; }
+  .invoice-print-root :is(td, th) { overflow-wrap: anywhere; }
   .finance-report-print-root {
     padding: 0 !important;
     color: #0F2A43 !important;

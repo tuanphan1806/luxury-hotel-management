@@ -128,14 +128,11 @@ public class CheckoutReconciliationRequestService {
             // auto-resolution listener existed, or for a transient listener
             // failure. This only closes requests whose canonical calculation
             // is already MATCHED; it never mutates money or reservation state.
-            Set<Long> reservationIds = new LinkedHashSet<>();
-            requestRepository.findByStatusOrderByCreatedAtUtcAsc(
-                            CheckoutReconciliationRequestStatus.PENDING,
-                            PageRequest.of(0, 100))
-                    .forEach(item -> reservationIds.add(item.getReservation().getId()));
+            Set<Long> reservationIds = new LinkedHashSet<>(
+                    requestRepository.findPendingReservationIds(PageRequest.of(0, 100)));
             reservationIds.forEach(reservationId ->
                     resolvePendingAutomaticallyInternal(
-                            reservationId, "ADMIN_EXCEPTION_QUEUE_REFRESH", admin));
+                            reservationId, "ADMIN_EXCEPTION_QUEUE_REFRESH"));
         }
         if (status == null) {
             return requestRepository.findAll(pageable).map(responseMapper::toResponse);
@@ -213,14 +210,14 @@ public class CheckoutReconciliationRequestService {
                     ErrorCode.INVALID_REQUEST,
                     "Không được sửa số tiền trong hàng đợi ngoại lệ; hãy sửa phụ phí tại màn hình reservation");
             case LINK_EXISTING_PAYMENT -> applyPaymentLink(
-                    resolution, admin, correctionDetail);
+                    reservation.getId(), resolution, admin, correctionDetail);
         }
 
         CheckoutReconciliationResponse after = reservationService
                 .getCheckoutReconciliation(reservation.getId(), admin);
         if (after.getStatus() != CheckoutReconciliationStatus.MATCHED) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Điều chỉnh chưa làm đối soát khớp; yêu cầu vẫn phải giữ PENDING");
+                    "Khoản này chưa giải quyết hết sai lệch. Yêu cầu vẫn chờ đối soát.");
         }
         correctionDetail.set("reconciliationAfter", objectMapper.valueToTree(after));
         entity.setCorrectionType(correctionType);
@@ -257,26 +254,19 @@ public class CheckoutReconciliationRequestService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int resolvePendingAutomatically(Long reservationId, String source) {
-        return resolvePendingAutomaticallyInternal(reservationId, source, null);
+        return resolvePendingAutomaticallyInternal(reservationId, source);
     }
 
     private int resolvePendingAutomaticallyInternal(
             Long reservationId,
-            String source,
-            User fallbackUser) {
+            String source) {
         List<CheckoutReconciliationRequest> pending = requestRepository
                 .findPendingByReservationIdForUpdate(reservationId);
         if (pending.isEmpty()) return 0;
 
-        User accessUser = pending.stream()
-                .map(CheckoutReconciliationRequest::getRequestedBy)
-                .filter(java.util.Objects::nonNull)
-                .findFirst()
-                .orElse(fallbackUser);
-        if (accessUser == null) return 0;
-
-        CheckoutReconciliationResponse current = reservationService
-                .getCheckoutReconciliation(reservationId, accessUser);
+        // The requester's recorded identity is historical evidence. The system
+        // rechecks the booking even after a role change or account deactivation.
+        CheckoutReconciliationResponse current = reservationService.reconciliationForAutoClose(reservationId);
         if (current.getStatus() != CheckoutReconciliationStatus.MATCHED) return 0;
 
         Reservation reservation = pending.get(0).getReservation();
@@ -310,7 +300,7 @@ public class CheckoutReconciliationRequestService {
             entity.setResolvedAtUtc(resolvedAt);
             requestRepository.save(entity);
 
-            auditService.record(
+            auditService.recordSystem(
                     reservation,
                     "CHECKOUT_RECONCILIATION_REQUEST",
                     String.valueOf(entity.getId()),
@@ -329,14 +319,23 @@ public class CheckoutReconciliationRequestService {
         }
     }
 
+    @Transactional(readOnly = true)
+    public List<SePayService.CheckoutLink> checkoutLinks(Long id, User admin) {
+        accessPolicy.requireAdmin(admin);
+        var request = requireRequest(id);
+        return request.getStatus() == CheckoutReconciliationRequestStatus.PENDING
+                ? sePayService.checkoutLinks(request.getReservation().getId()) : List.of();
+    }
+
     private void applyPaymentLink(
+            Long reservationId,
             CheckoutReconciliationResolutionRequest resolution,
             User admin,
             ObjectNode detail) {
         if (!hasText(resolution.getPaymentProviderEventId())
                 || !hasText(resolution.getPaymentTransactionId())) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Phải chọn event SePay và payment cần liên kết");
+                    "Hãy chọn báo có và lệnh thu cần liên kết.");
         }
         ManualPaymentReconciliationRequest request = new ManualPaymentReconciliationRequest();
         request.setPaymentTransactionId(resolution.getPaymentTransactionId().trim());
@@ -345,8 +344,8 @@ public class CheckoutReconciliationRequestService {
         if (resolution.getEvidenceAssetId() != null) {
             request.setEvidenceReference("media-asset:" + resolution.getEvidenceAssetId());
         }
-        sePayService.manuallyReconcileReviewEvent(
-                resolution.getPaymentProviderEventId().trim(), request, admin);
+        sePayService.linkCheckoutPayment(
+                resolution.getPaymentProviderEventId().trim(), request, admin, reservationId);
         detail.put("paymentProviderEventId", resolution.getPaymentProviderEventId().trim());
         detail.put("paymentTransactionId", resolution.getPaymentTransactionId().trim());
     }

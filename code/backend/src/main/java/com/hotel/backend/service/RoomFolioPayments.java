@@ -23,13 +23,18 @@ public class RoomFolioPayments {
 
     public record Progress(Long id, RoomFolioCollection.Pick pick, long cash, long qr, String pendingTransactionId, Long pendingAmount) {}
 
-    record Funding(long netPaid, long netSeparate, List<PaymentTransaction> payments, Map<String, Long> available) {}
+    record Funding(long netPaid, long netSeparate, List<PaymentTransaction> payments, Map<String, Long> available, String revision) {}
 
     Funding funding(Long reservationId, long issuedAmount) {
+        return funding(reservationId, issuedAmount, refundRows.findByReservationId(reservationId));
+    }
+
+    Funding funding(Long reservationId, long issuedAmount, List<PaymentRefund> obligations) {
         var rows = transactions.findByReservationId(reservationId).stream()
                 .sorted(Comparator.comparing(PaymentTransaction::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
                         .thenComparing(PaymentTransaction::getId)).toList();
-        var refundsByPayment = refundRows.findByReservationId(reservationId).stream()
+
+        var refundsByPayment = obligations.stream()
                 .filter(r -> r.getPaymentTransaction() != null)
                 .collect(Collectors.groupingBy(r -> r.getPaymentTransaction().getId()));
         Map<String, Long> available = new LinkedHashMap<>();
@@ -55,7 +60,18 @@ public class RoomFolioPayments {
             }
         }
         long unapplied = available.values().stream().mapToLong(Long::longValue).sum();
-        return new Funding(netPaid, netPaid - unapplied, rows, available);
+        // A closed folio consumes receipts without changing transaction versions.
+        // Bind the same FIFO order and remaining amounts as issue(). A pending QR
+        // provides no credit and may still be returned on an identical request.
+        var sources = rows.stream().filter(row -> row.getStatus() != PaymentStatus.PENDING
+                && row.getStatus() != PaymentStatus.CANCELLED).toList();
+        var evidence = new StringBuilder(PaymentRefundService.paymentRevision(sources, obligations));
+        for (var row : sources) {
+            evidence.append('|').append(row.getId()).append(':').append(available.get(row.getId()))
+                    .append(':').append(row.getRoomFolioCollectionId());
+        }
+        String revision = UUID.nameUUIDFromBytes(evidence.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        return new Funding(netPaid, netPaid - unapplied, rows, available, revision);
     }
 
     void issue(Long reservationId, Long collectionId, long total, long previouslyIssued) {
@@ -73,6 +89,11 @@ public class RoomFolioPayments {
             if (remaining == 0) break;
         }
         if (remaining != 0) throw new AppException(ErrorCode.INVALID_REQUEST, "Số tiền khả dụng không đủ để lập phiếu.");
+        issueExact(collectionId, applied);
+    }
+
+    void issueExact(Long collectionId, Map<String,Long> applied) {
+        var collection = collections.getReferenceById(collectionId);
         var pick = collection.getSelection();
         collection.setSelection(new RoomFolioCollection.Pick(pick.slotIds(), pick.selection(), applied));
         collection.setClosedAt(LocalDateTime.now());
@@ -103,7 +124,15 @@ public class RoomFolioPayments {
     }
 
     public void checkSelection(Progress progress, RoomFolioCollection.Pick pick) {
-        if (progress != null && !progress.pick().equals(pick)) {
+        if (progress == null) return;
+        var current = progress.pick();
+        var previous = current.selection();
+        var selected = pick.selection();
+        // Money follows the stay slots across a transfer. RoomDepartureService
+        // checks the incoming snapshot against the live rooms and again under lock.
+        if (!current.slotIds().equals(pick.slotIds()) || !previous.services().equals(selected.services())
+                || previous.additionalFee() != selected.additionalFee()
+                || !Objects.equals(previous.useCredit(), selected.useCredit())) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn đang có phiếu thu cho các căn khác hoặc phân bổ khác. Hãy mở lại phiếu đang xử lý.");
         }
     }

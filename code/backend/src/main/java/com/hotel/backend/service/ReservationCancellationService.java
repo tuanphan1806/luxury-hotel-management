@@ -1,5 +1,7 @@
 package com.hotel.backend.service;
 
+import com.hotel.backend.util.PaymentUtil;
+
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.entity.*;
@@ -192,6 +194,8 @@ public class ReservationCancellationService {
                 refund.setStatus(RefundStatus.CANCELLED);
                 refund.setRecipientContactPaused(false);
                 refund.setVoidedByRestoration(true);
+                if (CancellationPayee.applies(refund) && refund.getPayoutEvidence() != null)
+                    refund.setPayoutEvidence(refund.getPayoutEvidence().invalidate());
                 refund.setCancelledAtUtc(Instant.now());
                 refund.setCancelledBy(actor);
                 refund.setCancellationReason("Khôi phục đặt phòng theo yêu cầu #" + requestId);
@@ -279,10 +283,10 @@ public class ReservationCancellationService {
         if (r.getStatus() == RefundStatus.SUCCEEDED) return "Đã xác nhận hoàn tiền.";
         if (r.getCompletionProviderEvent() != null) return "Ngân hàng đã xác nhận giao dịch tiền ra.";
         if (r.disbursedAmount() > 0) return "Đã ghi nhận tiền trả cho khách.";
-        if (bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(r.getRefundCode(), "out",
-                EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
+        boolean legacyHold = bankEvents.legacyPayoutHold(r);
+        if (bankEvents.blocksPayout(r))
             return "Ngân hàng đã báo có giao dịch tiền ra. Hãy kiểm tra số tiền và tài khoản nhận.";
-        if (r.isPayoutReconciliationRequired() || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
+        if (r.isPayoutReconciliationRequired() || legacyHold || r.getManualTransferredAtUtc() != null || r.getProviderRefundTxnId() != null)
             return "Chưa xác định được kết quả trả tiền. Hãy kiểm tra giao dịch trước khi tiếp tục.";
         boolean verifiedUnpaid = r.getStatus() == RefundStatus.FAILED && r.getNoPayoutVerifiedAt() != null;
         if (!verifiedUnpaid && (r.getManualFallbackOpenedAtUtc() != null || r.getProofAsset() != null))
@@ -318,7 +322,7 @@ public class ReservationCancellationService {
             if (decision.getHoldSnapshot() == null || hold.getStatus() != HoldStatus.RELEASED)
                 throw invalid("Không xác minh được dữ liệu giữ phòng trước khi hủy");
             String original = decision.getHoldSnapshot().path(hold.getId().toString()).asText();
-            if (!"CONVERTED".equals(original) && !("ACTIVE".equals(original) && hold.getExpiresAt().isAfter(now)))
+            if (!"CONVERTED".equals(original) && !("ACTIVE".equals(original) && hold.getExpiresAt().isAfter(PaymentUtil.hotelNow())))
                 throw invalid("Lượt giữ phòng ban đầu không còn hiệu lực");
             if (acquire) hold.setStatus(HoldStatus.valueOf(original));
         }
@@ -328,33 +332,64 @@ public class ReservationCancellationService {
         var booking = locked(id);
         var refund = refunds.findByIdForUpdate(refundId).filter(r -> !r.isVoidedByRestoration()
                 && refunds.findAggregateReservationId(r.getId()).filter(booking.getId()::equals).isPresent()).orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
+        if (refund.getDebitReviewSequence()!=null && bankEvents.blocksPayout(refund))
+            throw invalid("Đang có báo nợ cần đối soát trên phiếu hoàn.");
         if (refund.getNoPayoutVerifiedAt() != null && refund.getStatus() == RefundStatus.FAILED) return;
         if ((booking.getStatus() != ReservationStatus.CANCELLED && !refund.isPayoutReconciliationRequired())
                 || refund.getStatus() == RefundStatus.CANCELLED || refund.getStatus() == RefundStatus.SUCCEEDED
                 || refund.getCompletionProviderEvent() != null || refund.getProviderRefundTxnId() != null
                 || refund.getActualRefundAmount() != null || refund.getManualTransferredAtUtc() != null
-                || bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(refund.getRefundCode(), "out",
-                        EnumSet.complementOf(EnumSet.of(PaymentProviderEventStatus.IGNORED))))
+                || bankEvents.legacyPayoutHold(refund)
+                || bankEvents.blocksPayout(refund))
             throw invalid("Đã có chứng cứ chi hoặc sự kiện ngân hàng cần đối soát");
         if (refund.getPayoutStartedAt() == null && !refund.isManualFallbackOpen() && refund.getProofAsset() == null
                 && !refund.isPayoutReconciliationRequired() && refund.getStatus() != RefundStatus.FAILED
                 && refund.getStatus() != RefundStatus.PROCESSING && refund.getStatus() != RefundStatus.MANUAL_REVIEW)
             throw invalid("Khoản hoàn chưa có thao tác chi cần xác minh");
+        if (refund.hasCashResponsibility())
+            throw invalid("Đối soát khoản tiền mặt đang phụ trách trên đúng phiếu giao tiền.");
+        refund.setCashScreenHash(null);
+        refund.setCashSource(null);
+        refund.setCashReadyAt(null);
         refund.setStatus(RefundStatus.FAILED);
         refund.setPayoutReconciliationRequired(false);
+        if (refund.cancellationAllocation() && refund.getPayoutEvidence() != null)
+            refund.setPayoutEvidence(refund.getPayoutEvidence().withUncertainReport(null));
         refund.setNoPayoutVerifiedAt(Instant.now());
         refund.setPayoutStartedAt(null);
+        refund.setBankPayoutUserId(null);
+        refund.setCashClaimUserId(null);
+        refund.setCashClaimShiftId(null);
         audit.record(booking, ReservationAuditAction.REFUND, "Đã xác minh giao dịch không chi tiền, khoản " + refund.getRefundCode()
                 + ". Người đối soát " + actor + ". Căn cứ " + evidence);
     }
 
     public void resumeVerifiedPayout(long id, String refundId, String reason) {
+        resumeVerifiedPayout(id, refundId, reason, null, null);
+    }
+
+    public void resumeVerifiedPayout(long id, String refundId, String reason, Long version, User user) {
         var booking = locked(id);
         var r = refunds.findByIdForUpdate(refundId).filter(row ->
                 refunds.findAggregateReservationId(row.getId()).filter(booking.getId()::equals).isPresent())
                 .orElseThrow(() -> invalid("Khoản hoàn không thuộc đơn"));
-        if (r.getStatus() != RefundStatus.FAILED || r.getNoPayoutVerifiedAt() == null || r.isVoidedByRestoration()) throw invalid("Chỉ thử lại sau khi xác minh chưa chi");
+        if (r.hasCashResponsibility() || r.getStatus() != RefundStatus.FAILED
+                || r.getNoPayoutVerifiedAt() == null || r.isVoidedByRestoration())
+            throw invalid("Chỉ thử lại sau khi xác minh chưa chi");
+        if (r.cancellationAllocation() && (r.isPayoutReconciliationRequired() || ledger.hasOutgoingEvidence(r)))
+            throw invalid("Có báo nợ mới cần đối soát trước khi mở lại khoản hoàn.");
         checkFunds(List.of(r));
+        if (r.getDebitReviewSequence()!=null && r.cancellationAllocation()) {
+            if (!CancellationPayee.linked(r) || r.getCompletionProviderEvent()!=null || r.getActualRefundAmount()!=null ||
+                    r.getManualTransferredAtUtc()!=null || r.getProviderRefundTxnId()!=null)
+                throw invalid("Kiểm tra lại kết quả chuyển tiền.");
+            ledger.recordCancellationReopen(r, version, user);
+            r.setRecipientQrVersion(Math.max(r.getVersion(), Objects.requireNonNullElse(r.getRecipientQrVersion(),0L))+1);
+            r.setPayoutStartedAt(null);
+            r.setCashScreenHash(null);
+            r.setBankPayoutUserId(null);
+            r.setMessage("Đã mở lại, kiểm tra người nhận và tài khoản trước khi chuyển.");
+        }
         r.setNoPayoutVerifiedAt(null);
         r.setPayoutStartedBy(null);
         r.setManualFallbackOpenedAtUtc(null);

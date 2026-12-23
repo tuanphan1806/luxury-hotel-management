@@ -14,7 +14,6 @@ async function openCancellation(page: Page, info: TestInfo) {
   // A fast device clock must not open the buttons before the server's deadline.
   const clientTime = firstCheck + 2 * 86_400_000;
   await page.clock.install({ time: new Date(clientTime - 60_000) });
-  await page.clock.pauseAt(new Date(clientTime));
   const booking = {
     id: 1, reservationCode: code, status: "CANCELLED", customerName: "Khách QA", guestCount: 1,
     checkIn: "2026-12-18T12:00:00", checkOut: "2026-12-19T12:00:00", totalAmount: 70_000, paidAmount: 35_000,
@@ -61,10 +60,24 @@ async function openCancellation(page: Page, info: TestInfo) {
   });
   await page.goto("/dashboard/reservations?reservationCode=" + code);
   const open = page.getByRole("button", { name: "Hồ sơ hủy", exact: true });
+  // Let the dashboard finish loading before controlling the notice deadline.
+  await expect(open).toBeVisible();
+  await page.clock.pauseAt(new Date(clientTime));
   await open.click();
   const emails = page.getByRole("region", { name: "Email của đơn" });
   const buttons = emails.getByRole("button", { name: "Gửi lại email", exact: true });
   return { state, buttons, emails, open };
+}
+
+test.afterEach(async ({ page }) => {
+  // Also release the clock if an assertion fails before the next navigation.
+  if (!page.isClosed()) await page.clock.resume();
+});
+
+async function reloadReservations(page: Page) {
+  // The next document needs its own timers even when its JS arrives late.
+  await page.clock.resume();
+  await page.reload();
 }
 
 for (const [row, index, id] of [["cũ", 1, 11], ["mới", 0, 12]] as const) {
@@ -91,7 +104,8 @@ for (const [row, index, id] of [["cũ", 1, 11], ["mới", 0, 12]] as const) {
     await expect(emails.getByText(/Có thể gửi lại từ .*12:11:05/)).toHaveCount(3);
     for (const button of await buttons.all()) await expect(button).toBeDisabled();
 
-    await page.reload();
+    await reloadReservations(page);
+    await expect(open).toBeVisible();
     await open.click();
     await expect(emails.getByText(/Có thể gửi lại từ .*12:11:05/)).toHaveCount(3);
     for (const button of await buttons.all()) await expect(button).toBeDisabled();
@@ -112,8 +126,32 @@ test("kiểm tra lại mốc mới sau khi mạng lỗi và một admin khác v�
   await page.clock.fastForward(10_000);
   await expect(emails.getByText(/Có thể gửi lại từ .*12:11:05/)).toHaveCount(2);
   for (const button of await buttons.all()) await expect(button).toBeDisabled();
+  state.now = state.deadline - 1;
+  await page.clock.fastForward(cooldown - 10_001);
+  for (const button of await buttons.all()) await expect(button).toBeDisabled();
   state.now = state.deadline;
-  await page.clock.fastForward(cooldown - 10_000);
+  await page.clock.fastForward(1);
   for (const button of await buttons.all()) await expect(button).toBeEnabled();
+  state.now += 1;
+  await page.clock.fastForward(1);
+  for (const button of await buttons.all()) await expect(button).toBeEnabled();
+  expect(state.posts).toEqual([]);
+});
+
+test("sau khi đóng hồ sơ bằng tải lại, đồng hồ trang chạy và email chưa đến hạn vẫn bị khóa", async ({ page }, info) => {
+  const { state, buttons, open } = await openCancellation(page, info);
+  await expect(buttons).toHaveCount(2);
+  await expect(buttons.first()).toBeDisabled();
+  await reloadReservations(page);
+
+  // A fast cached render can hide a frozen scheduler on the new document.
+  const loadedAt = await page.evaluate(() => performance.now());
+  await expect.poll(() => page.evaluate(() => performance.now()), {
+    message: "Đồng hồ trang phải chạy sau khi tải lại danh sách đặt phòng",
+  }).toBeGreaterThan(loadedAt);
+  await expect(open).toBeVisible();
+  await open.click();
+  await expect(buttons).toHaveCount(2);
+  for (const button of await buttons.all()) await expect(button).toBeDisabled();
   expect(state.posts).toEqual([]);
 });

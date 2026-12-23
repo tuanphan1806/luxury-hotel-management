@@ -73,8 +73,10 @@ public class BookingNoticeService {
         boolean needsEvidence = refund.isPayoutReconciliationRequired() || (refund.getPayoutStartedAt() != null && !ledger.ownsPayout(refund));
         if (needsEvidence && (note == null || note.isBlank()))
             throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy ghi kết quả kiểm tra giao dịch tại ngân hàng.");
+        if (refund.getPayoutEvidence() != null) refund.setPayoutEvidence(refund.getPayoutEvidence().changeDestination());
         refund.setRecipientCorrectionRequestedAt(Instant.now());
         refund.setPayoutStartedAt(null);
+        refund.setBankPayoutUserId(null);
         refund.setPayoutStartedBy(null);
         refund.setPayoutReconciliationRequired(false);
         refund.setStatus(RefundStatus.REQUESTED);
@@ -269,7 +271,8 @@ public class BookingNoticeService {
                 ? "STAFF_REJECTED" : booking.getStatus().name();
         return new GuestView(booking.getId(), booking.getReservationCode(), visibleStatus, row.getNotificationType(),
                 row.getRefundId(), r == null ? null : r.getAmount(), r == null ? null : r.getStatus().name(), editable,
-                r == null || r.getRecipient() == null ? null : recipients.masked(r.getRecipient(), false),
+                r == null || r.getRecipient() == null || (editable && r.needsRecipientConfirmation())
+                        ? null : recipients.masked(r.getRecipient(), false),
                 booking.getCheckIn(), booking.getCheckOut(), r != null && r.isWaitingForRecipientCorrection(),
                 r == null ? null : r.getPayoutStartedAt(), r != null && r.isPayoutReconciliationRequired());
     }

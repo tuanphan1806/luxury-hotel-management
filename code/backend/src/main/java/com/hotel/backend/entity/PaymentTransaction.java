@@ -1,11 +1,11 @@
 package com.hotel.backend.entity;
 
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.constant.PaymentPurpose;
 import com.hotel.backend.constant.PaymentStatus;
+import com.hotel.backend.util.PaymentUtil;
 import jakarta.persistence.*;
 import lombok.*;
-import org.hibernate.annotations.CreationTimestamp;
-import org.hibernate.annotations.UpdateTimestamp;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
@@ -34,6 +34,14 @@ public class PaymentTransaction {
 
     @Column(name = "room_folio_collection_id")
     private Long roomFolioCollectionId;
+
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "stay_tender", columnDefinition = "jsonb", updatable = false)
+    private StayTender stayTender;
+
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "cash_origin", columnDefinition = "jsonb", updatable = false)
+    private CashOrigin cashOrigin;
 
     // Mã giao dịch nội bộ (gửi sang cổng thanh toán)
     @Column(name = "txn_ref", unique = true, nullable = false)
@@ -69,6 +77,33 @@ public class PaymentTransaction {
     /** Số tiền QR yêu cầu ban đầu. */
     @Column(name = "expected_amount")
     private Long expectedAmount;
+
+    // Immutable quote accepted by the desk. A negative balance means credit already held.
+    @Column(name = "collection_intent", length = 12, updatable = false)
+    private String collectionIntent;
+
+    @Column(name = "confirmed_balance", updatable = false)
+    private Long confirmedBalance;
+
+    @Column(name = "confirmed_revision", length = 36, updatable = false)
+    private String confirmedRevision;
+
+    @Column(name = "confirmed_version", updatable = false)
+    private Long confirmedVersion;
+
+    /** SUCCESS records a bank receipt. Only this comparison verifies the ordered amount. */
+    public Boolean wholeStayQrMatched() {
+        if ((collectionIntent == null && stayTender == null) || provider != PaymentProvider.SEPAY || receivedAmount == null
+                || status != PaymentStatus.SUCCESS) return null;
+        return receivedAmount.equals(expectedAmount)
+                && receivedAmount.equals(acceptedAmount);
+    }
+
+    public long authorizedAdvance() {
+        if (!"ADVANCE".equals(collectionIntent) || confirmedBalance == null || expectedAmount == null
+                || purpose != PaymentPurpose.FINAL_PAYMENT || roomFolioCollectionId != null) return 0;
+        return Math.max(0, expectedAmount - Math.max(0, confirmedBalance));
+    }
 
     /** Số tiền SePay xác nhận đã vào tài khoản merchant. */
     @Column(name = "received_amount")
@@ -133,13 +168,23 @@ public class PaymentTransaction {
     @Column(name = "refund_completed_at")
     private LocalDateTime refundCompletedAt;
 
-    @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 
-    @UpdateTimestamp
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+
+    // The expiry fallback for legacy payments compares createdAt in hotel time.
+    @PrePersist
+    private void onCreate() {
+        createdAt = PaymentUtil.hotelNow();
+        updatedAt = createdAt;
+    }
+
+    @PreUpdate
+    private void onUpdate() {
+        updatedAt = PaymentUtil.hotelNow();
+    }
 
     // Thời gian thanh toán thành công
     @Column(name = "paid_at")
@@ -155,4 +200,18 @@ public class PaymentTransaction {
     /** Canonical UTC expiry boundary; expiresAt is retained for stay-time compatibility clients. */
     @Column(name = "expires_at_utc")
     private Instant expiresAtUtc;
+
+    public Long effectiveExpectedAmount() {
+        return expectedAmount != null ? expectedAmount : amount;
+    }
+
+    public Instant effectiveExpiryUtc() {
+        return expiresAtUtc != null ? expiresAtUtc
+                : expiresAt == null ? null : expiresAt.atZone(PaymentUtil.HOTEL_ZONE).toInstant();
+    }
+
+    public boolean hasLiveExpiry() {
+        Instant end = effectiveExpiryUtc();
+        return end != null && end.isAfter(Instant.now());
+    }
 }

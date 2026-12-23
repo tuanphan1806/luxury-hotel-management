@@ -239,6 +239,10 @@ public class AuthenticationServiceImpl implements AuthenticationService{
 
         String token = accessToken.substring(7).trim();
         String rToken = refreshToken.substring(7).trim();
+        String username = jwtService.extractUsername(token, TokenType.ACCESS_TOKEN);
+        if (!username.equalsIgnoreCase(jwtService.extractUsername(rToken, TokenType.REFRESH_TOKEN))) {
+            throw new InvalidDataException("Tài khoản đã thay đổi. Hãy tải lại trang trước khi đăng xuất.");
+        }
         // 1. Extract thông tin từ token
         String jti = jwtService.extractJti(token, TokenType.ACCESS_TOKEN);
         Date expiryTime = jwtService.extractExpiration(token, TokenType.ACCESS_TOKEN);
@@ -254,7 +258,6 @@ public class AuthenticationServiceImpl implements AuthenticationService{
         invalidateTokenStrict(rJti, rExpiryTime, "LOGOUT", "Refresh token đã bị vô hiệu hóa");
 
         // Xóa record trong user_tokens
-         String username = jwtService.extractUsername(token, TokenType.ACCESS_TOKEN);
         userRepository.findByUsernameIgnoreCase(username).ifPresent(user -> {
             boolean isSingleSession = user.getType() == UserType.STAFF
                                    || user.getType() == UserType.ADMIN;

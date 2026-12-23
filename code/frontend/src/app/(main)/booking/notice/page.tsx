@@ -1,5 +1,6 @@
 "use client";
 
+import { browserSession } from '@/lib/browser-storage';
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { apiClient, publicApiClient, authSession, getApiErrorMessage } from "@/lib/api";
@@ -28,8 +29,8 @@ export default function BookingNoticePage() {
     if (!/^[1-9]\d{0,17}$/.test(id)) { setError("Liên kết đặt phòng không hợp lệ."); return; }
     const key = "booking-notice-token:" + id;
     const fragment = new URLSearchParams(url.hash.slice(1)).get("token");
-    if (fragment) { sessionStorage.setItem(key, fragment); window.history.replaceState(null, "", url.pathname + url.search); }
-    setLink({ id, token: fragment || sessionStorage.getItem(key) || undefined });
+    if (fragment) { browserSession.setItem(key, fragment); window.history.replaceState(null, "", url.pathname + url.search); }
+    setLink({ id, token: fragment || browserSession.getItem(key) || undefined });
   }, []);
   const refresh = useCallback(async () => {
     if (!link) return;
@@ -46,7 +47,7 @@ export default function BookingNoticePage() {
     <h1 className="mb-5 text-2xl font-bold text-[#0F2A43]">Thông tin đặt phòng</h1>
     {error && <p role="alert" className="rounded-xl bg-rose-50 p-4 text-rose-900">{error}</p>}
     {login && link && <Link className="inline-block rounded-lg bg-[#0F2A43] px-5 py-3 text-white" href="/login"
-      onClick={() => sessionStorage.setItem("booking-notice-after-login", link.id)}>Đăng nhập để mở đơn</Link>}
+      onClick={() => browserSession.setItem("booking-notice-after-login", link.id)}>Đăng nhập để mở đơn</Link>}
     {!notice && !login && !error && <p role="status">Đang tải thông tin đặt phòng…</p>}
     {notice && <section className="space-y-4 rounded-2xl border bg-white p-5 text-[#0F2A43]">
       <h2 className="text-lg font-bold">{notice.reservationCode} · {labels[notice.status] || notice.status}</h2>

@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { cachedGet } from "@/lib/api";
+import { toDateInputValue } from "@/lib/business-statistics";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 
 type DashboardRole = "ADMIN" | "STAFF" | null;
@@ -52,6 +53,7 @@ type DashboardSummary = {
 };
 
 type MoneySnapshot = {
+  day: string;
   cashIncome: number;
   transferIncome: number;
   totalIncome: number;
@@ -65,6 +67,7 @@ type MoneySnapshot = {
 
 type CashierShiftSnapshot = {
   id: number;
+  workShiftSessionId?: number | null;
   shiftCode: string;
   status: string;
   openedAtUtc?: string;
@@ -105,19 +108,12 @@ const normalizeRole = (profile?: { type?: string; role?: string }): DashboardRol
   return value === "ADMIN" || value === "STAFF" ? value : null;
 };
 
-const localDateKey = (date = new Date()) => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
-
 export default function DashboardOverview() {
   const { localeTag, localize } = useLanguage();
   const [summary, setSummary] = useState<DashboardSummary>(emptySummary);
   const [attentionItems, setAttentionItems] = useState<AttentionItem[]>([]);
   const [moneySnapshot, setMoneySnapshot] = useState<MoneySnapshot | null>(null);
-  const [cashierShift, setCashierShift] = useState<CashierShiftSnapshot | null>(null);
+  const [cashierShift, setCashierShift] = useState<CashierShiftSnapshot | null | undefined>(undefined);
   const [role, setRole] = useState<DashboardRole>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -140,7 +136,7 @@ export default function DashboardOverview() {
         if (name) setUserName(name.split(" ").filter(Boolean).slice(-1)[0]);
       }
 
-      const today = localDateKey();
+      const today = toDateInputValue(new Date());
       const roleRequest = effectiveRole === "ADMIN"
         ? cachedGet(`/api/admin/statistics/money?from=${today}&to=${today}&granularity=day`, {
           ttlMs: 15_000,
@@ -164,12 +160,17 @@ export default function DashboardOverview() {
       }
       if (roleResult.status === "fulfilled" && roleResult.value) {
         if (effectiveRole === "ADMIN") {
-          setMoneySnapshot(roleResult.value.data?.data?.totals || null);
+          const totals = roleResult.value.data?.data?.totals;
+          setMoneySnapshot(totals ? { ...totals, day: today } : null);
           setCashierShift(null);
         } else if (effectiveRole === "STAFF") {
           setCashierShift(roleResult.value.data?.data || null);
           setMoneySnapshot(null);
         }
+      } else if (effectiveRole === "STAFF") {
+        setCashierShift(undefined);
+      } else {
+        setMoneySnapshot(null);
       }
 
       if ([summaryResult, attentionResult, roleResult].some((result) => result.status === "rejected")) {
@@ -352,7 +353,7 @@ export default function DashboardOverview() {
     ["/dashboard/services", localize("Dịch vụ thêm", "Add-on services"), localize("Xác nhận và hoàn tất phục vụ", "Confirm and fulfil service orders")],
     ["/dashboard/contact-messages", localize("Liên hệ", "Contact requests"), localize("Theo dõi yêu cầu hỗ trợ", "Track support requests")],
     role === "ADMIN"
-      ? ["/dashboard/statistics", localize("Báo cáo thu chi", "Money report"), localize("Thu, hoàn và doanh thu thực nhận", "Income, refunds and net revenue")]
+      ? ["/dashboard/statistics", localize("Báo cáo thu chi", "Money report"), localize("Thu, hoàn và thu ròng", "Payments, refunds and net receipts")]
       : ["/dashboard/work-schedules", localize("Ca làm việc", "Work shift"), localize("Check-in, điểm danh và bàn giao cuối ca", "Check in, attendance and end-of-shift handover")],
   ];
 
@@ -406,7 +407,7 @@ export default function DashboardOverview() {
             <h2 id="today-operations-title" className="text-xl font-bold text-[#0F2A43]">{localize("Tình hình hôm nay", "Today at a glance")}</h2>
             <p className="mt-1 text-sm text-[#66727C]">{localize("Số liệu vận hành thực tế, không thay thế trang nghiệp vụ chi tiết.", "Live operational figures; detailed work remains in each workspace.")}</p>
           </div>
-          <span className="hidden text-xs font-bold uppercase tracking-[0.14em] text-[#80632F] sm:block">{role === "ADMIN" ? "ADMIN" : role === "STAFF" ? "STAFF" : ""}</span>
+          <span className="hidden text-xs font-bold uppercase tracking-[0.14em] text-[#80632F] sm:block">{role === "ADMIN" ? localize("Quản lý", "Manager") : role === "STAFF" ? localize("Lễ tân", "Reception") : ""}</span>
         </div>
         {isLoading ? (
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{[0, 1, 2, 3].map((item) => <div key={item} className="ops-panel-strong h-32 animate-pulse rounded-xl" />)}</div>
@@ -508,18 +509,30 @@ export default function DashboardOverview() {
 
           {role === "ADMIN" ? (
             <section className="overflow-hidden rounded-xl border border-[#0F2A43]/15 bg-[#0F2A43] p-5 text-white" aria-labelledby="money-today-title">
-              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#E4C780]">{localize("ADMIN · Hôm nay", "ADMIN · Today")}</p><h2 id="money-today-title" className="mt-1 text-lg font-bold">{localize("Thu chi nhanh", "Money snapshot")}</h2></div><Link href="/dashboard/statistics" className="text-xs font-bold text-[#E4C780] hover:text-white">{localize("Xem báo cáo", "Open report")} →</Link></div>
+              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#E4C780]">{localize("Quản lý", "Manager")}{moneySnapshot && ` · ${moneySnapshot.day}`}</p><h2 id="money-today-title" className="mt-1 text-lg font-bold">{localize("Thu chi nhanh", "Money snapshot")}</h2></div><Link href="/dashboard/statistics" className="text-xs font-bold text-[#E4C780] hover:text-white">{localize("Xem báo cáo", "Open report")} →</Link></div>
               <div className="mt-4 grid grid-cols-3 gap-2">
-                <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Tổng thu", "Income")}</p><p className="mt-1 text-base font-bold tabular-nums">{formatMoney(moneySnapshot?.totalIncome)}</p></div>
-                <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-base font-bold tabular-nums text-rose-200">{formatMoney(moneySnapshot?.totalRefund)}</p></div>
-                <div className="rounded-lg bg-[#B8944F]/20 p-3"><p className="text-[10px] font-bold uppercase text-[#E4C780]">{localize("Thực nhận", "Net")}</p><p className="mt-1 text-base font-bold tabular-nums text-[#F8E7B4]">{formatMoney(moneySnapshot?.netRevenue)}</p></div>
+                <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Tổng thu", "Income")}</p><p className="mt-1 text-base font-bold tabular-nums">{moneySnapshot ? formatMoney(moneySnapshot.totalIncome) : "—"}</p></div>
+                <div className="rounded-lg bg-white/7 p-3"><p className="text-[10px] font-bold uppercase text-white/55">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-base font-bold tabular-nums text-rose-200">{moneySnapshot ? formatMoney(moneySnapshot.totalRefund) : "—"}</p></div>
+                <div className="rounded-lg bg-[#B8944F]/20 p-3"><p className="text-[10px] font-bold uppercase text-[#E4C780]">{localize("Thu ròng", "Net receipts")}</p><p className="mt-1 text-base font-bold tabular-nums text-[#F8E7B4]">{moneySnapshot ? formatMoney(moneySnapshot.netRevenue) : "—"}</p></div>
               </div>
-              <p className="mt-3 text-[11px] leading-5 text-white/55">{localize("Tự động tính từ payment và refund hoàn tất; không gồm giao dịch ngân hàng chưa ghép đơn.", "Calculated from completed payments and refunds; unmatched bank events are excluded.")}</p>
+              <p className="mt-3 text-[11px] leading-5 text-white/55">{localize("Chỉ tính các khoản thu và hoàn đã hoàn tất. Giao dịch ngân hàng chưa ghép đơn được loại trừ.", "Only completed payments and refunds count. Unmatched bank transactions are excluded.")}</p>
             </section>
           ) : (
             <section className="ops-panel-strong rounded-xl border p-5" aria-labelledby="cashier-shift-title">
-              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{localize("STAFF · Ca làm việc", "STAFF · Work shift")}</p><h2 id="cashier-shift-title" className="mt-1 text-lg font-bold text-[#0F2A43]">{cashierShift ? localize("Đã check-in ca", "Checked in") : localize("Chưa check-in ca", "Not checked in")}</h2></div><Link href="/dashboard/work-schedules" className="text-xs font-bold text-[#80632F] hover:text-[#0F2A43]">{localize("Mở ca làm việc", "Open work shift")} →</Link></div>
-              {cashierShift ? <><p className="mt-3 text-xs font-bold text-[#66727C]">{cashierShift.shiftCode} · {cashierShift.movementCount} {localize("phát sinh", "movements")}</p><div className="mt-4 grid grid-cols-3 gap-2"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-[10px] font-bold uppercase text-emerald-700">{localize("Thu", "Income")}</p><p className="mt-1 text-sm font-bold tabular-nums text-emerald-900">{formatMoney(cashierShift.totalIncomeAmount)}</p></div><div className="rounded-lg bg-rose-50 p-3"><p className="text-[10px] font-bold uppercase text-rose-700">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-sm font-bold tabular-nums text-rose-900">{formatMoney(cashierShift.totalRefundAmount)}</p></div><div className="rounded-lg bg-[#0F2A43]/6 p-3"><p className="text-[10px] font-bold uppercase text-[#66727C]">{localize("Thực nhận", "Net")}</p><p className="mt-1 text-sm font-bold tabular-nums text-[#0F2A43]">{formatMoney(cashierShift.netAmount)}</p></div></div></> : <p className="mt-3 text-sm leading-6 text-[#66727C]">{localize("Check-in ca làm việc để bắt đầu điểm danh và mở ca thu ngân tự động. ADMIN không cần thao tác này.", "Check in to start attendance and automatically open the cashier shift. ADMIN does not need this step.")}</p>}
+              <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{localize("Lễ tân · Ca làm việc", "Reception · Work shift")}</p><h2 id="cashier-shift-title" className="mt-1 text-lg font-bold text-[#0F2A43]">{cashierShift === undefined
+                ? localize("Chưa có thông tin ca", "Shift information unavailable")
+                : cashierShift?.workShiftSessionId
+                  ? localize("Đã check-in ca", "Checked in")
+                  : cashierShift
+                    ? localize("Ca thu ngân chưa liên kết", "Cashier shift not linked")
+                    : localize("Chưa có ca thu ngân đang mở", "No open cashier shift")}</h2></div><Link href="/dashboard/work-schedules" className="text-xs font-bold text-[#80632F] hover:text-[#0F2A43]">{localize("Mở ca làm việc", "Open work shift")} →</Link></div>
+              {cashierShift ? <><p className="mt-3 text-xs font-bold text-[#66727C]">{cashierShift.shiftCode} · {cashierShift.movementCount} {localize("biến động tiền mặt", "cash movements")}</p>
+                <p className="mt-1 text-xs leading-5 text-[#52616E]">{localize(
+                  "Tiền mặt theo ca, chuyển khoản theo khung giờ. Không cộng các ca trùng giờ.",
+                  "Cash belongs to this shift. Transfers cover the time window. Do not add overlapping shifts.",
+                )}</p><div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3"><div className="rounded-lg bg-emerald-50 p-3"><p className="text-[10px] font-bold uppercase text-emerald-700">{localize("Thu", "Income")}</p><p className="mt-1 text-sm font-bold tabular-nums text-emerald-900">{formatMoney(cashierShift.totalIncomeAmount)}</p></div><div className="rounded-lg bg-rose-50 p-3"><p className="text-[10px] font-bold uppercase text-rose-700">{localize("Hoàn", "Refund")}</p><p className="mt-1 text-sm font-bold tabular-nums text-rose-900">{formatMoney(cashierShift.totalRefundAmount)}</p></div><div className="rounded-lg bg-[#0F2A43]/6 p-3"><p className="text-[10px] font-bold uppercase text-[#66727C]">{localize("Thu ròng", "Net receipts")}</p><p className="mt-1 text-sm font-bold tabular-nums text-[#0F2A43]">{formatMoney(cashierShift.netAmount)}</p></div></div></> : <p className="mt-3 text-sm leading-6 text-[#66727C]">{cashierShift === undefined
+                ? localize("Hãy làm mới để kiểm tra trạng thái ca.", "Refresh to check shift status.")
+                : localize("Vào ca để điểm danh và tự động mở ca thu ngân. Quản lý không cần thao tác này.", "Check in to start attendance and automatically open the cashier shift. Managers can skip this step.")}</p>}
             </section>
           )}
         </div>

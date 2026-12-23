@@ -17,10 +17,11 @@ export default function BackToTopButton() {
       frame = 0;
       const scrollable = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const scrolled = window.scrollY > Math.min(520, window.innerHeight * 0.7);
-      const controls = scrolled && mobile.matches
-        ? document.querySelector("[data-keep-clear-on-mobile]")?.getBoundingClientRect()
-        : null;
-      const controlsInView = controls && controls.top < window.innerHeight && controls.bottom > 0;
+      const controlsInView = scrolled && mobile.matches
+        && Array.from(document.querySelectorAll("[data-keep-clear-on-mobile]")).some((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.top < window.innerHeight && rect.bottom > 0 && rect.height > 0;
+        });
       setVisible(scrolled && !controlsInView);
       setProgress(Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100)));
     };
@@ -56,7 +57,7 @@ export default function BackToTopButton() {
       onClick={scrollToTop}
       aria-label="Lên đầu trang / Back to top"
       data-tooltip="Lên đầu trang"
-      className={`ux-back-to-top fixed z-[75] flex h-12 w-12 items-center justify-center rounded-full border border-[#B8944F]/45 bg-[#FBFAF6]/92 text-[#0F2A43] shadow-[0_14px_40px_rgba(15,42,67,0.2)] backdrop-blur-md transition hover:-translate-y-1 hover:border-[#B8944F] hover:bg-white ${dashboardMode ? "bottom-[calc(1rem+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-6" : "bottom-[calc(5.5rem+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-24"}`}
+      className={`ux-back-to-top fixed z-[75] flex h-12 w-12 items-center justify-center rounded-full border border-[#B8944F]/45 bg-[#FBFAF6]/92 text-[#0F2A43] shadow-[0_14px_40px_rgba(15,42,67,0.2)] backdrop-blur-md transition hover:-translate-y-1 hover:border-[#B8944F] hover:bg-white ${dashboardMode ? "bottom-[calc(1rem+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-6" : "bottom-[calc(5.5rem+env(safe-area-inset-bottom))] right-24 lg:bottom-6"}`}
     >
       <svg aria-hidden="true" viewBox="0 0 44 44" className="absolute inset-0 h-full w-full -rotate-90">
         <circle cx="22" cy="22" r="20" fill="none" stroke="currentColor" strokeOpacity="0.1" strokeWidth="1.5" />

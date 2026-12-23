@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { browserSession } from '@/lib/browser-storage';
+import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorCode, getApiErrorMessage } from "@/lib/api";
@@ -13,14 +15,15 @@ type Units = { orderId: number; quantity: number };
 type Mode = "GROUP" | "SEPARATE";
 type Selection = { services: Units[]; additionalFee: number; useCredit: number | null };
 type Collection = { id: number; pick: {slotIds: number[]; selection: Selection}; pendingTransactionId: string | null; pendingAmount?: number | null; cash: number; qr: number };
-type Options = { occupied: { id: number; name: string }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
-type Quote = { roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number };
+type Options = { occupied: { id: number; name: string; roomId: number; roomVersion: number }[]; services: RoomServiceLine[]; folios: RoomFolio[]; remainingFee: number; groupTax: number; groupDiscount: number; collection: Collection | null };
+type Quote = { paymentRevision: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; total: number; availableCredit: number; minimumCredit: number; maximumCredit: number; cashDue: number; cashCollected: number; qrCollected: number; remainingGroupDue: number };
 type Props = { id: number; code: string; onClose: () => void; onSaved: () => void; onEditFee: () => void; feeEditorOpen: boolean };
 
 const button = "min-h-10 rounded-lg border border-[#0f2a43]/20 px-4 py-2 text-sm font-bold hover:border-[#B8944F] focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50";
 const vnd = (n: number) => new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND" }).format(n);
 
 export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditFee, feeEditorOpen }: Props) {
+  const router = useRouter();
   const { localize: t } = useLanguage();
   const [options, setOptions] = useState<Options | null>(null);
   const [slotIds, setSlotIds] = useState<number[]>([]);
@@ -36,6 +39,9 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const url = `/api/reservations/${id}/room-departures`;
+  const expectedRooms = useMemo(() => Object.fromEntries((options?.occupied ?? [])
+    .filter(room => slotIds.includes(room.id))
+    .map(room => [room.id, { roomId: room.roomId, version: room.roomVersion }])), [options, slotIds]);
   const lastRooms = !!options?.occupied.length && options.occupied.length === slotIds.length;
   const collection = options?.collection;
   const pendingQr = collection?.pendingTransactionId;
@@ -67,11 +73,11 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   useEffect(() => {
     if (!slotIds.length || !options?.occupied.length || folio || feeEditorOpen) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => { void apiClient.post<{ data: Quote }>(`${url}/quote`, { slotIds, billingMode, selection: { services, additionalFee, useCredit } }, { signal: controller.signal }).then(({ data }) => {
+    const timer = window.setTimeout(() => { void apiClient.post<{ data: Quote }>(`${url}/quote`, { slotIds, billingMode, selection: { services, additionalFee, useCredit, expectedRooms } }, { signal: controller.signal }).then(({ data }) => {
       if (!controller.signal.aborted) setQuote(data.data);
     }).catch(e => { if (!controller.signal.aborted) setError(getApiErrorMessage(e, t("Không tính được chi phí.", "Could not price these rooms."))); }); }, 160);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [url, slotIds, billingMode, services, additionalFee, useCredit, options, folio, feeEditorOpen, t]);
+  }, [url, slotIds, billingMode, services, additionalFee, useCredit, expectedRooms, options, folio, feeEditorOpen, t]);
 
   function resetQuote() {
     setQuote(null);
@@ -87,13 +93,13 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
   }
 
   function openQr(transactionId: string) {
-    sessionStorage.setItem("staff_room_folio_transaction", transactionId);
-    window.location.assign("/booking/payment-result?transactionId=" + encodeURIComponent(transactionId));
+    browserSession.setItem("staff_room_folio_transaction", transactionId);
+    router.push("/booking/payment-result?transactionId=" + encodeURIComponent(transactionId));
   }
 
   async function collect(provider: "CASH" | "SEPAY") {
     if (!quote || busy || pendingQr || quote.cashDue <= 0) return;
-    const tender = {provider, selection: {services, additionalFee, useCredit}, expectedTotal: quote.total, expectedDue: quote.cashDue};
+    const tender = {provider, selection: {services, additionalFee, useCredit, expectedRooms}, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, expectedDue: quote.cashDue};
     const scope = "room-payment:" + id + ":" + slotIds.join(",") + ":" + JSON.stringify(tender);
     setBusy(true);
     setError("");
@@ -130,7 +136,7 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
 
   async function submit() {
     if (!quote || busy || pendingQr || (billingMode === "SEPARATE" && quote.cashDue > 0)) return;
-    const body = { billingMode, selection: { services, additionalFee, useCredit }, expectedTotal: quote.total, cashReceived: 0 };
+    const body = { billingMode, selection: { services, additionalFee, useCredit, expectedRooms }, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, cashReceived: 0 };
     const scope = `room-departure:${id}:${slotIds.join(",")}:${JSON.stringify(body)}`;
     setBusy(true);
     setError("");
@@ -212,13 +218,20 @@ export default function RoomDepartureModal({ id, code, onClose, onSaved, onEditF
               {!collection && quote.maximumCredit > quote.minimumCredit && <label className="mb-2 flex min-h-8 items-center gap-2 text-xs"><input type="checkbox" checked={useCredit !== null}
                 onChange={e => { resetQuote(); setUseCredit(e.target.checked ? quote.minimumCredit : null); }}/>
                 {t("Giữ lại tối đa tiền đã thu cho phần chung", "Reserve available credit for the shared bill")}</label>}
-              <p className="flex justify-between gap-3 font-bold"><span>{pendingQr ? t("Chờ xác nhận QR", "Awaiting QR confirmation") : quote.cashDue > 0 ? t("Khách cần thanh toán thêm", "Amount to collect") : t("Đã thanh toán đủ", "Paid in full")}</span><span>{pendingQr ? (collection?.pendingAmount != null ? vnd(collection.pendingAmount) : t("Xem trên mã QR", "See QR amount")) : vnd(quote.cashDue)}</span></p>
+              <p className="flex justify-between gap-3 font-bold"><span>{pendingQr ? t("Chờ xác nhận QR", "Awaiting QR confirmation") : quote.cashDue > 0 ? t("Khách cần thanh toán thêm", "Amount to collect") : quote.remainingGroupDue > 0 ? t("Phiếu này đã đủ tiền", "This folio is paid") : t("Đã thanh toán đủ", "Paid in full")}</span><span>{pendingQr ? (collection?.pendingAmount != null ? vnd(collection.pendingAmount) : t("Xem trên mã QR", "See QR amount")) : vnd(quote.cashDue)}</span></p>
               {pendingQr && collection?.pendingAmount != null && collection.pendingAmount !== quote.cashDue && <p role="status" className="mt-2">{t("Số tiền còn phải thu theo báo giá hiện tại", "Current amount due")} · <b>{vnd(quote.cashDue)}</b>. {t("Nếu khách đã chuyển, kiểm tra giao dịch trước khi thu phần chênh lệch.", "If the guest has paid, check that transfer before collecting any difference.")}</p>}
               {pendingQr ? <div className="mt-3 flex flex-wrap gap-2">
                 <button type="button" className={button + " bg-white"} onClick={() => openQr(pendingQr)}>{t("Mở lại QR", "Reopen QR")}</button>
                 <button type="button" className={button} onClick={reload}>{t("Kiểm tra trạng thái", "Check status")}</button>
               </div> : quote.cashDue > 0 && <CheckoutTenderActions disabled={busy} onCash={() => void collect("CASH")} onQr={() => void collect("SEPAY")}/>}
             </section>}
+            {quote.remainingGroupDue > 0 && <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+              <p className="flex flex-wrap justify-between gap-2 font-bold">
+                <span>{t("Đoàn còn thiếu sau khi thanh toán phiếu", "Group balance after paying this folio")}</span>
+                <span className="tabular-nums">{vnd(quote.remainingGroupDue)}</span>
+              </p>
+              <p className="mt-1">{t("Trả hết căn vẫn giữ đơn mở. Thu phần còn thiếu tại Đối soát & trả phòng để chốt đơn.", "The booking stays open after all rooms depart. Collect the balance at group checkout to close it.")}</p>
+            </div>}
           </> : !error && <p role="status">{slotIds.length ? t("Đang tính chi phí…", "Calculating charges…") : t("Chọn ít nhất một căn để xem chi phí.", "Select a room to see its charges.")}</p>}
           {collection && <div className="text-xs">
             {confirmRelease ? <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3">

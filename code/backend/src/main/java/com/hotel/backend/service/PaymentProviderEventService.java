@@ -44,12 +44,8 @@ public class PaymentProviderEventService {
         if (existing == null) {
             return repository.saveAndFlush(candidate);
         }
-        if (TERMINAL_STATUSES.contains(existing.getStatus())
-                || existing.getStatus() == PaymentProviderEventStatus.PROCESSING) {
-            return existing;
-        }
-        copyLatestEvidence(candidate, existing);
-        return repository.saveAndFlush(existing);
+        // A delivery identifies a receipt. It cannot replace the first signed evidence.
+        return existing;
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
@@ -68,22 +64,36 @@ public class PaymentProviderEventService {
                         ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy sự kiện provider"));
         if (TERMINAL_STATUSES.contains(event.getStatus())
-                || event.getStatus() == PaymentProviderEventStatus.PROCESSING) {
-            return event;
+                || event.getStatus() == PaymentProviderEventStatus.PROCESSING
+                || (event.getStatus() == PaymentProviderEventStatus.FAILED_RETRYABLE
+                    && event.getNextRetryAtUtc() != null && event.getNextRetryAtUtc().isAfter(Instant.now()))) {
+            return null;
         }
+        return claim(event, Instant.now());
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public Optional<PaymentProviderEvent> claimInterrupted() {
+        Instant now = Instant.now();
+        return repository.lockNextInterrupted(now.minusSeconds(30), now)
+                .map(event -> claim(event, now));
+    }
+
+    private PaymentProviderEvent claim(PaymentProviderEvent event, Instant now) {
         event.setStatus(PaymentProviderEventStatus.PROCESSING);
         event.setProcessingAttempts(value(event.getProcessingAttempts()) + 1);
-        event.setLastAttemptAtUtc(Instant.now());
+        event.setLastAttemptAtUtc(now);
         event.setNextRetryAtUtc(null);
         event.setLastError(null);
         return repository.saveAndFlush(event);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void markRetryable(String eventId, RuntimeException failure) {
+    public void markRetryable(String eventId, int attempt, RuntimeException failure) {
         if (eventId == null) return;
         PaymentProviderEvent event = repository.findByIdForUpdate(eventId).orElse(null);
-        if (event == null || TERMINAL_STATUSES.contains(event.getStatus())) return;
+        if (event == null || event.getStatus() != PaymentProviderEventStatus.PROCESSING
+                || value(event.getProcessingAttempts()) != attempt) return;
 
         int attempts = Math.max(1, value(event.getProcessingAttempts()));
         long retryDelaySeconds = Math.min(3_600L, 30L << Math.min(6, attempts - 1));
@@ -106,24 +116,6 @@ public class PaymentProviderEventService {
         }
         return repository.findByProviderAndProviderEventId(
                 candidate.getProvider(), candidate.getProviderEventId());
-    }
-
-    private void copyLatestEvidence(
-            PaymentProviderEvent candidate,
-            PaymentProviderEvent existing) {
-        existing.setProviderTxnId(candidate.getProviderTxnId());
-        existing.setMerchantAccountId(candidate.getMerchantAccountId());
-        existing.setDedupKey(candidate.getDedupKey());
-        existing.setPayloadHash(candidate.getPayloadHash());
-        existing.setTransferType(candidate.getTransferType());
-        existing.setAccountNumberMasked(candidate.getAccountNumberMasked());
-        existing.setAmount(candidate.getAmount());
-        existing.setPaymentCode(candidate.getPaymentCode());
-        existing.setProviderOccurredAt(candidate.getProviderOccurredAt());
-        existing.setProviderOccurredAtUtc(candidate.getProviderOccurredAtUtc());
-        if (existing.getReceivedAtUtc() == null) {
-            existing.setReceivedAtUtc(candidate.getReceivedAtUtc());
-        }
     }
 
     private int value(Integer value) {

@@ -7,7 +7,7 @@ public interface UserAdministrationUseCases {
 
     Long createUserWithType(UserCreationWithTypeRequest request);
 
-    void update(UserUpdateRequest request, Long id);
+    void update(UserUpdateRequest request, Long id, com.hotel.backend.entity.User actor);
 
     void delete(Long id);
 }

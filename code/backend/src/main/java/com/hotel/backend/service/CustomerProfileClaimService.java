@@ -25,7 +25,7 @@ public class CustomerProfileClaimService {
 
     @Transactional(rollbackFor = Exception.class)
     public void claimForVerifiedUser(Long userId) {
-        User user = userRepository.findById(userId)
+        User user = userRepository.findLockedById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
         // Chỉ liên kết lịch sử đặt phòng sau khi email đã được xác thực.
@@ -54,6 +54,8 @@ public class CustomerProfileClaimService {
             }
 
             if (profile.getLinkedUser() != null) {
+                // Keep both ends consistent before the old profile is deleted and flushed.
+                user.setCustomerProfile(null);
                 profile.setLinkedUser(null);
                 customerProfileRepository.saveAndFlush(profile);
             }
@@ -64,6 +66,7 @@ public class CustomerProfileClaimService {
         }
 
         canonicalProfile.setLinkedUser(user);
+        user.setCustomerProfile(canonicalProfile);
         if (!StringUtils.hasText(canonicalProfile.getFullName())) {
             canonicalProfile.setFullName(user.getFullName());
         }

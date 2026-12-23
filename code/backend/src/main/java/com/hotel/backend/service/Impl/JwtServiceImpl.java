@@ -1,36 +1,31 @@
 package com.hotel.backend.service.Impl;
 
-import java.security.Key;
-import java.util.Collection;
-import java.util.Date;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
-import java.util.function.Function;
-import java.util.Arrays;
-
-import javax.crypto.SecretKey;
-
-import jakarta.annotation.PostConstruct;
-
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.security.core.GrantedAuthority;
-import org.springframework.stereotype.Service;
 import com.hotel.backend.constant.TokenType;
+import com.hotel.backend.exception.ExpiredSessionTokenException;
 import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.service.JwtService;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jose.crypto.MACVerifier;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.ExpiredJwtException;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.MalformedJwtException;
-import io.jsonwebtoken.io.Decoders;
-import io.jsonwebtoken.security.Keys;
-import lombok.extern.slf4j.Slf4j;
+import java.text.ParseException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Date;
+import java.util.List;
+import java.util.UUID;
+
 @Service
-@Slf4j(topic = "JWTSERVICE")
-public class JwtServiceImpl implements JwtService{
+public class JwtServiceImpl implements JwtService {
     @Value("${jwt.expiryMinutes}")
     private long expiryMinutes;
     @Value("${jwt.expiryDay}")
@@ -42,10 +37,13 @@ public class JwtServiceImpl implements JwtService{
     @Value("${jwt.refreshKey}")
     private String refreshKey;
 
+    private byte[] accessBytes;
+    private byte[] refreshBytes;
+
     @PostConstruct
     void validateSigningKeys() {
-        byte[] accessBytes = decodeAndValidateKey(accessKey, "JWT_ACCESS_KEY");
-        byte[] refreshBytes = decodeAndValidateKey(refreshKey, "JWT_REFRESH_KEY");
+        accessBytes = decodeAndValidateKey(accessKey, "JWT_ACCESS_KEY");
+        refreshBytes = decodeAndValidateKey(refreshKey, "JWT_REFRESH_KEY");
         if (Arrays.equals(accessBytes, refreshBytes)) {
             throw new IllegalStateException("JWT access key và refresh key phải khác nhau");
         }
@@ -56,7 +54,7 @@ public class JwtServiceImpl implements JwtService{
             throw new IllegalStateException(propertyName + " chưa được cấu hình");
         }
         try {
-            byte[] decoded = Decoders.BASE64.decode(encodedKey);
+            byte[] decoded = Base64.getDecoder().decode(encodedKey.trim());
             if (decoded.length < 32) {
                 throw new IllegalStateException(propertyName + " phải có ít nhất 256 bit");
             }
@@ -68,95 +66,103 @@ public class JwtServiceImpl implements JwtService{
         }
     }
 
-    public String generateAccessToken(String username, List<String> authorities, long securityVersion){
-        Map<String,Object> claims=new HashMap<>();
-
-        claims.put("role", authorities);
-        claims.put("ver", securityVersion);
-        claims.put("typ", "access");
-
-        return generateToken(claims, username);
+    @Override
+    public String generateAccessToken(String username, List<String> authorities, long securityVersion) {
+        return issue(TokenType.ACCESS_TOKEN, username, authorities, securityVersion, Duration.ofMinutes(expiryMinutes));
     }
-    public String generateRefreshToken(String username, List<String> authorities, long securityVersion){
-        Map<String,Object> claims=new HashMap<>();
 
-        claims.put("role", authorities);
-        claims.put("ver", securityVersion);
-        claims.put("typ", "refresh");
+    @Override
+    public String generateRefreshToken(String username, List<String> authorities, long securityVersion) {
+        return issue(TokenType.REFRESH_TOKEN, username, authorities, securityVersion, Duration.ofDays(expiryDay));
+    }
 
-        return generateRefershToken(claims, username);
+    // Match the previous issuer's key-size selection so active sessions survive upgrades and rollbacks.
+    private static JWSAlgorithm algorithm(byte[] key) {
+        if (key.length >= 64) return JWSAlgorithm.HS512;
+        if (key.length >= 48) return JWSAlgorithm.HS384;
+        return JWSAlgorithm.HS256;
     }
-    public String extractUsername(String token, TokenType type){
-        log.debug("Extracting subject from {} token", type);
-        return extractClaims(type,token,Claims::getSubject);
+
+    private byte[] signingKey(TokenType type) {
+        return switch (type) {
+            case ACCESS_TOKEN -> accessBytes;
+            case REFRESH_TOKEN -> refreshBytes;
+        };
     }
-    private <T> T extractClaims(TokenType type, String token , Function<Claims,T> claimsExtractor){
-        final Claims claims= extractAllClaims(token,type);
-        return claimsExtractor.apply(claims);
+
+    private static String purpose(TokenType type) {
+        return type == TokenType.ACCESS_TOKEN ? "access" : "refresh";
     }
-    private Claims extractAllClaims(String token, TokenType type) {
+
+    private String issue(TokenType type, String username, List<String> authorities, long version, Duration ttl) {
+        Instant now = Instant.now();
+        byte[] key = signingKey(type);
+        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+                .jwtID(UUID.randomUUID().toString())
+                .subject(username)
+                .claim("role", authorities)
+                .claim("ver", version)
+                .claim("typ", purpose(type))
+                .issueTime(Date.from(now))
+                .expirationTime(Date.from(now.plus(ttl)))
+                .build();
+        SignedJWT token = new SignedJWT(new JWSHeader(algorithm(key)), claims);
         try {
-            return Jwts.parser()
-                    .verifyWith((SecretKey) getKey(type))
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
-        } catch (ExpiredJwtException e) {
-            throw e;
-        } catch (MalformedJwtException e) {
-            throw new InvalidDataException("Access denied!, error " + e.getMessage());
+            token.sign(new MACSigner(key));
+            return token.serialize();
+        } catch (JOSEException exception) {
+            throw new IllegalStateException("Cannot sign session token", exception);
         }
     }
 
-    private String generateToken(Map<String, Object> claims, String username) {
-        return Jwts.builder()
-                .id(UUID.randomUUID().toString()) 
-                .claims(claims)
-                .subject(username)
-                .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + 1000 * 60 * expiryMinutes))
-                .signWith(getKey(TokenType.ACCESS_TOKEN))      
-                .compact();
-    }
-    private String generateRefershToken(Map<String, Object> claims, String username) {
-        return Jwts.builder()
-                .id(UUID.randomUUID().toString())
-                .claims(claims)
-                .subject(username)
-                .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + 1000 * 60 *60*24* expiryDay))
-                .signWith(getKey(TokenType.REFRESH_TOKEN))      
-                .compact();
+    private static InvalidDataException invalidToken() {
+        return new InvalidDataException("Token không còn hợp lệ");
     }
 
-    private Key getKey(TokenType type){
-        switch (type) {
-            case ACCESS_TOKEN: 
-                return Keys.hmacShaKeyFor(Decoders.BASE64.decode(accessKey));
-        
-            case REFRESH_TOKEN:
-                return Keys.hmacShaKeyFor(Decoders.BASE64.decode(refreshKey));
-            default:
-                throw new InvalidDataException("Invalid token type");
+    private JWTClaimsSet verifiedClaims(String token, TokenType type) {
+        if (token == null || token.isBlank()) throw invalidToken();
+        byte[] key = signingKey(type);
+        try {
+            // Only compact, uncompressed signed sessions. No JWE or header-selected keys.
+            SignedJWT jwt = SignedJWT.parse(token);
+            JWSHeader header = jwt.getHeader();
+            if (!algorithm(key).equals(header.getAlgorithm()) || !header.isBase64URLEncodePayload()
+                    || header.getCustomParams().containsKey("zip") || !jwt.verify(new MACVerifier(key))) {
+                throw invalidToken();
+            }
+            JWTClaimsSet claims = jwt.getJWTClaimsSet();
+            Date now = new Date();
+            if (!purpose(type).equals(claims.getStringClaim("typ"))
+                    || claims.getSubject() == null || claims.getSubject().isBlank()
+                    || claims.getJWTID() == null || claims.getJWTID().isBlank()
+                    || claims.getLongClaim("ver") == null || claims.getExpirationTime() == null
+                    || (claims.getNotBeforeTime() != null && claims.getNotBeforeTime().after(now))) {
+                throw invalidToken();
+            }
+            if (!claims.getExpirationTime().after(now)) throw new ExpiredSessionTokenException();
+            return claims;
+        } catch (ParseException | JOSEException | IllegalArgumentException exception) {
+            throw invalidToken();
         }
     }
 
+    @Override
+    public String extractUsername(String token, TokenType type) {
+        return verifiedClaims(token, type).getSubject();
+    }
 
+    @Override
     public String extractJti(String token, TokenType type) {
-        return extractClaims(type, token, Claims::getId);
+        return verifiedClaims(token, type).getJWTID();
     }
 
+    @Override
     public Date extractExpiration(String token, TokenType type) {
-        return extractClaims(type, token, Claims::getExpiration);
+        return verifiedClaims(token, type).getExpirationTime();
     }
 
     @Override
     public long extractSecurityVersion(String token, TokenType type) {
-        Number version = extractClaims(type, token, claims -> claims.get("ver", Number.class));
-        if (version == null) {
-            throw new InvalidDataException("Token không còn hợp lệ");
-        }
-        return version.longValue();
+        return ((Number) verifiedClaims(token, type).getClaim("ver")).longValue();
     }
-    
 }

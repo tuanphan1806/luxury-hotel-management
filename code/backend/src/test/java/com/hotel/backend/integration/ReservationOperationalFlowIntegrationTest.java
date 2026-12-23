@@ -31,6 +31,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import com.hotel.backend.util.PaymentUtil;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -443,7 +444,7 @@ class ReservationOperationalFlowIntegrationTest {
         Fixture fixture = confirmedFixture(LocalDateTime.now().plusMinutes(30), 3);
         checkIn(fixture);
         Reservation reservation = reservationRepository.findById(fixture.reservationId()).orElseThrow();
-        paymentTransactionRepository.save(PaymentTransaction.builder()
+        var pending = paymentTransactionRepository.saveAndFlush(PaymentTransaction.builder()
                 .reservation(reservation)
                 .txnRef("PENDING-FINAL-" + suffix())
                 .provider(PaymentProvider.SEPAY)
@@ -453,13 +454,43 @@ class ReservationOperationalFlowIntegrationTest {
                 .currency("VND")
                 .build());
 
+        entityManager.clear();
+        var stored = paymentTransactionRepository.findById(pending.getId()).orElseThrow();
+        var hotelNow = LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        assertTrue(stored.getCreatedAt().isAfter(hotelNow.minusMinutes(1)));
+        assertFalse(stored.getCreatedAt().isAfter(hotelNow.plusSeconds(1)));
+        assertFalse(paymentSessionExpiryService.timeout(stored.getId()));
+
         // When/Then: request SePay mới vẫn bị chặn khi payment hiện tại đang chờ.
         PaymentRequest request = new PaymentRequest();
         request.setBookingId(fixture.reservationId());
         request.setProvider(PaymentProvider.SEPAY);
         request.setPurpose(PaymentPurpose.FINAL_PAYMENT);
-        assertThrows(RuntimeException.class, () -> paymentService.createPayment(
+        var blocked = assertThrows(com.hotel.backend.exception.AppException.class, () -> paymentService.createPayment(
                 request, new MockHttpServletRequest(), staff(), null));
+        assertEquals(com.hotel.backend.exception.ErrorCode.INVALID_REQUEST, blocked.getErrorCode());
+        assertEquals(PaymentStatus.PENDING, stored.getStatus());
+        assertEquals(1, paymentTransactionRepository.findByReservationId(fixture.reservationId()).stream()
+                .filter(p -> p.getStatus() == PaymentStatus.PENDING).count());
+    }
+
+    @Test
+    void legacyFinalPaymentStillExpiresWithoutCancellingTheStay() {
+        Fixture fixture = confirmedFixture(LocalDateTime.now().plusMinutes(30), 3);
+        checkIn(fixture);
+        var reservation = reservationRepository.findById(fixture.reservationId()).orElseThrow();
+        var pending = paymentTransactionRepository.saveAndFlush(PaymentTransaction.builder()
+                .reservation(reservation).txnRef("OLD-FINAL-" + suffix())
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT)
+                .status(PaymentStatus.PENDING).amount(35_000L).currency("VND").build());
+        entityManager.createQuery("update PaymentTransaction p set p.createdAt = :old where p.id = :id")
+                .setParameter("old", LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).minusMinutes(10))
+                .setParameter("id", pending.getId()).executeUpdate();
+        entityManager.clear();
+        assertTrue(paymentSessionExpiryService.timeout(pending.getId()));
+        assertFalse(paymentSessionExpiryService.timeout(pending.getId()));
+        assertEquals(PaymentStatus.CANCELLED, paymentTransactionRepository.findById(pending.getId()).orElseThrow().getStatus());
+        assertEquals(ReservationStatus.CHECKED_IN, reservationRepository.findById(fixture.reservationId()).orElseThrow().getStatus());
     }
 
     /**
@@ -535,7 +566,7 @@ class ReservationOperationalFlowIntegrationTest {
     void expiredRoomHoldCleanupUsesSystemActorSharedCorrelationAndIsRetrySafe() {
         Long reservationId = paymentPendingFixture();
         roomHoldRepository.findByReservationId(reservationId).forEach(hold -> {
-            hold.setExpiresAt(LocalDateTime.now().minusMinutes(1));
+            hold.setExpiresAt(PaymentUtil.hotelNow().minusMinutes(1));
             roomHoldRepository.save(hold);
         });
         reload();
@@ -582,7 +613,7 @@ class ReservationOperationalFlowIntegrationTest {
                                 .roomTypeId(roomType.getId()).quantity(1).build()))
                         .build());
         Reservation reservation = reservationRepository.findById(created.getId()).orElseThrow();
-        reservationService.activatePaymentHolds(reservation.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         saveSuccessfulPayment(reservation, requiredDeposit(reservation), PaymentProvider.SEPAY, PaymentPurpose.DEPOSIT);
         reload();
         reservationService.convertHoldsAfterPayment(reservation.getId());
@@ -639,7 +670,7 @@ class ReservationOperationalFlowIntegrationTest {
                                 .roomTypeId(roomType.getId()).quantity(1).build()))
                         .build());
         reservationService.activatePaymentHolds(
-                created.getId(), LocalDateTime.now().plusMinutes(5));
+                created.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         reload();
         return created.getId();
     }
@@ -664,6 +695,10 @@ class ReservationOperationalFlowIntegrationTest {
         cashierShiftService.open(shiftRequest, cashier);
         PaymentRequest request = new PaymentRequest();
         request.setBookingId(reservationId);
+        if (reservationRepository.findById(reservationId).orElseThrow().getStatus() == ReservationStatus.CHECKED_IN) {
+            request.setExpectedAmount(reservationService.calculateFinalPayment(reservationId, cashier).getRemainingAmount());
+            request.setPaymentRevision(reservationService.getCheckoutReconciliation(reservationId, cashier).getPaymentRevision());
+        }
         request.setProvider(PaymentProvider.CASH);
         request.setPurpose(purpose);
         return paymentService.createCashPayment(

@@ -1,9 +1,12 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
+import SessionCheckError from "@/components/auth/SessionCheckError";
+import Toast from "@/components/UI/Toast";
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { apiClient, authSession, cachedGet } from "@/lib/api";
+import { apiClient, authSession, dashboardMounted, getApiErrorStatus, OperatorChangedError, verifyProfile, watchAccountChange } from "@/lib/api";
 import { LanguageSwitcher, useLanguage } from "@/components/i18n/LanguageProvider";
 import HotelBrand from "@/components/HotelBrand";
 import { shouldConserveData } from "@/lib/performance";
@@ -83,6 +86,9 @@ export default function DashboardLayout({
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [user, setUser] = useState({ fullName: "Alexandre Martin", role: "General Manager", initials: "AM" });
   const [mounted, setMounted] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
+  const [checkAttempt, setCheckAttempt] = useState(0);
   const [accessChecked, setAccessChecked] = useState(false);
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
   const mobileDrawerRef = useRef<HTMLElement>(null);
@@ -104,10 +110,10 @@ export default function DashboardLayout({
     const validateDashboardAccess = async () => {
       try {
         // Backend là nguồn xác thực role; localStorage chỉ dùng để hiển thị nhanh.
-        const response = await cachedGet("/api/user/me", { ttlMs: 5_000 });
-        const profile = response.data?.data;
-        const role = applyUser(profile || {});
-        localStorage.setItem("user", JSON.stringify({
+        const profile = await verifyProfile<DashboardUserProfile>();
+        if (!active) return;
+        const role = applyUser(profile);
+        browserLocal.setItem("user", JSON.stringify({
           fullName: profile?.fullName,
           username: profile?.username,
           imageUrl: profile?.imageUrl,
@@ -120,19 +126,34 @@ export default function DashboardLayout({
           return;
         }
         if (active) setAccessChecked(true);
-      } catch {
-        if (active) router.replace("/login");
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof OperatorChangedError) {
+          router.replace("/login");
+        } else if (getApiErrorStatus(error) === 401) {
+          const path = window.location.pathname;
+          router.replace(path === "/dashboard" ? "/login" : "/login?returnTo=" + encodeURIComponent(path));
+        } else {
+          setCheckFailed(true);
+        }
       }
     };
 
     void validateDashboardAccess();
-    const handleStorage = () => void validateDashboardAccess();
-    window.addEventListener("storage", handleStorage);
+    const unwatch = watchAccountChange(() => {
+      active = false;
+      setAccessChecked(false);
+      router.replace("/login");
+    });
     return () => {
       active = false;
-      window.removeEventListener("storage", handleStorage);
+      unwatch();
     };
-  }, [router]);
+  }, [router, checkAttempt]);
+
+  useEffect(() => {
+    if (accessChecked) dashboardMounted();
+  }, [accessChecked]);
 
   useEffect(() => {
     setIsMobileOpen(false);
@@ -226,13 +247,25 @@ export default function DashboardLayout({
   const handleSignOut = async () => {
     try {
       await apiClient.post("/auth/logout");
-    } catch (error) {
-      console.warn("Logout request failed, clearing local session", error);
+    } catch {
+      setLogoutFailed(true);
+      return;
     }
     authSession.clear();
     setIsAccountMenuOpen(false);
     router.replace("/login");
   };
+
+  if (checkFailed) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F1F0EA] p-5">
+        <SessionCheckError retry={() => {
+          setCheckFailed(false);
+          setCheckAttempt(attempt => attempt + 1);
+        }} />
+      </div>
+    );
+  }
 
   if (!accessChecked) {
     return (
@@ -496,6 +529,9 @@ export default function DashboardLayout({
 
   return (
     <div className="dashboard-shell flex min-h-screen font-sans text-[#0F2A43]">
+      {logoutFailed && <Toast type="error" duration={10000} onClose={() => setLogoutFailed(false)}
+        message={localize("Chưa thể đăng xuất. Hãy kiểm tra kết nối và thử lại trước khi rời máy.",
+          "Could not confirm sign-out. Check your connection and try again before leaving.")} />}
       {/* Mobile Drawer Overlay */}
       {isMobileOpen && (
         <div

@@ -1,5 +1,6 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.request.CashDeskRequest;
 import com.hotel.backend.dto.response.ManualRefundDetailsResponse;
 import com.hotel.backend.entity.ReservationRestoration;
 import com.hotel.backend.entity.User;
@@ -30,7 +31,8 @@ public class ReservationRecoveryController {
     public record Reason(@NotBlank @Size(max=500) String reason) {}
     public record Restore(@NotNull Long cancellationId, @NotBlank @Size(max=500) String reason,
             @NotBlank @Size(max=100) String contact, boolean consent) {}
-    public record Version(@NotNull Long version) {}
+    public record Version(@NotNull Long version, @Size(max=64) String screen,
+            @Valid com.hotel.backend.dto.request.VerifyPayoutRequest verification) {}
 
     public record RecipientContact(@NotNull Long version, @NotNull Boolean paused, @Size(max=500) String reason) {}
 
@@ -122,20 +124,68 @@ public class ReservationRecoveryController {
         cancellations.verifyNoPayout(id, refundId, body.reason(), user.getUsername());
     }
 
+    public record Resume(@NotBlank @Size(max=500) String reason, Long version) {}
+
     @PostMapping("/{id}/refunds/{refundId}/resume")
     @PreAuthorize("hasRole('ADMIN')")
-    public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Reason body) {
-        cancellations.resumeVerifiedPayout(id, refundId, body.reason());
+    public void resume(@PathVariable long id, @PathVariable String refundId, @Valid @RequestBody Resume body,
+                       @AuthenticationPrincipal User user,
+                       @RequestHeader(value="Idempotency-Key",required=false) String key) {
+        if (body.version()==null) {
+            cancellations.resumeVerifiedPayout(id, refundId, body.reason(), null, user);
+            return;
+        }
+        idempotency.execute(key,"CANCELLATION_DEBIT_REOPEN",idempotency.actorScope(user,null),
+                Map.of("booking",id,"id",refundId,"request",body),"PAYMENT_REFUND",
+                () -> {
+                    cancellations.resumeVerifiedPayout(id, refundId, body.reason(), body.version(), user);
+                    return refundId;
+                }, value -> value, value -> value);
     }
 
     @PostMapping("/refunds/{refundId}/begin")
     public ManualRefundDetailsResponse begin(@PathVariable String refundId, @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginBankPayout(refundId, body.version(), user.getUsername());
+        return refunds.beginBankPayout(refundId, body.version(), user, body.screen(), body.verification());
+    }
+
+    @PostMapping("/refunds/{refundId}/cash-status")
+    public com.hotel.backend.dto.response.PaymentRefundResponse status(@PathVariable String refundId,
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.cashStatus(refundId, body.screen(), user);
+    }
+
+    @PostMapping("/refunds/{refundId}/review-debit")
+    @PreAuthorize("hasRole('ADMIN')")
+    public com.hotel.backend.dto.response.PaymentRefundResponse reviewDebit(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.ReviewBankDebitRequest request,
+            @RequestHeader("Idempotency-Key") String key, @AuthenticationPrincipal User user) {
+        return idempotency.execute(key,"CANCELLATION_DEBIT_REVIEW",idempotency.actorScope(user,null),
+                Map.of("id",refundId,"request",request),"PAYMENT_REFUND",
+                () -> refunds.reviewDebit(refundId,request,user),r -> refundId,refunds::getById);
+    }
+
+    @PostMapping("/refunds/{refundId}/review-cash")
+    public com.hotel.backend.dto.response.PaymentRefundResponse reconcileCash(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.CashReviewRequest body, @AuthenticationPrincipal User user) {
+        return refunds.reviewCash(refundId, body, user);
+    }
+
+    @PostMapping("/refunds/{refundId}/release-cash")
+    @PreAuthorize("hasRole('ADMIN')")
+    public com.hotel.backend.dto.response.PaymentRefundResponse releaseCash(@PathVariable String refundId,
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.releaseCashPayout(refundId, body, user);
     }
 
     @PostMapping("/refunds/{refundId}/begin-cash")
     public com.hotel.backend.dto.response.PaymentRefundResponse beginCash(@PathVariable String refundId,
-            @Valid @RequestBody Version body, @AuthenticationPrincipal User user) {
-        return refunds.beginCashPayout(refundId, body.version(), user);
+            @Valid @RequestBody CashDeskRequest body, @AuthenticationPrincipal User user) {
+        return refunds.beginCashPayout(refundId, body, user);
+    }
+
+    @PostMapping("/refunds/{refundId}/verify-payout")
+    public com.hotel.backend.dto.response.PaymentRefundResponse verifyPayout(@PathVariable String refundId,
+            @Valid @RequestBody com.hotel.backend.dto.request.VerifyPayoutRequest body, @AuthenticationPrincipal User user) {
+        return refunds.verifyPayout(refundId, body, user);
     }
 }

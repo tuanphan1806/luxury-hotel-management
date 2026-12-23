@@ -25,6 +25,8 @@ public record PublicPaymentResultResponse(
         Long receivedAmount,
         Long acceptedAmount,
         Long refundRequiredAmount,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        Boolean orderMatched,
         String message,
         String bankCode,
         String cardType,
@@ -55,13 +57,15 @@ public record PublicPaymentResultResponse(
                 transaction.getReservation().getId(),
                 transaction.getReservation().getReservationCode(),
                 transaction.getProvider(),
-                transaction.getStatus(),
+                Boolean.FALSE.equals(transaction.wholeStayQrMatched()) && safeRefundSummary.outstandingAmount() > 0
+                        ? PaymentStatus.REFUND_PENDING : transaction.getStatus(),
                 transaction.getPurpose(),
                 transaction.getAmount(),
-                transaction.getExpectedAmount(),
+                transaction.effectiveExpectedAmount(),
                 transaction.getReceivedAmount(),
                 transaction.getAcceptedAmount(),
                 transaction.getRefundRequiredAmount(),
+                transaction.wholeStayQrMatched(),
                 transaction.getMessage(),
                 transaction.getBankCode(),
                 transaction.getCardType(),
@@ -77,12 +81,7 @@ public record PublicPaymentResultResponse(
                 safeRefundSummary.latestChannel(),
                 safeRefundSummary.latestStatus(),
                 transaction.getPaidAtUtc(),
-                transaction.getExpiresAtUtc() != null
-                        ? transaction.getExpiresAtUtc().atOffset(java.time.ZoneOffset.UTC)
-                        : transaction.getExpiresAt() != null
-                        ? transaction.getExpiresAt()
-                        .atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"))
-                        .toOffsetDateTime()
-                        : null);
+                transaction.effectiveExpiryUtc() == null ? null
+                        : transaction.effectiveExpiryUtc().atOffset(java.time.ZoneOffset.UTC));
     }
 }

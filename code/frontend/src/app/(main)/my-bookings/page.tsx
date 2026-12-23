@@ -1,11 +1,14 @@
 "use client";
+
+import { bookingMessage, receiptMessage } from "@/lib/booking-messages";
 import { createSearchMatcher } from "@/lib/search-text";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { apiClient, authSession } from "@/lib/api";
+import { apiClient, getApiErrorStatus, verifyProfile } from "@/lib/api";
+import SessionCheckError from "@/components/auth/SessionCheckError";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import RefundRecipientForm, {
@@ -13,7 +16,7 @@ import RefundRecipientForm, {
   type RefundDestinationStatus,
   type RefundRoute,
 } from "@/components/refunds/RefundRecipientForm";
-import RefundProgressCard, { type CustomerRefund } from "@/components/refunds/RefundProgressCard";
+import RefundProgressCard, { focusRefundDetails, needsAccount, type CustomerRefund } from "@/components/refunds/RefundProgressCard";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import GuestPageHero from "@/components/guest/GuestPageHero";
 import BankAccountFields from "@/components/forms/BankAccountFields";
@@ -34,6 +37,9 @@ interface Booking {
   checkInDate: string;
   checkOutDate: string;
   totalAmount: number;
+  paidAmount?: number;
+  paymentPlan?: string;
+  requiredInitialPayment?: number;
   plannedTotalAmount: number;
   actualTotalAmount: number;
   projectedTotalAmount?: number;
@@ -47,7 +53,7 @@ interface Booking {
   checkoutAdditionalFee: number;
   discountAmount: number;
   taxAmount: number;
-  status: "DRAFT" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
+  status: "PAYMENT_PENDING" | "DRAFT" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
   guestCount: string;
   inHouseGuestCount: number;
   createdAt: string;
@@ -120,6 +126,9 @@ interface ApiReservation {
   checkIn?: string;
   checkOut?: string;
   totalAmount: number;
+  paidAmount?: number;
+  paymentPlan?: string;
+  requiredInitialPayment?: number;
   plannedTotalAmount?: number;
   actualTotalAmount?: number;
   projectedTotalAmount?: number;
@@ -158,6 +167,7 @@ const getApiErrorMessage = (error: unknown, fallback: string) =>
 export default function MyBookingsPage() {
   const { locale, localeTag, localize } = useLanguage();
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [profileUnavailable, setProfileUnavailable] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [myReviews, setMyReviews] = useState<MyReview[]>([]);
@@ -206,8 +216,11 @@ export default function MyBookingsPage() {
     try {
       // Access token nằm trong memory và refresh token là cookie HttpOnly,
       // do đó phải khôi phục phiên qua backend thay vì đọc cookie cũ.
-      const currentUser = await authSession.getCurrentUser(false);
-      if (!currentUser) {
+      try {
+        await verifyProfile();
+        setProfileUnavailable(false);
+      } catch (error) {
+        setProfileUnavailable(getApiErrorStatus(error) !== 401);
         setIsAuthenticated(false);
         setBookings([]);
         return;
@@ -262,6 +275,9 @@ export default function MyBookingsPage() {
             checkInDate: r.checkIn ? r.checkIn.substring(0, 16) : "",
             checkOutDate: r.checkOut ? r.checkOut.substring(0, 16) : "",
             totalAmount: r.totalAmount,
+            paidAmount: r.paidAmount,
+            paymentPlan: r.paymentPlan,
+            requiredInitialPayment: r.requiredInitialPayment,
             plannedTotalAmount: Number(r.plannedTotalAmount ?? r.totalAmount),
             actualTotalAmount: Number(r.actualTotalAmount ?? r.totalAmount),
             projectedTotalAmount: r.projectedTotalAmount == null
@@ -471,16 +487,6 @@ export default function MyBookingsPage() {
     return num.toLocaleString(localeTag) + " đ";
   };
 
-  const getStatusLabel = (status: Booking["status"]) => ({
-    DRAFT: localize("Chờ đặt cọc", "Awaiting deposit"),
-    CONFIRMED: localize("Đã xác nhận", "Confirmed"),
-    CANCELLATION_PENDING: localize("Chờ duyệt hủy", "Cancellation pending"),
-    CANCELLED: localize("Đã hủy", "Cancelled"),
-    CHECKED_IN: localize("Đang lưu trú", "Checked in"),
-    CHECKED_OUT: localize("Đã trả phòng", "Checked out"),
-    NO_SHOW: localize("Không đến", "No-show"),
-  }[status]);
-
   const getCancellationReason = (reason?: string) => {
     if (!reason) return localize("Không có lý do cụ thể.", "No specific reason provided.");
     if (locale === "vi") return reason;
@@ -506,6 +512,7 @@ export default function MyBookingsPage() {
         return "text-gray-700 bg-gray-50 border border-gray-200";
       case "CONFIRMED":
         return "text-blue-700 bg-blue-50 border border-blue-200";
+      case "PAYMENT_PENDING":
       case "DRAFT":
         return "text-amber-700 bg-amber-50 border border-amber-200";
       case "CANCELLED":
@@ -542,7 +549,7 @@ export default function MyBookingsPage() {
         case "ACTION_REQUIRED":
           return booking.status === "CANCELLATION_PENDING"
             || Boolean(booking.cancellationRefundPending)
-            || booking.refundDestinationStatus === "REQUIRED";
+            || (booking.refunds.length ? booking.refunds.some(needsAccount) : booking.refundDestinationStatus === "REQUIRED");
         case "COMPLETED":
           return booking.status === "CHECKED_OUT";
         case "CLOSED":
@@ -557,6 +564,22 @@ export default function MyBookingsPage() {
       .filter((booking) => matchesText(`${booking.bookingId} ${booking.roomName} ${booking.status}`))
       .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
   }, [bookingFilter, bookingSearch, bookings]);
+
+  // A payment link may point beyond page one. Only open an entry owned by this account.
+  const linkedBooking = React.useRef<number | null>(null);
+  useEffect(() => {
+    const id = Number(window.location.hash.match(/^#booking-([0-9]+)$/)?.[1]);
+    if (!id || linkedBooking.current === id) return;
+    const index = filteredBookings.findIndex(item => item.id === id);
+    if (index < 0) return;
+    linkedBooking.current = id;
+    setBookingPage(1 + Math.floor(index / BOOKINGS_PER_PAGE));
+    setExpandedBookingId(id);
+    requestAnimationFrame(() => {
+      const target = document.getElementById(`booking-${id}`);
+      focusRefundDetails(target);
+    });
+  }, [filteredBookings]);
 
   const bookingPageCount = Math.max(1, Math.ceil(filteredBookings.length / BOOKINGS_PER_PAGE));
   const visibleBookings = filteredBookings.slice((bookingPage - 1) * BOOKINGS_PER_PAGE, bookingPage * BOOKINGS_PER_PAGE);
@@ -615,6 +638,10 @@ export default function MyBookingsPage() {
         {isLoading ? (
           <div className="flex justify-center items-center py-20">
             <div className="w-10 h-10 border-4 border-primary-navy border-t-accent-gold rounded-full animate-spin"></div>
+          </div>
+        ) : profileUnavailable ? (
+          <div className="flex justify-center p-6">
+            <SessionCheckError retry={() => window.location.reload()} />
           </div>
         ) : !isAuthenticated ? (
           <div className="bg-white border border-[#0F2A43]/10 rounded-[2rem] p-12 text-center space-y-5 shadow-sm">
@@ -680,7 +707,7 @@ export default function MyBookingsPage() {
                   ["ALL", localize("Tất cả", "All"), bookings.length],
                   ["UPCOMING", localize("Sắp tới", "Upcoming"), bookings.filter((item) => item.status === "DRAFT" || item.status === "CONFIRMED").length],
                   ["STAYING", localize("Đang lưu trú", "Staying"), bookings.filter((item) => item.status === "CHECKED_IN").length],
-                  ["ACTION_REQUIRED", localize("Cần xử lý", "Action needed"), bookings.filter((item) => item.status === "CANCELLATION_PENDING" || item.cancellationRefundPending || item.refundDestinationStatus === "REQUIRED").length],
+                  ["ACTION_REQUIRED", localize("Cần xử lý", "Action needed"), bookings.filter((item) => item.status === "CANCELLATION_PENDING" || item.cancellationRefundPending || (item.refunds.length ? item.refunds.some(needsAccount) : item.refundDestinationStatus === "REQUIRED")).length],
                   ["COMPLETED", localize("Hoàn tất", "Completed"), bookings.filter((item) => item.status === "CHECKED_OUT").length],
                   ["CLOSED", localize("Đã đóng", "Closed"), bookings.filter((item) => item.status === "CANCELLED" || item.status === "NO_SHOW").length],
                 ] as Array<[BookingFilter, string, number]>).map(([value, label, count]) => (
@@ -715,6 +742,11 @@ export default function MyBookingsPage() {
             {visibleBookings.map((booking) => {
               const isCancellationRefundPending = Boolean(booking.cancellationRefundPending);
               const isExpanded = expandedBookingId === booking.id;
+              const missing = booking.refunds.filter(needsAccount);
+              const saveAccount: React.ComponentProps<typeof RefundRecipientForm>["onSaved"] = recipient =>
+                setBookings(current => current.map(item => item.id === booking.id
+                  ? { ...item, ...savedRecipientFields(item.refunds, recipient) }
+                  : item));
               const canRequestCancellation = !isCancellationRefundPending && (booking.status === "DRAFT" || booking.status === "CONFIRMED");
               const reviewedRoomTypeCount = booking.roomTypes.filter((roomType) => myReviews.some(
                 (review) => review.reservationId === booking.id && review.roomTypeId === roomType.roomTypeId,
@@ -723,7 +755,9 @@ export default function MyBookingsPage() {
               return (
                 <div
                   key={booking.bookingId}
-                  className="overflow-hidden rounded-[2rem] border border-[#0F2A43]/12 bg-[#FBFAF6] shadow-[0_12px_38px_rgba(15,42,67,0.08)] transition duration-300 hover:-translate-y-1 hover:shadow-[0_20px_55px_rgba(15,42,67,0.13)]"
+                  id={`booking-${booking.id}`}
+                  tabIndex={-1}
+                  className="scroll-mt-28 overflow-hidden rounded-[2rem] border border-[#0F2A43]/12 bg-[#FBFAF6] shadow-[0_12px_38px_rgba(15,42,67,0.08)] transition duration-300 hover:-translate-y-1 hover:shadow-[0_20px_55px_rgba(15,42,67,0.13)]"
                 >
                   {/* Left Side: Stay summary */}
                   <div className="p-6 sm:p-8 flex-1 space-y-4 min-w-0">
@@ -732,9 +766,9 @@ export default function MyBookingsPage() {
                         {booking.roomName}
                       </h3>
                       <span className={`text-[10px] font-bold px-3 py-1 rounded-full ${getStatusBadgeStyle(booking.status)}`}>
-                        {booking.rejectedByStaff ? localize("Đã từ chối", "Declined") : getStatusLabel(booking.status)}
+                        {bookingMessage(booking, localize)}
                       </span>
-                      {isCancellationRefundPending && (
+                      {isCancellationRefundPending && !booking.refunds.length && (
                         <span className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-900">
                           {booking.refundRoute === "CASH_AT_COUNTER"
                             ? localize("Chờ giao tiền hoàn", "Awaiting cash handover")
@@ -745,10 +779,11 @@ export default function MyBookingsPage() {
                       )}
                     </div>
 
+                    <p className="text-sm font-semibold text-[#0F2A43]">{receiptMessage(booking, localize, localeTag)}</p>
                     <div className="grid grid-cols-2 gap-3 text-xs lg:grid-cols-[0.9fr_1.45fr_0.7fr_0.85fr]">
                       <div className="rounded-[1rem] bg-[#EAE2D2] p-3">
                         <p className="text-[10px] text-text-light font-bold uppercase tracking-wider mb-1">{localize("Mã đặt phòng", "Booking code")}</p>
-                        <p className="font-bold text-primary-navy tracking-wide text-sm">{booking.bookingId}</p>
+                        <p className="break-all font-bold text-primary-navy tracking-wide text-sm">{booking.bookingId}</p>
                       </div>
                       <div className="rounded-[1rem] bg-[#EAE2D2] p-3">
                         <p className="text-[10px] text-text-light font-bold uppercase tracking-wider mb-1">{localize("Thời gian lưu trú", "Stay dates")}</p>
@@ -772,15 +807,24 @@ export default function MyBookingsPage() {
                       </div>
                     </div>
 
+                    {!isExpanded && missing.length > 0 && (
+                      <button type="button" className="min-h-11 rounded-lg bg-[#0F2A43] px-4 text-sm font-bold text-white"
+                        onClick={() => {
+                          setExpandedBookingId(booking.id);
+                          requestAnimationFrame(() => focusRefundDetails(document.getElementById(`booking-details-${booking.id}`)));
+                        }}>
+                        {localize("Bổ sung tài khoản nhận hoàn", "Add refund account")} · {missing.map(row => formatVND(row.amount)).join(" / ")}
+                      </button>
+                    )}
                     {isExpanded && (
-                      <div id={`booking-details-${booking.id}`} className="space-y-4 border-t border-[#0F2A43]/10 pt-5">
+                      <div id={`booking-details-${booking.id}`} tabIndex={-1} className="space-y-4 border-t border-[#0F2A43]/10 pt-5">
                         {booking.status === "CANCELLED" && (
                           <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm font-medium text-rose-950">
                             <strong>{localize("Chi tiết hủy", "Cancellation details")}:</strong> {getCancellationReason(booking.cancellationReason)}
                           </div>
                         )}
                         {booking.status === "CANCELLATION_PENDING" && !isCancellationRefundPending && <div className="rounded-xl border border-violet-200 bg-violet-50 p-4 text-sm font-medium text-violet-800">{localize("Yêu cầu hủy đang chờ khách sạn xác nhận. Phòng vẫn được giữ cho đến khi có quyết định.", "Your cancellation request is awaiting hotel confirmation. The room remains held until a decision is made.")}</div>}
-                        {isCancellationRefundPending && (
+                        {isCancellationRefundPending && !booking.refunds.length && (
                           <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" role="status">
                             <p className="font-bold">{booking.refundRoute === "CASH_AT_COUNTER"
                               ? localize("Khách sạn đang xử lý hoàn tiền mặt", "The hotel is processing a cash refund")
@@ -796,7 +840,7 @@ export default function MyBookingsPage() {
                             </p>
                           </div>
                         )}
-                        <RefundProgressCard refunds={booking.refunds} />
+                        <RefundProgressCard reservationId={booking.id} refunds={booking.refunds} onSaved={saveAccount} />
                         {booking.roomTypes.length > 0 && (
                           <section className="overflow-hidden rounded-2xl border border-[#0F2A43]/12 bg-white">
                             <header className="flex items-center justify-between gap-3 border-b border-[#0F2A43]/10 bg-[#F1F0EA] px-4 py-3 sm:px-5">
@@ -927,16 +971,13 @@ export default function MyBookingsPage() {
                             <p className="mt-1 leading-6">{localize("Các khoản hoàn QR và tiền mặt được theo dõi độc lập trong sổ đối soát.", "QR and cash refunds are tracked independently in the refund ledger.")}</p>
                           </div>
                         )}
-                        {(booking.refundRoute === "MANUAL_BANK_TRANSFER" || booking.refundRoute === "MIXED") && (
+                        {!booking.refunds.length && (booking.refundRoute === "MANUAL_BANK_TRANSFER" || booking.refundRoute === "MIXED") && (
                           <RefundRecipientForm
                             reservationId={booking.id}
-                            refunds={booking.refunds}
                             route={booking.refundRoute}
                             status={booking.refundDestinationStatus}
                             bankSummary={booking.refundBankSummary}
-                            onSaved={(recipient) => setBookings((current) => current.map((item) => item.id === booking.id
-                              ? { ...item, ...savedRecipientFields(item.refunds, recipient) }
-                              : item))}
+                            onSaved={saveAccount}
                           />
                         )}
                       </div>
@@ -951,7 +992,7 @@ export default function MyBookingsPage() {
                       onClick={() => setExpandedBookingId((current) => current === booking.id ? null : booking.id)}
                       className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-[#0F2A43]/16 bg-[#FBFAF6] px-5 text-sm font-bold text-[#0F2A43] transition hover:border-[#B8944F] hover:bg-white"
                     >
-                      {isExpanded ? localize("Thu gọn", "Show less") : booking.refundDestinationStatus === "REQUIRED" ? localize("Bổ sung thông tin hoàn", "Add refund details") : localize("Xem chi tiết", "View details")}
+                      {isExpanded ? localize("Thu gọn", "Show less") : !booking.refunds.length && booking.refundDestinationStatus === "REQUIRED" ? localize("Bổ sung thông tin hoàn", "Add refund details") : localize("Xem chi tiết", "View details")}
                       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={`h-4 w-4 shrink-0 transition-transform duration-200 ${isExpanded ? "rotate-180" : ""}`}>
                         <path d="m6 9 6 6 6-6" />
                       </svg>

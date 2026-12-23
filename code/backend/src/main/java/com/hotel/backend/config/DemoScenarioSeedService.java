@@ -546,8 +546,13 @@ public class DemoScenarioSeedService {
                         ? "OVERPAYMENT_AUTO_REFUND"
                         : "DEMO_FLEXIBLE_FULL_REFUND");
 
+        if (cash) ensureCashierShift(context.staff(), summary);
         PaymentRefund refund = refundRepository.saveAndFlush(
                 PaymentRefund.builder()
+                        .payoutStartedAt(cash ? toInstant(completedAt) : null)
+                        .payoutStartedBy(cash ? context.staff().getUsername() : null)
+                        .cashClaimUserId(cash ? context.staff().getId() : null)
+                        .cashClaimShiftId(cash ? summary.managedCashShiftId : null)
                         .paymentTransaction(payment)
                         .reservation(reservation)
                         .sourceType(scenario.refundMode()
@@ -593,7 +598,6 @@ public class DemoScenarioSeedService {
         summary.createdJournalEntries++;
 
         if (cash) {
-            ensureCashierShift(context.staff(), summary);
             cashierShiftService.recordCashRefund(
                     refund, context.staff());
         }

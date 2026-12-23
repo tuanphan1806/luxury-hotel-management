@@ -34,6 +34,9 @@ public interface PaymentTransactionRepository extends JpaRepository<PaymentTrans
 
     Optional<PaymentTransaction> findByTxnRef(String txnRef);
 
+    @Query("SELECT pt.reservation.id FROM PaymentTransaction pt WHERE pt.id = :id")
+    Optional<Long> findReservationIdByPaymentId(@Param("id") String id);
+
     @Query("SELECT pt.reservation.id FROM PaymentTransaction pt WHERE pt.txnRef = :txnRef")
     Optional<Long> findReservationIdByTxnRef(@Param("txnRef") String txnRef);
 

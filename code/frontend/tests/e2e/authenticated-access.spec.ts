@@ -25,7 +25,7 @@ async function loginThroughUi(page: Page, username: string) {
 
 test.describe("authenticated role and session boundaries", () => {
   test.beforeAll(requireIsolation);
-  test.describe.configure({ mode: "serial" });
+  test.describe.configure({ mode: "default" });
 
   test.beforeEach(({}, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-chrome", "Stateful account tests run once to avoid invalidating single-device staff sessions.");
@@ -109,5 +109,34 @@ test.describe("authenticated role and session boundaries", () => {
 
     expect(staleSession.status()).toBe(401);
     expect(currentSession.status()).toBe(200);
+  });
+
+  test("S08 a temporary profile failure on My bookings offers a safe return to the same account", async ({ page }, info) => {
+    let logins = 0;
+    page.on("request", r => {
+      if (r.url().endsWith("/auth/login")) logins++;
+    });
+    await loginThroughUi(page, "customer1");
+    await expect(page).toHaveURL(/\/$/);
+    const mine = () => page.waitForResponse(r => r.url().endsWith("/api/reservations/my") && r.status() === 200);
+    const initial = mine();
+    await page.goto("/my-bookings");
+    await initial;
+    let unavailable = true;
+    await page.route("**/api/user/me", route => unavailable
+      ? route.fulfill({ status: 503, json: {} }) : route.continue());
+    const failed = page.waitForResponse(r => r.url().endsWith("/api/user/me") && r.status() === 503);
+    await page.reload();
+    await failed;
+    const retry = page.getByRole("button", { name: "Thử lại", exact: true });
+    await expect(retry).toBeVisible();
+    await page.screenshot({ path: info.outputPath("guest-retry.png") });
+    const resumed = mine();
+    unavailable = false;
+    await retry.click();
+    await resumed;
+    await expect(page).toHaveURL(/\/my-bookings$/);
+    await expect(retry).toHaveCount(0);
+    expect(logins).toBe(1);
   });
 });

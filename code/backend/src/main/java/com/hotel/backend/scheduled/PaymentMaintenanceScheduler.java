@@ -3,6 +3,7 @@ package com.hotel.backend.scheduled;
 import com.hotel.backend.constant.PaymentStatus;
 import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.repository.PaymentTransactionRepository;
+import com.hotel.backend.util.PaymentUtil;
 import com.hotel.backend.service.PaymentSessionExpiryService;
 import com.hotel.backend.repository.ReservationRepository;
 import com.hotel.backend.service.BusinessMetricService;
@@ -73,7 +74,7 @@ public class PaymentMaintenanceScheduler {
     public void expirePendingTransactions() {
         var permit = pollGate.begin(MaintenancePollGate.Task.PAYMENT);
         if (permit.isEmpty()) return;
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         LocalDateTime legacyCutoff = now.minusMinutes(LEGACY_PENDING_TIMEOUT_MINUTES);
         List<String> candidates = paymentTransactionRepository.findExpiredPendingIds(
                 PaymentStatus.PENDING, now, legacyCutoff);

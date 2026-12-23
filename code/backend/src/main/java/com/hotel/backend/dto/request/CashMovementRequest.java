@@ -20,4 +20,10 @@ public class CashMovementRequest {
     @NotBlank(message = "Lý do thu/chi không được để trống")
     @Size(min = 5, max = 500, message = "Lý do phải từ 5 đến 500 ký tự")
     private String reason;
+
+    @Size(max = 80)
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String fundingReference;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+    private boolean externalHandoverConfirmed;
 }

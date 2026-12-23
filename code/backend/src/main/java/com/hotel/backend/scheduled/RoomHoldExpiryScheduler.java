@@ -1,6 +1,7 @@
 package com.hotel.backend.scheduled;
 
 import com.hotel.backend.repository.RoomHoldRepository;
+import com.hotel.backend.util.PaymentUtil;
 import com.hotel.backend.service.PaymentSessionExpiryService;
 import com.hotel.backend.service.BusinessMetricService;
 import lombok.RequiredArgsConstructor;
@@ -32,7 +33,7 @@ public class RoomHoldExpiryScheduler {
     public void expireHolds() {
         var permit = pollGate.begin(MaintenancePollGate.Task.HOLDS);
         if (permit.isEmpty()) return;
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         int cancelledReservations = 0;
 
         // Avoid bulk hold-first updates: they can interleave with a successful

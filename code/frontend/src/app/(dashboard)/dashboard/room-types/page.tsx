@@ -470,7 +470,7 @@ export default function RoomTypesManagement() {
                   id={`room-type-${field.key}`}
                   type="number"
                   min={field.allowZero ? "0" : "1"}
-                  step="1000"
+                  step="1"
                   required
                   value={formData[field.key]}
                   onChange={(event) => setFormData((current) => ({ ...current, [field.key]: event.target.value }))}

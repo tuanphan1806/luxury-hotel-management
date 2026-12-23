@@ -18,6 +18,7 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     Optional<PaymentRefund> findByProofAsset_Id(Long assetId);
 
 
+    boolean existsByRecipientId(String recipientId);
     boolean existsByRecipientIdAndIdNot(String recipientId, String refundId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -49,6 +50,9 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     List<PaymentRefund> findByPaymentTransaction_RoomFolioCollectionId(Long collectionId);
 
     List<PaymentRefund> findByPaymentTransactionId(String paymentTransactionId);
+
+    @Query("select r.refundCode from PaymentRefund r where r.id = :id")
+    Optional<String> findCode(@Param("id") String id);
 
     Optional<PaymentRefund> findByRefundCode(String refundCode);
 

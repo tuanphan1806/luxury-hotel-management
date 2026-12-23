@@ -67,9 +67,16 @@ async function fetchCatalog(url: string): Promise<unknown[]> {
   }
 }
 
-const getPublicList = async <T>(url: string): Promise<T[]> => {
+function freshList<T>(url: string): T[] | null {
   const cached = catalogCache.get(url);
-  if (cached && cached.expiresAt > Date.now()) return cached.data as T[];
+  return cached && cached.expiresAt > Date.now() ? cached.data as T[] : null;
+}
+
+export const cachedPublicRoomTypes = <T>() => freshList<T>(ROOM_TYPES_URL);
+
+const getPublicList = async <T>(url: string): Promise<T[]> => {
+  const cached = freshList<T>(url);
+  if (cached) return cached;
 
   const currentRequest = catalogRequestsInFlight.get(url);
   if (currentRequest) return currentRequest as Promise<T[]>;

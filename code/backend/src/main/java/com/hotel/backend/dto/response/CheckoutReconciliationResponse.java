@@ -18,11 +18,15 @@ public class CheckoutReconciliationResponse {
     private Long reservationId;
     private String reservationCode;
     private LocalDateTime calculatedAt;
+    private String paymentRevision;
+    private Long reservationVersion;
     private Long requiredAmount;
     private Long acceptedAmount;
     private Long reservedRefundAmount;
     private Long uncoveredRefundAmount;
+    private List<com.hotel.backend.constant.RefundChannel> previousRefundChannels;
     private Long outstandingAmount;
+    private Long privateSurplus;
     private Long deltaAmount;
     private PricingAlgorithmVersion pricingVersion;
     private Long plannedRoomCharge;
@@ -36,8 +40,12 @@ public class CheckoutReconciliationResponse {
     private Long checkoutAdditionalFee;
     private Long addOnServiceAmount;
     private boolean paymentPending;
+    private Long pendingWholeStayAmount;
+    private boolean qrMismatch;
     private boolean roomFolioInProgress;
     private boolean refundPending;
+    private String outdatedCheckoutRefundId;
+    private boolean checkoutPayoutNeedsReview;
     private CheckoutReconciliationStatus status;
     private List<String> blockingReasons;
 }

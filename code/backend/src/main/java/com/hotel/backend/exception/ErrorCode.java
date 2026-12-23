@@ -78,6 +78,9 @@ public enum ErrorCode {
     PRICING_QUOTE_MISMATCH(5084, "Báo giá không khớp với thông tin đặt phòng", HttpStatus.CONFLICT),
 
     // ── Cashier shifts / cash ledger ─────────────────────────
+    FINAL_QR_EXPIRED(5085, "Mã QR đã hết hạn hoặc đã hủy. Hãy tải lại đơn trước khi tạo mã mới.", HttpStatus.CONFLICT),
+    DESK_OPERATOR_CHANGED(5086, "Tài khoản đã đổi. Hãy tải lại trang và kiểm tra lịch sử trước khi tiếp tục.", HttpStatus.CONFLICT),
+    CASHIER_SHIFT_CHANGED(5087, "Ca thu ngân đã thay đổi. Hãy kiểm tra lại ca và số tiền trước khi xác nhận.", HttpStatus.CONFLICT),
     CASHIER_SHIFT_REQUIRED(5090, "Cần mở ca thu ngân trước khi thao tác tiền mặt", HttpStatus.CONFLICT),
     CASHIER_SHIFT_ALREADY_OPEN(5091, "Bạn đang có một ca thu ngân chưa đóng", HttpStatus.CONFLICT),
     CASHIER_SHIFT_NOT_FOUND(5092, "Không tìm thấy ca thu ngân", HttpStatus.NOT_FOUND),

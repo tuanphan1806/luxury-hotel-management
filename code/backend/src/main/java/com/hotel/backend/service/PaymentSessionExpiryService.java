@@ -9,6 +9,7 @@ import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.RoomHold;
+import com.hotel.backend.entity.User;
 import com.hotel.backend.dto.request.ManualRoomHoldReleaseRequest;
 import com.hotel.backend.dto.response.ReservationResponse;
 import com.hotel.backend.exception.AppException;
@@ -22,32 +23,33 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+
+import static com.hotel.backend.util.PaymentUtil.HOTEL_ZONE;
 
 @Service
 @RequiredArgsConstructor
 public class PaymentSessionExpiryService {
     static final String TIMEOUT_MESSAGE = "Phiên thanh toán đã hết hạn";
 
-    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
 
     private final SePayConfig sePayConfig;
     private final ReservationRepository reservationRepository;
     private final PaymentTransactionRepository transactionRepository;
     private final RoomHoldRepository roomHoldRepository;
     private final ReservationAuditService auditService;
+    private final PaymentReservationAccessPolicy accessPolicy;
 
     @Transactional
     public boolean timeout(String transactionId) {
-        return transition(transactionId, Transition.TIMEOUT);
+        return transition(transactionId, Transition.TIMEOUT, null, null);
     }
 
     @Transactional
-    public boolean abandon(String transactionId) {
-        return transition(transactionId, Transition.ABANDON);
+    public boolean abandon(String transactionId, User actor, String guestToken) {
+        return transition(transactionId, Transition.ABANDON, actor, guestToken);
     }
 
     /** Cancel a reservation that never opened a payment session. */
@@ -222,16 +224,20 @@ public class PaymentSessionExpiryService {
         return true;
     }
 
-    private boolean transition(String transactionId, Transition transition) {
-        PaymentTransaction snapshot = transactionRepository.findById(transactionId)
+    private boolean transition(String transactionId, Transition transition, User actor, String guestToken) {
+        // Avoid a stale managed payment while a concurrent receipt is taking the reservation lock.
+        Long reservationId = transactionRepository.findReservationIdByPaymentId(transactionId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy giao dịch thanh toán"));
         Reservation reservation = reservationRepository
-                .findByIdForUpdate(snapshot.getReservation().getId())
+                .findByIdForUpdate(reservationId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         PaymentTransaction payment = transactionRepository.findByIdForUpdate(transactionId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy giao dịch thanh toán"));
+        if (transition == Transition.ABANDON) {
+            accessPolicy.ensureCanAbandon(actor, reservation, payment.getPurpose(), guestToken);
+        }
         if (payment.getStatus() != PaymentStatus.PENDING) return false;
 
         LocalDateTime now = now();

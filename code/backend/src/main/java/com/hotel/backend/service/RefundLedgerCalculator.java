@@ -19,10 +19,13 @@ public class RefundLedgerCalculator {
     public RefundSummary summarize(
             List<PaymentRefund> refunds,
             Collection<RefundStatus> reservedStatuses) {
-        long completedAmount = refunds.stream()
-                .filter(refund -> refund.getStatus() == RefundStatus.SUCCEEDED)
-                .mapToLong(refund -> value(refund.getAmount()))
-                .sum();
+        var completedByChannel = new java.util.TreeMap<String, Long>();
+        for (var refund : refunds) {
+            if (refund.getStatus() != RefundStatus.SUCCEEDED) continue;
+            String channel = refund.getChannel() == null ? "OTHER" : refund.getChannel().name();
+            completedByChannel.merge(channel, value(refund.getAmount()), Math::addExact);
+        }
+        long completedAmount = completedByChannel.values().stream().reduce(0L, Math::addExact);
         long outstandingAmount = refunds.stream()
                 .filter(refund -> reservedStatuses.contains(refund.getStatus()))
                 .filter(refund -> refund.getStatus() != RefundStatus.SUCCEEDED)
@@ -35,6 +38,7 @@ public class RefundLedgerCalculator {
         return new RefundSummary(
                 completedAmount,
                 outstandingAmount,
+                java.util.Collections.unmodifiableMap(completedByChannel),
                 latest != null ? latest.getChannel() : null,
                 latest != null ? latest.getStatus() : null);
     }
@@ -91,6 +95,7 @@ public class RefundLedgerCalculator {
     public record RefundSummary(
             long completedAmount,
             long outstandingAmount,
+            java.util.Map<String, Long> completedByChannel,
             RefundChannel latestChannel,
             RefundStatus latestStatus) {}
 }

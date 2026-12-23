@@ -5,7 +5,8 @@ import React, { useCallback, useState, useEffect, useLayoutEffect, useMemo, useR
 import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { apiClient, cachedGet } from "@/lib/api";
+import { apiClient, cachedGet, getApiErrorStatus, invalidateGetCache } from "@/lib/api";
+import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import Toast from "@/components/UI/Toast";
 import Button from "@/components/UI/Button";
 import ViewportModal from "@/components/UI/ViewportModal";
@@ -40,6 +41,7 @@ interface RoomType {
 }
 
 interface RoomItem {
+  version?: number;
   id: number;
   roomName: string;
   floor: number;
@@ -74,6 +76,7 @@ interface ConfirmedReservation {
 }
 
 const getApiErrorMessage = (error: unknown, fallback: string) => {
+  if (error instanceof Error && !("response" in error)) return error.message || fallback;
   if (typeof error !== "object" || error === null || !("response" in error)) return fallback;
   const response = (error as { response?: { data?: { message?: unknown } } }).response;
   return typeof response?.data?.message === "string" ? response.data.message : fallback;
@@ -145,7 +148,7 @@ const ROOM_OPERATIONAL_STYLES: Record<RoomOperationalState, {
 export default function RoomsManagement() {
   const router = useRouter();
   const { localeTag, localize } = useLanguage();
-  const { isAdmin } = useDashboardRole();
+  const { isAdmin, operatorScope } = useDashboardRole();
   const [rooms, setRooms] = useState<RoomItem[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [confirmedReservations, setConfirmedReservations] = useState<ConfirmedReservation[]>([]);
@@ -200,7 +203,6 @@ export default function RoomsManagement() {
   const [swapTargetRoomName, setSwapTargetRoomName] = useState("");
   const [isSwapLoading, setIsSwapLoading] = useState(false);
   const [checkoutRoomId, setCheckoutRoomId] = useState<number | null>(null);
-  const [checkoutConfirmation, setCheckoutConfirmation] = useState<{ reservationId: number; reservationCode: string; roomCount: number } | null>(null);
 
   // US: Housekeeping & Maintenance state variables
   const [confirmCleanOpen, setConfirmCleanOpen] = useState(false);
@@ -249,11 +251,13 @@ export default function RoomsManagement() {
         cachedGet("/api/reservations"),
       ]);
 
+      let snapshot: RoomItem[] = [];
       if (roomsResult.status === "fulfilled" && Array.isArray(roomsResult.value.data)) {
         const enriched = (roomsResult.value.data as RoomItem[]).map((room) => ({
           ...room,
           maintenanceHistory: room.maintenanceHistory || []
         }));
+        snapshot = enriched;
         setRooms(enriched);
       } else {
         setRooms([]);
@@ -276,6 +280,7 @@ export default function RoomsManagement() {
       if ([roomsResult, typesResult, reservationsResult].some((result) => result.status === "rejected")) {
         showToast("Một phần dữ liệu vận hành chưa tải được. Các khu vực còn lại vẫn được giữ.", "error");
       }
+      return snapshot;
     } catch {
       showToast("Không thể tải danh sách phòng từ backend.", "error");
       setRooms([]);
@@ -474,10 +479,46 @@ export default function RoomsManagement() {
   };
 
   // Update Status directly
-  const handleStatusUpdate = async (roomId: number, status: RoomItem["status"]) => {
+  const changeRoom = async (room: RoomItem, path: string, target?: RoomItem) => {
+    if (!Number.isSafeInteger(room.version) || (target && !Number.isSafeInteger(target.version))) {
+      invalidateGetCache("/api/rooms");
+      await fetchData();
+      setIsSwapOpen(false);
+      setConfirmCleanOpen(false);
+      throw new Error("Thiếu phiên bản phòng. Hãy tải lại trang và kiểm tra phiên bản ứng dụng.");
+    }
+    const scope = [operatorScope, room.id, room.version, path, target?.id, target?.version].join(":");
     try {
-      const response = await apiClient.patch(`/api/rooms/${roomId}/status?status=${status}`);
-      const updatedRoom = response.data;
+      const result = await apiClient.patch<RoomItem>(`/api/rooms/${room.id}/${path}`,
+        target ? { targetRoomId: target.id } : undefined, {
+          params: { expectedVersion: room.version, targetVersion: target?.version },
+          headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) },
+        });
+      clearIdempotencyKey(scope);
+      return result.data;
+    } catch (error) {
+      const status = getApiErrorStatus(error);
+      if (status === 400 || status === 409 || !status || status >= 500) {
+        invalidateGetCache("/api/rooms");
+        await fetchData();
+        setConfirmCleanOpen(false);
+        setIsSwapOpen(false);
+        if (!status || status >= 500) {
+          throw new Error("Chưa nhận được kết quả. Hãy kiểm tra lại trạng thái phòng trước khi thử lại.");
+        }
+      }
+      throw error;
+    }
+  };
+
+  const handleStatusUpdate = async (room: RoomItem, status: RoomItem["status"]) => {
+    try {
+      const roomId = room.id;
+      const updatedRoom = await changeRoom(room, `status?status=${status}`);
+      if (updatedRoom.status !== status) {
+        await fetchData();
+        throw new Error("Trạng thái phòng đã thay đổi. Hãy kiểm tra lại danh sách.");
+      }
       setRooms((current) => current.map((room) => room.id === roomId ? { ...room, ...updatedRoom } : room));
       showToast(`Đã chuyển phòng sang ${status === "AVAILABLE" ? "Trống" : status === "BOOKED" ? "Đã đặt" : status === "MAINTENANCE" ? "Bảo trì" : "Đang có khách"}.`, "success");
       return true;
@@ -494,11 +535,20 @@ export default function RoomsManagement() {
 
     setIsSwapLoading(true);
     try {
-      await apiClient.patch(`/api/rooms/${swapSourceRoom.id}/transfer`, { targetRoomId: targetRoom.id });
+      const moved = await changeRoom(swapSourceRoom, "transfer", targetRoom);
       setIsSwapOpen(false);
       setSwapTargetRoomName("");
+      invalidateGetCache("/api/rooms");
+      const current = (await fetchData())?.find(room => room.id === targetRoom.id);
+      if (!current) {
+        showToast("Chưa xác minh được phòng sau khi chuyển. Hãy tải lại danh sách phòng.", "error");
+        return;
+      }
+      if (current.status !== "CHECKED_IN" || current.version !== moved.version) {
+        showToast("Phòng đã thay đổi sau khi chuyển. Hãy kiểm tra lại danh sách phòng.", "error");
+        return;
+      }
       showToast(`Đã chuyển khách từ phòng #${swapSourceRoom.roomName} sang #${targetRoom.roomName}.`, "success");
-      await fetchData();
     } catch (error: unknown) {
       showToast(getApiErrorMessage(error, "Không thể chuyển khách sang phòng mới."), "error");
     } finally {
@@ -521,11 +571,7 @@ export default function RoomsManagement() {
         0,
       );
       if (roomCount > 1) {
-        setCheckoutConfirmation({
-          reservationId,
-          reservationCode: reservation.reservationCode || `#${reservationId}`,
-          roomCount,
-        });
+        router.push(`/dashboard/reservations?roomFolioId=${reservationId}&roomId=${roomId}`);
       } else {
         router.push(`/dashboard/reservations?finalPaymentId=${reservationId}`);
       }
@@ -536,10 +582,14 @@ export default function RoomsManagement() {
     }
   };
 
-  const handleCleaningStatusUpdate = async (roomId: number, cleaningStatus: RoomCleaningStatus) => {
+  const handleCleaningStatusUpdate = async (room: RoomItem, cleaningStatus: RoomCleaningStatus) => {
     try {
-      const res = await apiClient.patch(`/api/rooms/${roomId}/cleaning-status?cleaningStatus=${cleaningStatus}`);
-      const updatedRoom = res.data;
+      const roomId = room.id;
+      const updatedRoom = await changeRoom(room, `cleaning-status?cleaningStatus=${cleaningStatus}`);
+      if (updatedRoom.cleaningStatus !== cleaningStatus) {
+        await fetchData();
+        throw new Error("Tình trạng vệ sinh đã thay đổi. Hãy kiểm tra lại danh sách.");
+      }
       setRooms(prev =>
         prev.map(r =>
           r.id === roomId
@@ -584,7 +634,7 @@ export default function RoomsManagement() {
 
   const handleConfirmCleanSubmit = async () => {
     if (!cleanTargetRoom) return;
-    const updated = await handleCleaningStatusUpdate(cleanTargetRoom.id, cleanTargetStatus);
+    const updated = await handleCleaningStatusUpdate(cleanTargetRoom, cleanTargetStatus);
     if (updated) {
       setConfirmCleanOpen(false);
     }
@@ -1047,7 +1097,7 @@ export default function RoomsManagement() {
                                   handleOpenMaintenanceForm(room);
                                   return;
                                 }
-                                void handleStatusUpdate(room.id, nextStatus);
+                                void handleStatusUpdate(room, nextStatus);
                               }}
                               aria-label={localize(`Trạng thái phòng ${room.roomName}`, `Room ${room.roomName} status`)}
                               title={localize("Đổi trạng thái phòng", "Change room status")}
@@ -1155,7 +1205,7 @@ export default function RoomsManagement() {
                         onChange={(event) => {
                           const nextStatus = event.target.value as RoomItem["status"];
                           if (nextStatus === "MAINTENANCE") handleOpenMaintenanceForm(room);
-                          else void handleStatusUpdate(room.id, nextStatus);
+                          else void handleStatusUpdate(room, nextStatus);
                         }}
                         aria-label={localize(`Trạng thái phòng ${room.roomName}`, `Room ${room.roomName} status`)}
                         className={`min-h-10 rounded-lg border px-2.5 text-[10px] font-bold focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] ${operationalStyle.control}`}
@@ -1416,31 +1466,6 @@ export default function RoomsManagement() {
         </ViewportModal>
       )}
 
-      {checkoutConfirmation && (
-        <ViewportModal
-          open
-          onClose={() => setCheckoutConfirmation(null)}
-          labelledBy="checkout-room-warning-title"
-          busy={checkoutRoomId !== null}
-          panelClassName="max-w-md"
-          backdropClassName="bg-[#091E30]/65"
-          zIndexClassName="z-[90]"
-        >
-          <section className="flex min-h-0 flex-col">
-            <header className="border-b border-[#0F2A43]/10 px-6 py-5">
-              <p className="text-xs font-bold uppercase tracking-[0.14em] text-rose-700">{localize("Xác nhận trả phòng toàn đơn", "Confirm full reservation checkout")}</p>
-              <h2 id="checkout-room-warning-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Đơn đặt phòng", "Reservation")} {checkoutConfirmation.reservationCode}</h2>
-            </header>
-            <div className="px-6 py-5 text-sm leading-6 text-[#66727C]">
-              {localize("Phòng này thuộc đơn có", "This room belongs to a reservation with")} <strong className="text-[#0F2A43]">{checkoutConfirmation.roomCount} {localize("phòng", "rooms")}</strong>. {localize("Tiếp tục sẽ mở đối soát và trả toàn bộ phòng trong đơn, không chỉ phòng đang chọn.", "Continuing opens reconciliation and checks out the entire reservation, not only the selected room.")}
-            </div>
-            <footer className="flex justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
-              <Button variant="secondary" onClick={() => setCheckoutConfirmation(null)}>{localize("Hủy", "Cancel")}</Button>
-              <Button variant="danger" onClick={() => router.push(`/dashboard/reservations?finalPaymentId=${checkoutConfirmation.reservationId}`)}>{localize("Mở đối soát toàn đơn", "Open reservation reconciliation")}</Button>
-            </footer>
-          </section>
-        </ViewportModal>
-      )}
 
       {/* TOAST alerts */}
       {toast && (

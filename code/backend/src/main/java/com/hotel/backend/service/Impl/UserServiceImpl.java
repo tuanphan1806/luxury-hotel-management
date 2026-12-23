@@ -49,6 +49,9 @@ import static com.hotel.backend.util.SecurityTokenHasher.sha256;
 public class UserServiceImpl implements UserService {
 
     // inject your repos/mappers here via constructor (Lombok handles it)
+    @org.springframework.beans.factory.annotation.Value("${app.email-verification-ttl-hours:48}")
+    private long verificationTtlHours;
+
     private final UserRepository userRepository;
     private final UserTokenRepository userTokenRepository;
     private final CustomerProfileLinkService customerProfileLinkService;
@@ -182,20 +185,47 @@ public class UserServiceImpl implements UserService {
 
     @Override
     @Transactional(rollbackFor=Exception.class)
-    public void update(UserUpdateRequest req,Long id) {
-        //get user by id
-        User user = getUserById(id);
+    public void update(UserUpdateRequest req, Long id, User actor) {
+        // Recheck the principal after waiting for a concurrent address/role edit.
+        // Admin edits lock both users in a stable order.
+        Long actorId = actor.getId();
+        User first = lockedUser(Math.min(id, actorId));
+        User last = id.equals(actorId) ? first : lockedUser(Math.max(id, actorId));
+        User user = first.getId().equals(id) ? first : last;
+        User current = first.getId().equals(actorId) ? first : last;
+        if (!current.isEnabled() || current.getSecurityVersion() != actor.getSecurityVersion()
+                || current.getType() != actor.getType()
+                || (current.getType() != UserType.ADMIN && (!actorId.equals(id)
+                    || !UserIdentityNormalizer.email(req.getEmail()).equals(UserIdentityNormalizer.email(user.getEmail()))
+                    || (req.getType() != null && req.getType() != user.getType())))) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Tài khoản đã thay đổi. Hãy đăng nhập lại trước khi cập nhật.");
+        }
         validateUniqueFieldsForUpdate(req, id);
         //set data
         user.setFullName(req.getFullName());
         user.setUsername(UserIdentityNormalizer.username(req.getUsername()));
-        user.setEmail(UserIdentityNormalizer.email(req.getEmail()));
+        String email = UserIdentityNormalizer.email(req.getEmail());
+        boolean emailChanged = !email.equals(UserIdentityNormalizer.email(user.getEmail()));
+        if (emailChanged) {
+            user.setEmail(email);
+            user.setEmailVerified(false);
+            user.setVerificationCode(null);
+            user.setVerificationExpiresAt(null);
+            user.setPasswordResetTokenHash(null);
+            user.setPasswordResetExpiresAt(null);
+            if (user.getStatus() != UserStatus.INACTIVE) {
+                user.setStatus(UserStatus.PENDING_VERIFICATION);
+                // The original creation date can precede this verification window by years.
+                user.setVerificationExpiresAt(java.time.LocalDateTime.now().plusHours(verificationTtlHours));
+            }
+        }
         UserType oldType = user.getType();
         boolean roleChanged = req.getType() != null && !req.getType().equals(oldType);
         if (roleChanged) {
             user.setType(req.getType());
-            invalidateSessions(user);
         }
+        if (roleChanged || emailChanged) invalidateSessions(user);
         user.setPhone(req.getPhone());
         user.setAddress(req.getAddress());
         if (req.getImageUrl() != null) {
@@ -209,6 +239,9 @@ public class UserServiceImpl implements UserService {
         //save to db
         userRepository.save(user);
         customerProfileLinkService.sync(user);
+        if (emailChanged && user.getStatus() == UserStatus.PENDING_VERIFICATION) {
+            eventPublisher.publishEvent(new UserRegisteredEvent(user.getId()));
+        }
         if (roleChanged) {
             reservationAuditService.recordTarget(
                     "USER", String.valueOf(user.getId()),
@@ -240,7 +273,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void changePassword(UserPasswordRequest req) {
-        User user = getUserById(req.getId());
+        User user = lockedUser(req.getId());
         if (!passwordEncoder.matches(req.getCurrentPassword(), user.getPassword())) {
             throw new InvalidDataException("Mật khẩu hiện tại không đúng");
         }
@@ -255,7 +288,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
-        User user = getUserById(id);
+        User user = lockedUser(id);
         UserStatus previousStatus = user.getStatus();
         // Đây là soft-delete. Giữ avatar ACTIVE để audit/khôi phục tài
         // khoản không bị mất file; chỉ release khi có hard-delete thật sự.
@@ -275,6 +308,10 @@ public class UserServiceImpl implements UserService {
     }
 
 
+    private User lockedUser(Long id) {
+        return userRepository.findLockedById(id).orElseThrow(() -> new ResourceNotFoundException("User not found"));
+    }
+
     private User getUserById(Long id){
         return userRepository.findById(id).orElseThrow(()->new ResourceNotFoundException("User not found"));
     }
@@ -285,7 +322,7 @@ public class UserServiceImpl implements UserService {
         if (!request.getPassword().equals(request.getConfirmPassword())) {
             throw new InvalidDataException("Mật khẩu và xác nhận mật khẩu không khớp");
         }
-        User user = getUserById(userId);
+        User user = lockedUser(userId);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         invalidateSessions(user);
         userRepository.save(user);

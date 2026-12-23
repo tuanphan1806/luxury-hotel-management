@@ -165,13 +165,13 @@ export default function FacilitiesPage() {
               </div>
               <div className="flex min-h-[9.5rem] flex-1 items-center justify-between gap-4 p-5">
                 <div>
-                <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.18em] text-[#80632F]">
+                <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.18em] text-[#705324]">
                   {facility.type?.toUpperCase() === "ROOM" ? localize("Tiện nghi trong phòng", "In-room facility") : localize("Tiện nghi chung", "Shared facility")}
                 </p>
                 <h3 className="font-serif text-2xl font-bold text-primary-navy">
                   {name}
                 </h3>
-                <p className="mt-2 line-clamp-2 text-sm font-medium leading-6 text-[#66727C]">{localize(facility.description, facility.descriptionEn) || localize("Thông tin đang được cập nhật.", "Information is being updated.")}</p>
+                <p className="mt-2 line-clamp-2 text-sm font-medium leading-6 text-[#505D67]">{localize(facility.description, facility.descriptionEn) || localize("Thông tin đang được cập nhật.", "Information is being updated.")}</p>
                 </div>
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#0F2A43]/14 bg-white/70 text-xl text-[#80632F] transition group-hover:translate-x-1 group-hover:border-[#B8944F] group-hover:bg-white" aria-hidden="true">
                   →

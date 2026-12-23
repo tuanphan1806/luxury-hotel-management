@@ -13,6 +13,8 @@ import java.time.LocalDateTime;
 @Data
 @Builder
 public class ReservationRefundResponse {
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean cancellationReceiptAvailable;
     private String refundId;
     private String refundCode;
     private Long refundVersion;
@@ -41,6 +43,8 @@ public class ReservationRefundResponse {
         var receipt = completed ? refund.getProofAsset() : null;
         return ReservationRefundResponse.builder()
                 .refundId(refund.getId())
+                .cancellationReceiptAvailable(refund.cancellationAllocation() && refund.requiresCashClaim()
+                        && refund.getStatus() == RefundStatus.SUCCEEDED ? Boolean.TRUE : null)
                 .refundCode(refund.getRefundCode())
                 .refundVersion(refund.getVersion())
                 .recipientContactPaused(refund.isRecipientContactPaused())
@@ -48,11 +52,12 @@ public class ReservationRefundResponse {
                 .waitingForRecipientCorrection(refund.isWaitingForRecipientCorrection())
                 .payoutReconciliationRequired(refund.isPayoutReconciliationRequired())
                 .recipientLocked(refund.isRecipientLocked())
-                .needsPayoutReview((refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
+                .needsPayoutReview(!refund.hasCashResponsibility() && (refund.getCancellationId() != null || refund.isPayoutReconciliationRequired()) && !completed && !refund.isVoidedByRestoration()
                         && refund.getNoPayoutVerifiedAt() == null && (refund.isPayoutReconciliationRequired() || refund.getPayoutStartedAt() != null || refund.isManualFallbackOpen()
                         || refund.getProofAsset() != null || refund.getStatus() == RefundStatus.FAILED || refund.getStatus() == RefundStatus.PROCESSING || refund.getStatus() == RefundStatus.MANUAL_REVIEW))
-                .verifiedUnpaid(refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
-                .bankSummary(refund.getRecipient() == null ? null
+                .verifiedUnpaid(!refund.hasCashResponsibility() && refund.getStatus() == RefundStatus.FAILED && refund.getNoPayoutVerifiedAt() != null)
+                .bankSummary(refund.getRecipient() == null
+                        || (!refund.isRecipientLocked() && refund.needsRecipientConfirmation()) ? null
                         : refund.getRecipient().getBankName() + " ****" + refund.getRecipient().getAccountNumberLast4())
                 .completionMethod(refund.getCompletionMethod())
                 .channel(refund.getChannel())

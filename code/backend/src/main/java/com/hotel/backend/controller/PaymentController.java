@@ -99,8 +99,8 @@ public class PaymentController {
                 "PAYMENT_TRANSACTION",
                 () -> paymentService.createPayment(request, httpRequest, currentUser, guestToken),
                 PaymentResponse::getTransactionId,
-                transactionId -> paymentService.replayPaymentResponse(
-                        transactionId, currentUser, guestToken));
+                transactionId -> paymentService.replayOnlinePayment(
+                        request, transactionId, currentUser, guestToken));
         response.setPaymentUrl(frontendBaseUrl.replaceAll("/+$", "")
                 + "/booking/payment-result?transactionId=" + response.getTransactionId());
         return ResponseEntity.ok(response);
@@ -138,7 +138,22 @@ public class PaymentController {
         return ResponseEntity.ok(Map.of("success", true));
     }
 
-    @GetMapping("/sepay/events/review")
+    @GetMapping(value = "/sepay/events/review", params = {"page", "!target"})
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<SePayService.ReviewPage> getSePayReviewPage(
+            @RequestParam int page, @RequestParam(defaultValue = "10") int size,
+            @RequestParam(defaultValue = "") String q) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(sePayService.reviewPage(q, page, size));
+    }
+
+    @GetMapping(value = "/sepay/events/review", params = {"target", "!page"})
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ResponseEntity<List<SePayService.MatchTarget>> findSePayMatchTargets(@RequestParam String target) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(sePayService.matchTargets(target));
+    }
+
+    @GetMapping(value = "/sepay/events/review", params = {"!page", "!q", "!target"})
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<List<SePayReviewEventResponse>> getSePayReviewQueue() {
         return ResponseEntity.ok()
@@ -270,8 +285,11 @@ public class PaymentController {
                 "PAYMENT_TRANSACTION",
                 () -> paymentService.createCashPayment(request, httpRequest, currentUser),
                 PaymentResponse::getTransactionId,
-                transactionId -> paymentService.replayPaymentResponse(
-                        transactionId, currentUser, null));
+                transactionId -> {
+                    var receipt = paymentService.replayPaymentResponse(transactionId, currentUser, null);
+                    receipt.setReplayed(true);
+                    return receipt;
+                });
         return ResponseEntity.ok(response);
     }
 
@@ -291,8 +309,10 @@ public class PaymentController {
 
     @PostMapping("/result/{transactionId}/abandon")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void abandonPendingPayment(@PathVariable String transactionId) {
-        paymentService.abandonPendingPayment(transactionId);
+    public void abandonPendingPayment(@PathVariable String transactionId,
+            @AuthenticationPrincipal User currentUser,
+            @RequestHeader(value = "X-Guest-Token", required = false) String guestToken) {
+        paymentService.abandonPendingPayment(transactionId, currentUser, guestToken);
     }
 
     /**
@@ -390,17 +410,17 @@ public class PaymentController {
             @RequestHeader(value = "X-Guest-Token", required = false) String guestToken) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(refundRecipientService.getMaskedForRefund(
+                .body(refundRecipientService.getRecipientForDisplay(
                         refundId, currentUser, guestToken));
     }
 
     @GetMapping("/refund/{refundId}/manual-details")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     public ResponseEntity<ManualRefundDetailsResponse> getManualRefundDetails(
-            @PathVariable String refundId) {
+            @PathVariable String refundId, @RequestHeader(value="X-Payout-Screen", required=false) String screen) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(paymentRefundService.getManualDetails(refundId));
+                .body(paymentRefundService.getManualDetails(refundId, screen));
     }
 
     @PatchMapping("/refund/{refundId}/confirm")

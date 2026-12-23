@@ -32,7 +32,7 @@ interface UserItem {
   phone?: string | null;
   address?: string | null;
   type: UserRole;
-  status: "ACTIVE" | "INACTIVE";
+  status: "ACTIVE" | "INACTIVE" | "PENDING_VERIFICATION";
   imageUrl?: string;
 }
 

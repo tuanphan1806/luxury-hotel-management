@@ -233,7 +233,8 @@ public class PricingV2LifecycleService {
                     lineGuestCountOverrides.get(reservationLine.getId());
             DepartedRoomCharges departed = DepartedRoomCharges.from(reservationLine);
             int effectiveLineGuestCount = overriddenGuestCount != null
-                    ? overriddenGuestCount + departed.guests()
+                    // A handover freezes the price while its guests still appear in the live count.
+                    ? overriddenGuestCount + Reservation.departedGuests(List.of(reservationLine))
                     : latest.getLineGuestCount();
             int maximumLineGuests = Math.multiplyExact(
                     latest.getMaxGuestsSnapshot(),
@@ -297,16 +298,19 @@ public class PricingV2LifecycleService {
                         departed.withActiveExtras(commitment.getExtraGuestCharge(), commitment.getExtraGuestCount()),
                         usageExtra);
             } else {
-                // Check-in and non-early/late transitions must never lower the
-                // currently committed obligation.
-                finalRoomCharge = maxMoney(
-                        latest.getFinalRoomCharge(),
-                        roomFloor, usageRoom);
+                // Handover fixes a room before a departure snapshot is written. Apply the
+                // previous price floor to the active share, preserving the locked amount.
+                boolean frozen = reservationLine.getRooms().stream()
+                        .anyMatch(room -> room.getDeparture() == null && room.terms().handoverPrice() != null);
+                BigDecimal previousRoom = latest.getFinalRoomCharge();
+                BigDecimal previousExtra = latest.getExtraGuestCharge();
+                if (frozen) {
+                    previousRoom = previousRoom.min(departed.withActiveRooms(previousRoom));
+                    previousExtra = previousExtra.min(departed.withActiveExtras(previousExtra, latest.getExtraGuestCount()));
+                }
+                finalRoomCharge = maxMoney(previousRoom, roomFloor, usageRoom);
                 finalExtraGuestCharge = allowExtraGuestCorrection
-                        ? money(usageExtra)
-                        : maxMoney(
-                                latest.getExtraGuestCharge(),
-                                usageExtra);
+                        ? money(usageExtra) : maxMoney(previousExtra, usageExtra);
             }
             BigDecimal latestBase = money(latest.getFinalRoomCharge())
                     .add(money(latest.getExtraGuestCharge()));

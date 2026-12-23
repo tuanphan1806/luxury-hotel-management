@@ -57,7 +57,7 @@ class PasswordResetServiceTest {
                 .status(UserStatus.ACTIVE)
                 .build();
         user.setId(7L);
-        when(userRepository.findByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
+        when(userRepository.findLockedByEmailIgnoreCase("guest@example.com")).thenReturn(Optional.of(user));
         when(userRepository.saveAndFlush(any(User.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         passwordResetService.requestReset(" Guest@Example.com ");
@@ -95,7 +95,7 @@ class PasswordResetServiceTest {
 
     @Test
     void unknownEmailDoesNotRevealAccountOrSendMail() {
-        when(userRepository.findByEmailIgnoreCase("missing@example.com")).thenReturn(Optional.empty());
+        when(userRepository.findLockedByEmailIgnoreCase("missing@example.com")).thenReturn(Optional.empty());
 
         passwordResetService.requestReset("missing@example.com");
 

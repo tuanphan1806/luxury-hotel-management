@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { requireIsolation } from "../qa/require-isolation";
-import { openStaffShift } from "../qa/staff-shift";
+import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { settleThroughSignedWebhook } from "../qa/sepay-fixture";
-import { createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
+import { roomSnapshots, type OccupiedSlot, createFolioStay, qaData as json, type QaRoom as Room, type QaStay as Stay } from "../qa/room-folio-stay";
+import { orderedQaRooms } from "../qa/fixture-rooms";
 
-type Slots = { occupied: { id: number; name: string }[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
+type Slots = { occupied: OccupiedSlot[]; services: { id: number; quantity: number; amount: number }[]; remainingFee: number; folios: Folio[] };
 type Folio = { slotId: number; billingMode: string; roomCharge: number; extraCharge: number; serviceCharge: number; additionalFee: number; cashCollected: number; qrCollected: number; allocatedPayment: number; number: string };
 type QaPayment = { transactionId: string; transactionReference: string; transferContent: string; expectedAmount: number; status: string };
-type Quote = { total: number; cashDue: number; availableCredit: number; serviceCharge: number };
+type Quote = { paymentRevision: string; total: number; cashDue: number; availableCredit: number; serviceCharge: number };
 type Invoice = { totalAmount: number; netPaidAmount: number; actualRoomCharge: number; extraGuestCharge: number; checkoutAdditionalFee: number; addOnServiceAmount: number; balanceAmount: number; separatelySettledAmount: number; roomFolios: Folio[] };
 
 test("three-room folio, shared bill, housekeeping and cashier reconciliation", async ({ page, request }, info) => {
@@ -22,34 +23,33 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   });
   const desktop = { width: 1440, height: 1040 };
   await page.setViewportSize(desktop);
+  const { accessToken: admin } = await json<{ accessToken: string }>(await request.post(api + "/auth/login", { data: { username: "admin", password: "123456" } }));
+  const cashier = await createShiftStaff(request, admin);
   await page.goto("/login");
   await expect(page.getByText("Đang kiểm tra phương thức đăng nhập...", { exact: true })).toBeHidden({ timeout: 30_000 });
-  await page.locator("#login-email").fill("staff2");
-  await page.locator("#login-password").fill("123456");
+  await page.locator("#login-email").fill(cashier.username);
+  await page.locator("#login-password").fill(cashier.password);
   const loggedIn = page.waitForResponse(r => r.request().method() === "POST" && r.url().includes("/auth/login"));
   await page.getByRole("button", { name: "Đăng nhập", exact: true }).click();
   const staff = (await (await loggedIn).json()).accessToken as string;
-  const { accessToken: admin } = await json<{ accessToken: string }>(await request.post(api + "/auth/login", { data: { username: "admin", password: "123456" } }));
   const closeShift = await openStaffShift(request, admin, staff);
   const headers = { Authorization: "Bearer " + staff };
-  // Full-page navigation rotates this synthetic operator's device session. Reuse its current access token.
-  page.on("request", req => {
-    if (req.url().startsWith("http://localhost:13000/backend_proxy/api/")) {
-      const current = req.headers().authorization;
-      if (current?.startsWith("Bearer ")) headers.Authorization = current;
-    }
-  });
-  page.on("response", async response => {
-    if (response.url() !== "http://localhost:13000/backend_proxy/auth/refresh-token" || !response.ok()) return;
-    const refreshed = await response.json();
-    if (typeof refreshed.accessToken === "string") headers.Authorization = "Bearer " + refreshed.accessToken;
-  });
+  const openReservation = async (code: string) => {
+    const profile = page.waitForResponse(response => response.url().endsWith("/api/user/me") && response.ok());
+    await page.goto("/dashboard/reservations?reservationCode=" + code);
+    const restored = await profile;
+    expect((await restored.json()).data.username).toBe(cashier.username);
+    const authorization = await restored.request().headerValue("authorization");
+    expect(authorization).toMatch(/^Bearer .+/);
+    headers.Authorization = authorization!;
+  };
+  try {
   const post = (path: string, data: unknown, key: string = randomUUID()) =>
     request.post(api + path, { data, headers: { ...headers, "Idempotency-Key": key } });
   const patch = (path: string, data: unknown) =>
     request.patch(api + path, { data, headers: { ...headers, "Idempotency-Key": randomUUID() } });
   const get = <T>(path: string) => request.get(api + path, { headers }).then(r => json<T>(r));
-  const rooms = await get<Room[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN");
+  const rooms = orderedQaRooms(await get<Room[]>("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN"));
   const selected = rooms.filter(r => rooms.filter(o => o.roomTypeId === r.roomTypeId).length >= 3);
   const three = selected.filter(r => r.roomTypeId === selected[0]?.roomTypeId).slice(0, 3);
   expect(three).toHaveLength(3);
@@ -59,16 +59,20 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     additionalFee: fee, reasonCode: "QA_EXTRA_FEE", reason: "Kiểm thử phân bổ phụ phí của đoàn",
   });
   const payRemaining = async (stay: Stay) => {
-    const before = await get<{ requiredAmount: number; acceptedAmount: number; outstandingAmount: number }>(base(stay) + "/checkout-reconciliation");
+    const before = await get<{ requiredAmount: number; acceptedAmount: number; outstandingAmount: number; paymentRevision: string }>(base(stay) + "/checkout-reconciliation");
     expect(before.outstandingAmount).toEqual(before.requiredAmount - before.acceptedAmount);
     if (before.outstandingAmount > 0) {
-      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT" }));
+      const payment = await json<{ acceptedAmount: number }>(await post("/api/payments/cash", { bookingId: stay.id, purpose: "FINAL_PAYMENT", expectedAmount: before.outstandingAmount, paymentRevision: before.paymentRevision }));
       expect(payment.acceptedAmount).toBe(before.outstandingAmount);
     }
     await json(await patch("/api/reservations/check-out/" + stay.id, {}));
     return get<Invoice>(base(stay) + "/invoice");
   };
-  const clean = async (roomId: number) => { await json(await request.patch(api + "/api/rooms/" + roomId + "/cleaning-status", { headers, params: { cleaningStatus: "CLEAN" } })); };
+  const clean = async (roomId: number) => {
+    const path = "/api/rooms/" + roomId;
+    const { version } = await get<{version:number}>(path);
+    await json(await patch(path + "/cleaning-status?cleaningStatus=CLEAN&expectedVersion=" + version, {}));
+  };
   const unit = await create(three, "Đoàn Minh An", 20000);
   const path = base(unit);
   const departures = path + "/room-departures";
@@ -81,7 +85,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(options.occupied).toHaveLength(3);
   const first = options.occupied[0];
   const endpoint = departures + "/" + first.id;
-  const selection = { services: [{ orderId: service.id, quantity: 1 }], additionalFee: 15000 };
+  const selection = { expectedRooms: roomSnapshots([first]), services: [{ orderId: service.id, quantity: 1 }], additionalFee: 15000 };
   expect((await post(endpoint + "/quote", selection)).status()).toBe(400);
   for (const status of ["CONFIRMED", "FULFILLED"]) await json(await patch(path + "/services/" + service.id + "/status", { status }));
   const quote = await json<Quote>(await post(endpoint + "/quote", selection));
@@ -92,7 +96,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(reservedCredit.cashDue).toBe(quote.total);
   expect((await post(endpoint + "/quote", {...selection, useCredit: 20001})).status()).toBe(400);
   expect((await post(endpoint + "/quote", { ...selection, additionalFee: 45001 })).status()).toBe(400);
-  const command = { billingMode: "SEPARATE", selection, expectedTotal: quote.total, cashReceived: quote.cashDue };
+  const command = { billingMode: "SEPARATE", selection, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, cashReceived: quote.cashDue };
   expect((await post(endpoint, { ...command, cashReceived: quote.cashDue - 1 })).status()).toBe(400);
   const pending = await json<{transactionId: string; status: string}>(await post("/api/payments/create", {
     bookingId: unit.id, purpose: "FINAL_PAYMENT", provider: "SEPAY",
@@ -104,8 +108,10 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await post("/api/payments/result/" + pending.transactionId + "/abandon", {})).status()).toBe(204);
 
-  await page.goto("/dashboard/reservations?reservationCode=" + unit.reservationCode);
-  const individual = page.getByRole("button", { name: "Trả từng căn", exact: true });
+  await openReservation(unit.reservationCode);
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  await page.getByRole("tab",{name:"Theo căn"}).click();
+  const individual = page.getByRole("button", { name: "Trả nhóm căn", exact: true });
   await expect(individual).toBeVisible({ timeout: 30_000 });
   await individual.scrollIntoViewIfNeeded();
   await capture("01-dashboard.png");
@@ -147,11 +153,31 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await page.getByRole("button", {name: "Hủy QR và về phiếu phòng"}).click();
   await expect(qr).toBeVisible({timeout: 30000});
   expect((await get<QaPayment>("/api/payments/" + cancelled.transactionId)).status).toBe("CANCELLED");
+  // A full document reload loses in-memory credentials. Authenticate the cashier at cancellation.
+  const reloaded = await createQr();
+  expect(reloaded.transactionId).not.toBe(cancelled.transactionId);
+  await page.reload();
+  await expect(page.getByRole("button", {name:"Tài khoản", exact:true})).toBeVisible();
+  const restoredProfile = page.waitForResponse(r => r.url().endsWith("/api/user/me") && r.ok());
+  const abandon = page.waitForResponse(r => r.request().method() === "POST"
+    && r.url().endsWith("/api/payments/result/" + reloaded.transactionId + "/abandon"));
+  await page.getByRole("button", {name: "Hủy QR và về phiếu phòng"}).click();
+  const profile = (await (await restoredProfile).json()).data;
+  expect(profile.username).toBe(cashier.username);
+  const abandoned = await abandon;
+  expect(abandoned.status()).toBe(204);
+  expect(await abandoned.request().headerValue("X-Desk-Operator")).toBe("STAFF:" + profile.id);
+  const authorization = await abandoned.request().headerValue("authorization");
+  expect(authorization).toMatch(/^Bearer .+/);
+  headers.Authorization = authorization!;
+  await expect(qr).toBeVisible({timeout: 30000});
+  expect((await get<QaPayment>("/api/payments/" + reloaded.transactionId)).status).toBe("CANCELLED");
   const payment = await createQr();
+  expect(payment.transactionId).not.toBe(reloaded.transactionId);
   expect(payment.transactionId).not.toBe(cancelled.transactionId);
   await expect(page.getByRole("heading", {name: "Thanh toán phiếu phòng"})).toBeVisible();
   expect((await get<Slots>(departures)).occupied).toHaveLength(3);
-  expect((await post("/api/payments/cash", {bookingId: unit.id, purpose: "FINAL_PAYMENT"})).status()).toBe(400);
+  expect((await post("/api/payments/cash", {bookingId: unit.id, purpose: "FINAL_PAYMENT", expectedAmount: quote.cashDue})).status()).toBe(400);
   expect((await get<{roomFolioInProgress: boolean}>(path + "/checkout-reconciliation")).roomFolioInProgress).toBe(true);
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await post(departures + "/quote", {slotIds: [options.occupied[1].id], selection})).status()).toBe(400);
@@ -169,7 +195,11 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await expect(page.getByRole("heading", {name: "Phiếu trả phòng"})).toBeVisible();
   await capture("04-phieu-can.png");
   const key = await saved.request().headerValue("idempotency-key");
-  expect((await json<Folio>(await post(endpoint, {...command, cashReceived: 0}, key!))).number).toBe(folio.number);
+  const issued = saved.request().postDataJSON().command;
+  expect(issued).toMatchObject({ ...command, cashReceived: 0, paymentRevision: expect.any(String) });
+  expect(issued.paymentRevision).not.toBe(command.paymentRevision);
+  expect((await post(endpoint, { ...command, cashReceived: 0 }, key!)).status()).toBe(409);
+  expect((await json<Folio>(await post(endpoint, issued, key!))).number).toBe(folio.number);
   expect((await post(endpoint, command)).status()).toBe(400);
   expect((await setFee(unit, 14999)).status()).toBe(400);
   options = await get<Slots>(departures);
@@ -181,9 +211,13 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   await clean(roomA.id);
   const newStay = await create([roomA], "Khách nhận lại căn", 0);
   await page.getByRole("button", {name: "Đóng", exact: true}).click();
-  await page.goto("/dashboard/reservations?reservationCode=" + newStay.reservationCode);
+  await openReservation(newStay.reservationCode);
   await expect(page.getByRole("button", {name: "Đối soát & trả phòng", exact: true})).toBeVisible();
+  await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+  await expect(page.getByTestId("checkout-modal")).toBeVisible();
+  await expect(page.getByRole("tab",{name:"Theo căn"})).toHaveCount(0);
   await expect(individual).toHaveCount(0);
+  await page.getByRole("button",{name:"Đóng hộp thoại đối soát"}).click();
   const single = await get<Slots>(base(newStay) + "/room-departures");
   expect((await post(base(newStay) + "/room-departures/" + single.occupied[0].id + "/quote", { services: [], additionalFee: 0 })).status()).toBe(400);
 
@@ -198,7 +232,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(invoice.totalAmount - invoice.separatelySettledAmount).toBe(beforeFinal.outstandingAmount);
   expect(invoice.balanceAmount).toBe(0);
   expect(invoice.netPaidAmount).toBe(invoice.totalAmount);
-  await page.goto("/dashboard/reservations?reservationCode=" + unit.reservationCode);
+  await openReservation(unit.reservationCode);
   await page.getByRole("button", {name: "In hóa đơn", exact: true}).click();
   const docs = page.getByRole("combobox", {name: "Chứng từ cần in"});
   const fullInvoice = page.getByRole("dialog");
@@ -240,9 +274,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   const pair = await create(three.slice(0, 2), "Đoàn trả sau", 0);
   const pairPath = base(pair) + "/room-departures";
   const pairSlots = await get<Slots>(pairPath);
-  const selection2 = {services: [], additionalFee: 0};
+  const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(pairSlots.occupied)};
   const pairQuotes = await Promise.all(pairSlots.occupied.map(s => post(pairPath + "/" + s.id + "/quote", selection2).then(r => json<Quote>(r))));
-  const attempts = await Promise.all(pairSlots.occupied.map((s, i) => post(pairPath + "/" + s.id, {billingMode: "GROUP", selection: selection2, expectedTotal: pairQuotes[i].total, cashReceived: 0})));
+  const attempts = await Promise.all(pairSlots.occupied.map((s, i) => post(pairPath + "/" + s.id, {billingMode: "GROUP", selection: selection2, paymentRevision: pairQuotes[i].paymentRevision, expectedTotal: pairQuotes[i].total, cashReceived: 0})));
   expect(attempts.map(r => r.status()).sort()).toEqual([200, 400]);
   const groupFolio = await json<Folio>(attempts.find(r => r.ok())!);
   expect(groupFolio.allocatedPayment).toBe(0);
@@ -254,16 +288,21 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   // Each departing guest gets their own paid folio, including the very last room.
   async function departSeparately(stay: Stay, slot: number) {
     const endpoint = base(stay) + "/room-departures/" + slot;
+    const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(
+      (await get<Slots>(base(stay) + "/room-departures")).occupied.filter(s => s.id === slot))};
     const price = await json<Quote>(await post(endpoint + "/quote", selection2));
     if (price.cashDue > 0) {
       const paymentPath = base(stay) + "/room-departures/payments";
-      const command = {slotIds: [slot], tender: {provider: "CASH", selection: selection2, expectedTotal: price.total, expectedDue: price.cashDue}};
+      const command = {slotIds: [slot], tender: {provider: "CASH", selection: selection2, paymentRevision: price.paymentRevision, expectedTotal: price.total, expectedDue: price.cashDue}};
       const key = randomUUID();
       const first = await json<QaPayment>(await post(paymentPath, command, key));
       expect((await json<QaPayment>(await post(paymentPath, command, key))).transactionId).toBe(first.transactionId);
       expect((await post(paymentPath, command)).status()).toBe(400);
     }
+    const received = await json<Quote>(await post(endpoint + "/quote", selection2));
+    expect(received.cashDue).toBe(0);
     const result = await json<Folio>(await post(endpoint, {billingMode: "SEPARATE", selection: selection2,
+      paymentRevision: received.paymentRevision,
       expectedTotal: price.total, cashReceived: 0}));
     expect(result.cashCollected).toBe(price.cashDue);
     return result;
@@ -278,7 +317,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(splitInvoice.balanceAmount).toBe(0);
   for (const room of three) await clean(room.id);
 
-  const four = [...three, rooms.find(r => !three.some(other => r.id === other.id))!];
+  const otherType = rooms.find(r => r.roomTypeId !== three[0].roomTypeId);
+  expect(otherType, "The mixed group must include a second room type").toBeDefined();
+  const four = [...three, otherType!];
   const mixed = await create(four, "Đoàn bốn căn", 0);
   const mixedSlots = await get<Slots>(base(mixed) + "/room-departures");
   for (const room of mixedSlots.occupied.slice(0, 2)) await departSeparately(mixed, room.id);
@@ -305,15 +346,20 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   // One separate receipt can cover a chosen subset; unrelated rooms remain occupied.
   async function batch(stay: Stay, ids: number[], mode: "SEPARATE" | "GROUP", payByQr = false) {
     const endpoint = base(stay) + "/room-departures";
+    const selection2 = {services: [], additionalFee: 0, expectedRooms: roomSnapshots(
+      (await get<Slots>(endpoint)).occupied.filter(s => ids.includes(s.id)))};
     const quote = await json<Quote>(await post(endpoint + "/quote", {slotIds: ids, billingMode: mode, selection: selection2}));
     if (payByQr) {
-      const tender = {provider: "SEPAY", selection: selection2, expectedTotal: quote.total, expectedDue: quote.cashDue};
+      const tender = {provider: "SEPAY", selection: selection2, paymentRevision: quote.paymentRevision, expectedTotal: quote.total, expectedDue: quote.cashDue};
       const payment = await json<QaPayment>(await post(endpoint + "/payments", {slotIds: ids, tender}));
       expect(payment.expectedAmount).toBe(quote.cashDue);
       expect(quote.cashDue).toBeGreaterThan(0);
       await settleThroughSignedWebhook(request, payment, 102);
     }
-    const command = {billingMode: mode, selection: selection2, expectedTotal: quote.total,
+    const reviewed = payByQr ? await json<Quote>(await post(endpoint + "/quote",
+      {slotIds:ids, billingMode:mode, selection:selection2})) : quote;
+    expect(reviewed.total).toBe(quote.total);
+    const command = {billingMode: mode, selection: selection2, paymentRevision: reviewed.paymentRevision, expectedTotal: quote.total,
       cashReceived: mode === "GROUP" || payByQr ? 0 : quote.cashDue};
     const key = randomUUID();
     const receipt = await json<Folio & {rooms: {slotId: number}[]}>(await post(endpoint, {slotIds: ids, command}, key));
@@ -335,8 +381,10 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     let remainingIds = [...originalIds];
     const receipts: Folio[] = [];
     if (size === 7) {
-      await page.goto("/dashboard/reservations?reservationCode=" + group.reservationCode);
-      await page.getByRole("button", {name: "Trả từng căn", exact: true}).click();
+      await openReservation(group.reservationCode);
+      await page.getByRole("button",{name:"Đối soát & trả phòng",exact:true}).click();
+      await page.getByRole("tab",{name:"Theo căn"}).click();
+      await page.getByRole("button",{name:"Trả nhóm căn",exact:true}).click();
       const panel = page.getByRole("dialog");
       const firstPair = [options.occupied[0], options.occupied[5]];
       await panel.getByRole("checkbox", {name: firstPair[1].name, exact: true}).check();
@@ -382,5 +430,9 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
     expect(groupInvoice.netPaidAmount).toBe(groupInvoice.totalAmount);
     for (const room of chosen) await clean(room.id);
   }
-  await closeShift(headers.Authorization.slice("Bearer ".length));
+  } finally {
+    // Even a failed navigation may have rotated the cookie. Re-authenticate this test's own employee for cleanup.
+    const current = await json<{accessToken: string}>(await request.post(api + "/auth/login", {data: cashier}));
+    await closeShift(current.accessToken);
+  }
 });

@@ -182,6 +182,10 @@ public class FinancialJournalService {
                 ? refund.getReservation()
                 : refund.getPaymentTransaction() != null
                     ? refund.getPaymentTransaction().getReservation() : null;
+        // A later review must clear suspense on the observed business day.
+        // Completion and the immutable posting timestamp still record the actual decision time.
+        FinancialJournalEntry observed = cashAlreadyObserved && refund.cancellationAllocation()
+                ? observedMovement(completionEvent) : null;
         return createEntry(new EntryDraft(
                 sourceType, sourceId, postingKind,
                 firstNonNull(refund.getCompletedAtUtc(), clock.instant()),
@@ -193,7 +197,46 @@ public class FinancialJournalService {
                 null,
                 completionEvent,
                 detail,
-                lines));
+                lines), observed, null);
+    }
+
+    FinancialJournalEntry observedMovement(PaymentProviderEvent event) {
+        return existing(FinancialSourceType.PAYMENT_PROVIDER_EVENT, event.getId(),
+                FinancialPostingKind.PROVIDER_CASH_OBSERVED);
+    }
+
+    boolean unallocated(PaymentProviderEvent event) {
+        var original = observedMovement(event);
+        if (original == null || event.getAmount() == null || event.getAmount() <= 0 ||
+                original.getTotalDebit().compareTo(BigDecimal.valueOf(event.getAmount())) != 0 ||
+                !original.getDetailJson().path("transferType").asText().equalsIgnoreCase(event.getTransferType()))
+            return false;
+        return java.util.stream.Stream.of(FinancialPostingKind.REVERSAL, FinancialPostingKind.REFUND_ALLOCATED,
+                FinancialPostingKind.PAYMENT_ALLOCATED).noneMatch(kind ->
+                existing(FinancialSourceType.PAYMENT_PROVIDER_EVENT, event.getId(), kind) != null);
+    }
+
+    /** Clear the immutable observation. Only a correction of a nonexistent or duplicate
+     * movement reverses the bank leg. A genuine return clears through both observed legs. */
+    void clearObservation(PaymentRefund r, PaymentProviderEvent movement, PaymentProviderEvent originalDebit,
+                          boolean reverse, String finding) {
+        if (!unallocated(movement)) throw invalid("Giao dịch không còn khoản treo để đối soát.");
+        var original = observedMovement(movement);
+        boolean outgoing = "out".equalsIgnoreCase(movement.getTransferType());
+        var kind = reverse ? FinancialPostingKind.REVERSAL :
+                outgoing ? FinancialPostingKind.REFUND_ALLOCATED : FinancialPostingKind.PAYMENT_ALLOCATED;
+        var amount = original.getTotalDebit();
+        var offset = reverse ? FinancialAccountCode.BANK_SEPAY : FinancialAccountCode.BANK_RETURN_CLEARING;
+        var suspense = FinancialAccountCode.UNRECONCILED_FUNDS;
+        String note = reverse ? "Điều chỉnh báo nợ đã ghi tạm" :
+                outgoing ? "Ghép khoản đã chuyển và được trả về" : "Tiền ngân hàng trả lại đúng lần chuyển";
+        var detail = objectMapper.createObjectNode().put("refundId", r.getId())
+                .put("observedEntry", original.getId()).put("finding", finding)
+                .put("outgoingEvent", originalDebit.getId());
+        createEntry(new EntryDraft(FinancialSourceType.PAYMENT_PROVIDER_EVENT, movement.getId(), kind,
+                clock.instant(), true, note, r.getReservation(), r.getPaymentTransaction(), null, null,
+                movement, detail, List.of(debit(outgoing ? offset : suspense, amount, note),
+                credit(outgoing ? suspense : offset, amount, note))), original, reverse ? original : null);
     }
 
     @Transactional
@@ -320,10 +363,23 @@ public class FinancialJournalService {
     }
 
     private FinancialJournalEntry createEntry(EntryDraft draft) {
+        return createEntry(draft, null, null);
+    }
+
+    private FinancialJournalEntry createEntry(EntryDraft draft, FinancialJournalEntry observed,
+                                               FinancialJournalEntry reversed) {
         FinancialJournalEntry existing = existing(
                 draft.sourceType(), draft.sourceId(), draft.postingKind());
         if (existing != null) return existing;
-        PostingDate postingDate = resolvePostingDate(draft.occurredAtUtc(), draft.providerDriven());
+        PostingDate postingDate;
+        if (observed == null) {
+            postingDate = resolvePostingDate(draft.occurredAtUtc(), draft.providerDriven());
+        } else {
+            LocalDate date = observed.getBusinessDate();
+            lockBusinessDate(date);
+            if (closeRepository.existsByBusinessDate(date)) throw new AppException(ErrorCode.BUSINESS_DAY_CLOSED);
+            postingDate = new PostingDate(date, observed.getOriginalBusinessDate(), observed.isLatePosting());
+        }
         // A concurrent retry may have posted the same source while this call was
         // waiting for the per-business-date mutex. Recheck under that mutex so
         // retries return the canonical entry instead of surfacing a unique-key
@@ -360,6 +416,7 @@ public class FinancialJournalService {
                         .paymentTransaction(draft.payment())
                         .refund(draft.refund())
                         .invoice(draft.invoice())
+                        .reversalOfEntry(reversed)
                         .providerEvent(draft.providerEvent())
                         .createdAtUtc(now)
                         .build());

@@ -245,6 +245,10 @@ public class BusinessDayCloseService {
                 accountTotals,
                 FinancialEntryDirection.CREDIT,
                 EnumSet.of(FinancialAccountCode.CASH_ON_HAND, FinancialAccountCode.BANK_SEPAY));
+        // Keep cash totals in the journal, but exclude suspense, technical reversals and
+        // money returned by the bank from guest payments and completed refunds.
+        paymentReceived = paymentReceived.subtract(nullSafeMoney(entryRepository.nonPaymentCredits(businessDate)));
+        refundCompleted = refundCompleted.subtract(nullSafeMoney(entryRepository.nonRefundDebits(businessDate)));
         BigDecimal recognizedRevenue = sumAccountTotals(
                 accountTotals,
                 FinancialEntryDirection.CREDIT,
@@ -283,6 +287,8 @@ public class BusinessDayCloseService {
         }
         if (!businessDate.isBefore(today)) blockers.add("DATE_NOT_FINISHED");
         if (openShiftCount > 0) blockers.add("OPEN_CASHIER_SHIFTS:" + openShiftCount);
+        long openMovements = entryRepository.pendingCancellationMovements(businessDate);
+        if (openMovements>0) blockers.add("PENDING_CANCELLATION_MOVEMENTS:" + openMovements);
         if (unresolvedEvents > 0) blockers.add("UNRESOLVED_PROVIDER_EVENTS:" + unresolvedEvents);
         if (unpostedPayments > 0) blockers.add("UNPOSTED_PAYMENTS:" + unpostedPayments);
         if (unpostedRefunds > 0) blockers.add("UNPOSTED_REFUNDS:" + unpostedRefunds);

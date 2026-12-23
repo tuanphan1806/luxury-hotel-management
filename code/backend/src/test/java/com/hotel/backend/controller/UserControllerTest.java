@@ -30,13 +30,13 @@ class UserControllerTest {
      */
     @Test
     void customerCannotPromoteOwnRoleWhileUpdatingProfile() {
-        User customer = User.builder().type(UserType.CUSTOMER).build();
+        User customer = User.builder().type(UserType.CUSTOMER).email("customer-a@example.com").build();
         UserUpdateRequest request = validUpdateRequest(UserType.ADMIN);
 
         userController.updateUser(10L, request, customer);
 
         ArgumentCaptor<UserUpdateRequest> captor = ArgumentCaptor.forClass(UserUpdateRequest.class);
-        verify(userService).update(captor.capture(), eq(10L));
+        verify(userService).update(captor.capture(), eq(10L), eq(customer));
         assertEquals(UserType.CUSTOMER, captor.getValue().getType());
     }
 
@@ -51,8 +51,17 @@ class UserControllerTest {
         userController.updateUser(10L, request, admin);
 
         ArgumentCaptor<UserUpdateRequest> captor = ArgumentCaptor.forClass(UserUpdateRequest.class);
-        verify(userService).update(captor.capture(), eq(10L));
+        verify(userService).update(captor.capture(), eq(10L), eq(admin));
         assertEquals(UserType.STAFF, captor.getValue().getType());
+    }
+
+    @Test
+    void profileCannotMoveItsLoginEmailWithoutAdminSupport() {
+        User customer = User.builder().type(UserType.CUSTOMER).email("owner@example.invalid").build();
+        var changed = validUpdateRequest(UserType.CUSTOMER);
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> userController.updateUser(10L, changed, customer));
+        org.mockito.Mockito.verifyNoInteractions(userService);
     }
 
     private UserUpdateRequest validUpdateRequest(UserType requestedType) {
