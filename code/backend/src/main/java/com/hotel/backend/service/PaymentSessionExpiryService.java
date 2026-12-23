@@ -23,17 +23,17 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+
+import static com.hotel.backend.util.PaymentUtil.HOTEL_ZONE;
 
 @Service
 @RequiredArgsConstructor
 public class PaymentSessionExpiryService {
     static final String TIMEOUT_MESSAGE = "Phiên thanh toán đã hết hạn";
 
-    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
 
     private final SePayConfig sePayConfig;
     private final ReservationRepository reservationRepository;

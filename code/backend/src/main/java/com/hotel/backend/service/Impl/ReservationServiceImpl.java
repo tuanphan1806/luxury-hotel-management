@@ -364,7 +364,7 @@ public class ReservationServiceImpl implements ReservationService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void activatePaymentHolds(Long reservationId, LocalDateTime expiresAt) {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         if (expiresAt == null || !expiresAt.isAfter(now)) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
                     "Thời hạn giữ phòng cho mã QR không hợp lệ");
@@ -435,7 +435,7 @@ public class ReservationServiceImpl implements ReservationService {
                     RoomHold hold = rrt.getRoomHold();
                     return hold != null
                             && hold.getStatus() == HoldStatus.ACTIVE
-                            && hold.getExpiresAt().isAfter(LocalDateTime.now());
+                            && hold.getExpiresAt().isAfter(PaymentUtil.hotelNow());
                 });
         if (!holdsAreValid) {
             throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
@@ -520,11 +520,9 @@ public class ReservationServiceImpl implements ReservationService {
             return false;
         }
         Instant createdAt = payment.getCreatedAt() != null
-                ? payment.getCreatedAt().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant()
+                ? payment.getCreatedAt().atZone(PaymentUtil.HOTEL_ZONE).toInstant()
                 : null;
-        Instant expiresAt = payment.getExpiresAtUtc() != null
-                ? payment.getExpiresAtUtc()
-                : payment.getExpiresAt().atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant();
+        Instant expiresAt = payment.effectiveExpiryUtc();
         if ((createdAt != null && providerOccurredAt.isBefore(createdAt.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)))
                 || !providerOccurredAt.isBefore(expiresAt)) {
             return false;
@@ -1161,7 +1159,7 @@ public class ReservationServiceImpl implements ReservationService {
                 || t.getStatus() == PaymentStatus.REFUNDED)) {
             return DepositRecovery.of(DepositRecovery.State.RECEIVED);
         }
-        var now = LocalDateTime.now();
+        var now = PaymentUtil.hotelNow();
         var holds = roomHoldRepository.findByReservationId(reservationId);
         if (booking.getStatus() != ReservationStatus.PAYMENT_PENDING) {
             return DepositRecovery.of(booking.getStatus() == ReservationStatus.CANCELLED
@@ -1438,7 +1436,7 @@ public class ReservationServiceImpl implements ReservationService {
                 throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
             }
             if (hold.getStatus() == HoldStatus.ACTIVE) {
-                if (hold.getExpiresAt().isBefore(LocalDateTime.now())) {
+                if (hold.getExpiresAt().isBefore(PaymentUtil.hotelNow())) {
                     throw new AppException(ErrorCode.ROOM_HOLD_EXPIRED);
                 }
                 hold.setStatus(HoldStatus.CONVERTED);

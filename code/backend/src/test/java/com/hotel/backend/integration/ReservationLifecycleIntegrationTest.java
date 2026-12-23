@@ -26,6 +26,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
+import com.hotel.backend.util.PaymentUtil;
 import java.time.LocalDateTime;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -109,7 +110,7 @@ class ReservationLifecycleIntegrationTest {
                 "PAYMENT_PENDING must not appear as a booking in My Booking");
 
         var reservation = reservationRepository.findById(created.getId()).orElseThrow();
-        reservationService.activatePaymentHolds(reservation.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         long deposit = reservation.getTotalAmount().multiply(BigDecimal.valueOf(0.5)).longValue();
         paymentTransactionRepository.save(PaymentTransaction.builder()
                 .reservation(reservation)
@@ -216,7 +217,7 @@ class ReservationLifecycleIntegrationTest {
                         .build());
         Reservation reservation = reservationRepository.findById(created.getId()).orElseThrow();
         reservationService.activatePaymentHolds(
-                reservation.getId(), LocalDateTime.now().plusMinutes(5));
+                reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         successfulPayment(reservation.getId(),
                 reservation.getTotalAmount().multiply(BigDecimal.valueOf(0.5)).longValue(),
                 PaymentPurpose.DEPOSIT, "MULTI-DEPOSIT-" + suffix);
@@ -281,7 +282,7 @@ class ReservationLifecycleIntegrationTest {
                                 .roomTypeId(roomType.getId()).quantity(1).build()))
                         .build());
         var reservation = reservationRepository.findById(created.getId()).orElseThrow();
-        reservationService.activatePaymentHolds(reservation.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         paymentTransactionRepository.save(PaymentTransaction.builder()
                 .reservation(reservation)
                 .txnRef("LOCK-DEPOSIT-" + suffix)
@@ -328,14 +329,14 @@ class ReservationLifecycleIntegrationTest {
         roomRepository.save(readyRoom("W2-" + suffix, type));
         LocalDateTime firstStart = LocalDateTime.now().plusDays(2).toLocalDate().atTime(8, 0);
         Reservation first = pendingReservation(type, "win-a-" + suffix, firstStart, firstStart.plusHours(2));
-        reservationService.activatePaymentHolds(first.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(first.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         successfulPayment(first.getId(), first.getRequiredInitialPayment().longValueExact(),
                 PaymentPurpose.DEPOSIT, "WINDOW-" + suffix);
         reservationService.convertHoldsAfterPayment(first.getId());
         reservationService.confirmReservation(first.getId());
         LocalDateTime secondStart = first.getInventoryProtectedUntil().plusHours(2);
         Reservation second = pendingReservation(type, "win-b-" + suffix, secondStart, secondStart.plusHours(2));
-        reservationService.activatePaymentHolds(second.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(second.getId(), PaymentUtil.hotelNow().plusMinutes(5));
 
         LocalDateTime from = firstStart.minusHours(1);
         LocalDateTime to = second.getInventoryProtectedUntil().plusHours(1);
@@ -344,7 +345,7 @@ class ReservationLifecycleIntegrationTest {
         assertEquals(1, availability.getAvailableRooms());
         assertEquals(1, availability.getBookedRooms() + availability.getHeldRooms());
         Reservation longStay = pendingReservation(type, "win-long-" + suffix, from, to);
-        reservationService.activatePaymentHolds(longStay.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(longStay.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         assertEquals(0, reservationService.checkAvailability(from, to).stream()
                 .filter(row -> type.getId().equals(row.getRoomTypeId()))
                 .findFirst().orElseThrow().getAvailableRooms());
@@ -366,9 +367,9 @@ class ReservationLifecycleIntegrationTest {
 
         ConcurrentResult result = runConcurrently(
                 () -> reservationService.activatePaymentHolds(
-                        first.getId(), LocalDateTime.now().plusMinutes(5)),
+                        first.getId(), PaymentUtil.hotelNow().plusMinutes(5)),
                 () -> reservationService.activatePaymentHolds(
-                        second.getId(), LocalDateTime.now().plusMinutes(5)));
+                        second.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
 
         assertEquals(1, result.successes());
         assertEquals(1, result.failures().size());
@@ -545,7 +546,7 @@ class ReservationLifecycleIntegrationTest {
         var request = requestMistakenCancellation(id);
         var other = pendingReservation(type, "new-" + suffix, booking.getCheckIn(), booking.getCheckOut());
         var result = runConcurrently(() -> recovery.decide(id, request.getId(), "approve", "Đã xác minh", "admin"),
-                () -> reservationService.activatePaymentHolds(other.getId(), LocalDateTime.now().plusMinutes(5)));
+                () -> reservationService.activatePaymentHolds(other.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
         assertEquals(1, result.successes(), () -> result.failures().toString());
         boolean restored = reservationRepository.findById(id).orElseThrow().getStatus() == ReservationStatus.CONFIRMED;
         assertEquals(restored, paymentRefundRepository.findByReservationId(id).get(0).isVoidedByRestoration());
@@ -682,7 +683,7 @@ class ReservationLifecycleIntegrationTest {
         Reservation reservation = pendingReservation(
                 roomType, suffix, checkIn, checkIn.plusHours(2));
         reservationService.activatePaymentHolds(
-                reservation.getId(), LocalDateTime.now().plusMinutes(5));
+                reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         successfulPayment(
                 reservation.getId(),
                 reservation.getTotalAmount().multiply(BigDecimal.valueOf(0.5)).longValue(),

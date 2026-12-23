@@ -40,6 +40,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import com.hotel.backend.util.PaymentUtil;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -349,10 +350,10 @@ class ReservationScenarioIntegrationTest {
                 "Nhập xong thông tin nhưng chưa mở QR thì không được giữ phòng");
         assertNull(holdOfOrNull(second.getId()));
 
-        reservationService.activatePaymentHolds(first.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(first.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         assertEquals(HoldStatus.ACTIVE, holdOf(first.getId()).getStatus());
         assertThrows(RuntimeException.class, () -> reservationService.activatePaymentHolds(
-                second.getId(), LocalDateTime.now().plusMinutes(5)));
+                second.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
     }
 
     @Test
@@ -392,12 +393,17 @@ class ReservationScenarioIntegrationTest {
         request.setBookingId(created.getId());
         request.setProvider(PaymentProvider.SEPAY);
         request.setPurpose(PaymentPurpose.DEPOSIT);
-        LocalDateTime beforeQr = LocalDateTime.now();
+        var hotelZone = java.time.ZoneId.of("Asia/Ho_Chi_Minh");
+        var beforeQr = LocalDateTime.now(hotelZone);
         var payment = paymentService.createPayment(
                 request, new org.springframework.mock.web.MockHttpServletRequest(), customer, null);
         reloadPersistenceContext();
 
         RoomHold activeHold = holdOf(created.getId());
+        var saved = paymentTransactionRepository.findById(payment.getTransactionId()).orElseThrow();
+        assertEquals(activeHold.getExpiresAt(), saved.getExpiresAt());
+        assertEquals(activeHold.getExpiresAt().atZone(hotelZone).toInstant(), saved.getExpiresAtUtc());
+        assertTrue(saved.hasLiveExpiry());
         assertEquals(HoldStatus.ACTIVE, activeHold.getStatus());
         assertFalse(activeHold.getExpiresAt().isBefore(beforeQr.plusMinutes(4).plusSeconds(50)));
         assertFalse(activeHold.getExpiresAt().isAfter(beforeQr.plusMinutes(5).plusSeconds(10)));
@@ -779,7 +785,7 @@ class ReservationScenarioIntegrationTest {
         var req = recovery.request(id, recovery.details(id).cancellationId(), "Khách đồng ý", "Điện thoại", true, "staff");
         var replacement = reservationService.createReservation(customer(), onlineRequest(type, 1, 1,
                 cancelled.getCheckIn().plusHours(1), cancelled.getCheckOut().plusHours(1)));
-        reservationService.activatePaymentHolds(replacement.getId(), LocalDateTime.now().plusMinutes(10));
+        reservationService.activatePaymentHolds(replacement.getId(), PaymentUtil.hotelNow().plusMinutes(10));
         reloadPersistenceContext();
         assertThrows(AppException.class, () -> recovery.decide(id, req.getId(), "approve", "Đã kiểm tra sao kê", "admin"));
         assertEquals(HoldStatus.RELEASED, holdOf(id).getStatus());
@@ -3747,13 +3753,13 @@ class ReservationScenarioIntegrationTest {
         RoomHold hold = holdOfOrNull(second.getId());
         assertNotNull(hold);
         hold.setStatus(HoldStatus.ACTIVE);
-        hold.setExpiresAt(LocalDateTime.now().plusMinutes(5));
+        hold.setExpiresAt(PaymentUtil.hotelNow().plusMinutes(5));
         roomHoldRepository.saveAndFlush(hold);
         assertEquals(1, availableFor(type, arrival, arrival.plusHours(4)));
         second.setCheckIn(first.getCheckOut().minusMinutes(1));
         reservationRepository.saveAndFlush(second);
         assertEquals(0, availableFor(type, arrival, arrival.plusHours(4)));
-        hold.setExpiresAt(LocalDateTime.now().minusSeconds(1));
+        hold.setExpiresAt(PaymentUtil.hotelNow().minusSeconds(1));
         roomHoldRepository.saveAndFlush(hold);
         assertEquals(1, availableFor(type, arrival, arrival.plusHours(4)));
 
@@ -4263,9 +4269,9 @@ class ReservationScenarioIntegrationTest {
         RoomType roomType = roomType(2);
         room(roomType);
         ReservationResponse created = createOnline(customer(), roomType, 1, 1);
-        reservationService.activatePaymentHolds(created.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(created.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         RoomHold hold = holdOf(created.getId());
-        hold.setExpiresAt(LocalDateTime.now().minusSeconds(1));
+        hold.setExpiresAt(PaymentUtil.hotelNow().minusSeconds(1));
         roomHoldRepository.save(hold);
         entityManager.flush();
         entityManager.clear();
@@ -4290,14 +4296,14 @@ class ReservationScenarioIntegrationTest {
         room(roomType);
         ReservationResponse created = createOnline(customer(), roomType, 1, 1);
         Reservation reservation = reservationRepository.findById(created.getId()).orElseThrow();
-        reservationService.activatePaymentHolds(created.getId(), LocalDateTime.now().plusMinutes(5));
+        reservationService.activatePaymentHolds(created.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         RoomHold hold = holdOf(created.getId());
         successfulPayment(reservation, depositAmount(reservation), PaymentPurpose.DEPOSIT);
         reloadPersistenceContext();
 
         reservationService.convertHoldsAfterPayment(reservation.getId());
         RoomHold converted = holdOf(created.getId());
-        converted.setExpiresAt(LocalDateTime.now().minusSeconds(1));
+        converted.setExpiresAt(PaymentUtil.hotelNow().minusSeconds(1));
         roomHoldRepository.save(converted);
         roomHoldExpiryScheduler.expireHolds();
         reloadPersistenceContext();
@@ -4373,11 +4379,11 @@ class ReservationScenarioIntegrationTest {
                         protectedUntil.plusHours(1)));
 
         reservationService.activatePaymentHolds(
-                first.getId(), LocalDateTime.now().plusMinutes(5));
+                first.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         assertThrows(
                 RuntimeException.class,
                 () -> reservationService.activatePaymentHolds(
-                        later.getId(), LocalDateTime.now().plusMinutes(5)));
+                        later.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
     }
 
     private ReservationResponse createOnline(User customer, RoomType roomType, int quantity, int guests) {
@@ -4441,7 +4447,7 @@ class ReservationScenarioIntegrationTest {
                 && reservation.getStatus() == ReservationStatus.PAYMENT_PENDING
                 && holdOfOrNull(reservation.getId()) == null) {
             reservationService.activatePaymentHolds(
-                    reservation.getId(), LocalDateTime.now().plusMinutes(5));
+                    reservation.getId(), PaymentUtil.hotelNow().plusMinutes(5));
         }
         return paymentTransactionRepository.save(PaymentTransaction.builder()
                 .reservation(reservation)

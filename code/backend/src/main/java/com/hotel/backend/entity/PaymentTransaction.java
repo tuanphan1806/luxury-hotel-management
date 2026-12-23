@@ -3,10 +3,9 @@ package com.hotel.backend.entity;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentPurpose;
 import com.hotel.backend.constant.PaymentStatus;
+import com.hotel.backend.util.PaymentUtil;
 import jakarta.persistence.*;
 import lombok.*;
-import org.hibernate.annotations.CreationTimestamp;
-import org.hibernate.annotations.UpdateTimestamp;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
@@ -169,13 +168,23 @@ public class PaymentTransaction {
     @Column(name = "refund_completed_at")
     private LocalDateTime refundCompletedAt;
 
-    @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 
-    @UpdateTimestamp
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+
+    // The expiry fallback for legacy payments compares createdAt in hotel time.
+    @PrePersist
+    private void onCreate() {
+        createdAt = PaymentUtil.hotelNow();
+        updatedAt = createdAt;
+    }
+
+    @PreUpdate
+    private void onUpdate() {
+        updatedAt = PaymentUtil.hotelNow();
+    }
 
     // Thời gian thanh toán thành công
     @Column(name = "paid_at")
@@ -198,7 +207,7 @@ public class PaymentTransaction {
 
     public Instant effectiveExpiryUtc() {
         return expiresAtUtc != null ? expiresAtUtc
-                : expiresAt == null ? null : expiresAt.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh")).toInstant();
+                : expiresAt == null ? null : expiresAt.atZone(PaymentUtil.HOTEL_ZONE).toInstant();
     }
 
     public boolean hasLiveExpiry() {

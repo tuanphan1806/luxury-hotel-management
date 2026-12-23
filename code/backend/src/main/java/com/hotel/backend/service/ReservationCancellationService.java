@@ -1,5 +1,7 @@
 package com.hotel.backend.service;
 
+import com.hotel.backend.util.PaymentUtil;
+
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.hotel.backend.constant.*;
 import com.hotel.backend.entity.*;
@@ -320,7 +322,7 @@ public class ReservationCancellationService {
             if (decision.getHoldSnapshot() == null || hold.getStatus() != HoldStatus.RELEASED)
                 throw invalid("Không xác minh được dữ liệu giữ phòng trước khi hủy");
             String original = decision.getHoldSnapshot().path(hold.getId().toString()).asText();
-            if (!"CONVERTED".equals(original) && !("ACTIVE".equals(original) && hold.getExpiresAt().isAfter(now)))
+            if (!"CONVERTED".equals(original) && !("ACTIVE".equals(original) && hold.getExpiresAt().isAfter(PaymentUtil.hotelNow())))
                 throw invalid("Lượt giữ phòng ban đầu không còn hiệu lực");
             if (acquire) hold.setStatus(HoldStatus.valueOf(original));
         }

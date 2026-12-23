@@ -50,7 +50,6 @@ import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -61,6 +60,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import static com.hotel.backend.util.PaymentUtil.HOTEL_ZONE;
 
 @Slf4j(topic = "SEPAY-SERVICE")
 @Service
@@ -79,7 +80,6 @@ public class SePayService {
             RefundStatus.PROCESSING,
             RefundStatus.READY_FOR_MANUAL_TRANSFER,
             RefundStatus.SUCCEEDED);
-    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private final SePayConfig config;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
@@ -146,7 +146,7 @@ public class SePayService {
     }
 
     public LocalDateTime newExpiryTime() {
-        return LocalDateTime.now().plusMinutes(config.getPaymentTimeoutMinutes());
+        return LocalDateTime.now(HOTEL_ZONE).plusMinutes(config.getPaymentTimeoutMinutes());
     }
 
     public SePayPaymentInstructions instructionsFor(PaymentTransaction transaction) {

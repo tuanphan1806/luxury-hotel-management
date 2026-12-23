@@ -31,15 +31,14 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.List;
+
+import static com.hotel.backend.util.PaymentUtil.HOTEL_ZONE;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class PaymentService {
-
-    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
 
     private final SePayService sePayService;
     private final PaymentTransactionRepository transactionRepository;
@@ -526,7 +525,7 @@ public class PaymentService {
             return;
         }
 
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         var holds = roomHoldRepository.findByReservationId(reservation.getId());
         long expectedHoldCount = reservationRoomTypeRepository.countByReservationId(reservation.getId());
         boolean allHoldsActive = expectedHoldCount > 0

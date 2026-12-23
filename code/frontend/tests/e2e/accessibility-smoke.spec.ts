@@ -3,6 +3,22 @@ import { expect, test } from '@playwright/test';
 
 const PUBLIC_ROUTES = ['/', '/rooms', '/facilities', '/login', '/signup'];
 
+// The CI browser job starts Next.js alone. Render real cards with local images
+// and enough rows to scroll at both phone and tablet breakpoints.
+test.beforeEach(async ({ page }) => {
+  await page.route('**/catalog_proxy/facilities', route => route.fulfill({
+    json: {
+      success: true,
+      data: [
+        { id: 1, facilityName: 'Spa', description: 'Thư giãn sau hành trình.', imageUrl: '/media/heroes/g-1.webp' },
+        { id: 2, facilityName: 'Hồ bơi', description: 'Hồ bơi ngoài trời cho khách lưu trú.', imageUrl: '/media/heroes/g-3.webp' },
+        { id: 3, facilityName: 'Nhà hàng', description: 'Phục vụ bữa sáng hằng ngày.', imageUrl: '/media/heroes/g-5.webp' },
+        { id: 4, facilityName: 'Sân vườn', description: 'Không gian nghỉ ngơi ngoài trời.', imageUrl: '/media/heroes/g-6.webp' },
+      ],
+    },
+  }));
+});
+
 test.describe('public accessibility smoke', () => {
   for (const route of PUBLIC_ROUTES) {
     test(`${route} has no serious or critical WCAG violations`, async ({ page }) => {
