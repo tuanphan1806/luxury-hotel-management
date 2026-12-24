@@ -34,25 +34,45 @@ interface ReviewPage {
   pages: number;
 }
 
+const initialFilter = { q: "", page: 0 };
+
+async function readReviewPage(params: { q: string; page: number; size: number }) {
+  const { data } = await apiClient.get<ReviewPage>(path, { params });
+  if (!Array.isArray(data?.items) || !Number.isInteger(data.total) || !Number.isInteger(data.pages)) {
+    throw new Error("Invalid review page");
+  }
+  return data;
+}
+
 export function useReviewQueue() {
-  const [result, setResult] = useState<ReviewPage>();
+  // undefined before the first result, null while changing a visible search or page.
+  const [result, setResult] = useState<ReviewPage | null>();
   const [error, setError] = useState<number>();
-  const [filter, setFilter] = useState({ q: "", page: 0 });
+  const [filter, setFilter] = useState(initialFilter);
   const queryRef = useRef(filter);
   const revision = useRef(0);
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (source: "refresh" | "filter" = "refresh") => {
     const version = ++revision.current;
     const params = { ...queryRef.current, size: 10 };
     setError(undefined);
     try {
-      const { data } = await apiClient.get<ReviewPage>(path, { params });
+      const data = await readReviewPage(params);
       if (version !== revision.current) return;
-      if (!Array.isArray(data?.items) || !Number.isInteger(data.total) || !Number.isInteger(data.pages)) {
-        throw new Error("Invalid review page");
+      // After a review action the last match may also be the last pending transfer.
+      // Confirm this on refresh only, never on each search keystroke.
+      if (source === "refresh" && params.q.trim() && data.total === 0) {
+        const unfiltered = await readReviewPage({ ...initialFilter, size: 1 });
+        if (version !== revision.current) return;
+        if (unfiltered.total === 0) {
+          queryRef.current = initialFilter;
+          setFilter(initialFilter);
+          setResult(unfiltered);
+          return;
+        }
       }
       if (params.page > 0 && params.page >= data.pages) {
         queryRef.current = { q: params.q, page: Math.max(0, data.pages - 1) };
-        setResult(undefined);
+        setResult(null);
         setFilter(queryRef.current);
         return;
       }
@@ -68,12 +88,12 @@ export function useReviewQueue() {
     queryRef.current = { q, page };
     setFilter(queryRef.current);
     setError(undefined);
-    setResult(undefined);
+    setResult(null);
   };
-  // The initial read is owned by the dashboard, together with its existing refresh actions.
+  // Only debounce user edits and page changes. The dashboard owns the initial read.
   useEffect(() => {
-    if (!revision.current) return;
-    const timer = window.setTimeout(() => void reload(), 220);
+    if (filter === initialFilter) return;
+    const timer = window.setTimeout(() => void reload("filter"), 220);
     return () => window.clearTimeout(timer);
   }, [filter, reload]);
   return { filter, change, result, error, reload };
@@ -97,6 +117,18 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
   const { filter: { q, page }, change, result, error, reload } = queue;
   const { localize, localeTag } = useLanguage();
   const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 font-bold disabled:opacity-50";
+  const loadError = error !== undefined ? (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 px-4 py-2 text-sm text-amber-900">
+      {error === 401 || error === 403
+        ? localize("Bạn không có quyền xem giao dịch chờ đối soát.", "Access to bank reviews denied.")
+        : localize("Chưa tải được giao dịch chờ đối soát.", "Could not load bank reviews.")}
+      <button type="button" className={button} onClick={() => void reload()}>{localize("Thử lại", "Retry")}</button>
+    </div>
+  ) : null;
+
+  // A filtered total of zero says nothing about the rest of the queue.
+  if (!q.trim() && (result === undefined || result?.total === 0)) return loadError;
+
   return (
     <section data-keep-clear-on-mobile className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-[#0F2A43] [overflow-wrap:anywhere]" aria-labelledby="sepay-review-title">
       <h2 id="sepay-review-title" className="text-lg font-bold">{localize("Giao dịch ngân hàng cần đối soát", "Bank transactions requiring review")}</h2>
@@ -109,18 +141,11 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
         </label>
         <button type="button" className={button} onClick={() => change("")} disabled={!q}>{localize("Xóa lọc", "Clear filter")}</button>
       </div>
-      {error !== undefined ? (
-        <div role="alert">
-          {error === 401 || error === 403
-            ? localize("Bạn không có quyền xem danh sách này.", "Access denied.")
-            : localize("Chưa tải được giao dịch.", "Could not load transactions.")}{" "}
-          <button type="button" className={button} onClick={() => void reload()}>{localize("Thử lại", "Retry")}</button>
-        </div>
-      ) : (
+      {loadError ?? (
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <p role="status" className="mr-auto font-semibold">
             {!result ? localize("Đang tìm…", "Searching…")
-              : result.total === 0 ? q.trim() ? localize("Không tìm thấy giao dịch phù hợp.", "No matching transactions.") : localize("Không có giao dịch chờ đối soát.", "No transactions awaiting review.")
+              : result.total === 0 ? localize("Không tìm thấy giao dịch phù hợp.", "No matching transactions.")
               : [result.total, localize("giao dịch", result.total === 1 ? "transaction" : "transactions"), "·", localize("Trang", "Page"), page + 1, "/", result.pages].join(" ")}
           </p>
           {result && result.pages > 1 && <>
