@@ -2769,7 +2769,51 @@ class ReservationScenarioIntegrationTest {
         });
     }
 
-    private String traceNumber() { return "BANK-" + suffix(); }
+    private String traceNumber() {
+        return traceNumber(suffix());
+    }
+
+    private static String traceNumber(String suffix) {
+        // A ten-character UUID fragment can be all letters or all digits.
+        return "BANK-1-" + suffix.substring(0, 5) + "-" + suffix.substring(5);
+    }
+
+    private static List<String> validDebitTraces() {
+        return List.of(traceNumber("0123456789"), traceNumber("abcdefabcd"),
+                traceNumber("01ab45cd89"), "BANK-012345678");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("validDebitTraces")
+    void generatedTracesAndNineConsecutiveDigitsAreAccepted(String reference) {
+        var refund = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var debit = observedConflict(refund, manager);
+        var request = conclusion(refund, debit, ReviewBankDebitRequest.Finding.NOT_DEBITED, reference);
+
+        paymentRefundService.reviewDebit(refund.getId(), request, manager);
+
+        assertEquals(RefundStatus.FAILED, refund.getStatus());
+        assertEquals(PaymentProviderEventStatus.PROCESSED, debit.getStatus());
+        assertEquals(0, postedRefunds(refund.getId()));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"BANK-0123456789", "BANK-abcdefabcd"})
+    void invalidRawTraceLeavesDebitPending(String reference) {
+        var refund = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var debit = observedConflict(refund, manager);
+        var request = conclusion(refund, debit, ReviewBankDebitRequest.Finding.NOT_DEBITED, reference);
+
+        var error = assertThrows(AppException.class,
+                () -> paymentRefundService.reviewDebit(refund.getId(), request, manager));
+
+        assertEquals(ErrorCode.INVALID_REQUEST, error.getErrorCode());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, debit.getStatus());
+        assertTrue(paymentRefundService.getManualDetails(refund.getId()).getDebitReview().history().isEmpty());
+        assertEquals(0, postedRefunds(refund.getId()));
+    }
 
     @Test
     void cancellationDebitEvidenceAndRoleAreRequiredEvenWithTheRightAmount() {
