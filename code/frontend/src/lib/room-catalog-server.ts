@@ -66,6 +66,12 @@ const readRoomPreviews = unstable_cache(async () => {
 }, ["room-descriptions-v1", catalogOrigin], { revalidate: 3600 });
 
 export async function getRoomPreviews() {
+  // Docker builds before Compose starts the backend. Both pages already
+  // handle an unknown preview by loading the public catalog in the browser.
+  if (process.env.HOTEL_OFFLINE_ROOM_BUILD === "1"
+    && process.env.NEXT_PHASE === PHASE_PRODUCTION_BUILD && !process.env.VERCEL) {
+    return null;
+  }
   try {
     return await readRoomPreviews();
   } catch (error) {
