@@ -193,7 +193,7 @@ test("nền nút chính và viền nút phụ phân biệt được với thẻ 
         }, 0);
       };
       const row = el.closest("article,tr")!;
-      const background = [];
+      const background: string[] = [];
       for (let node: Element | null = row; node; node = node.parentElement) {
         background.unshift(getComputedStyle(node).backgroundColor);
       }
