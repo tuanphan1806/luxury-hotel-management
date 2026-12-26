@@ -116,9 +116,9 @@ type Props = {
 export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAction }: Props) {
   const { filter: { q, page }, change, result, error, reload } = queue;
   const { localize, localeTag } = useLanguage();
-  const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 font-bold disabled:opacity-50";
+  const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 font-bold text-[#0F2A43] disabled:opacity-50";
   const loadError = error !== undefined ? (
-    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 px-4 py-2 text-sm text-amber-900">
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50 px-4 py-2 text-sm text-amber-900 [.hotel-dark-mode_&]:bg-amber-950 [.hotel-dark-mode_&]:text-amber-200">
       {error === 401 || error === 403
         ? localize("Bạn không có quyền xem giao dịch chờ đối soát.", "Access to bank reviews denied.")
         : localize("Chưa tải được giao dịch chờ đối soát.", "Could not load bank reviews.")}
@@ -130,7 +130,7 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
   if (!q.trim() && (result === undefined || result?.total === 0)) return loadError;
 
   return (
-    <section data-keep-clear-on-mobile className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-[#0F2A43] [overflow-wrap:anywhere]" aria-labelledby="sepay-review-title">
+    <section data-keep-clear-on-mobile data-keep-clear-corner className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-[#0F2A43] [overflow-wrap:anywhere] [.hotel-dark-mode_&]:border-rose-300/40 [.hotel-dark-mode_&]:bg-[var(--ops-surface-muted)]" aria-labelledby="sepay-review-title">
       <h2 id="sepay-review-title" className="text-lg font-bold">{localize("Giao dịch ngân hàng cần đối soát", "Bank transactions requiring review")}</h2>
       <p className="mt-1 text-sm">{localize("Tìm trên toàn bộ danh sách chờ SePay. Kiểm tra chứng từ và thời điểm trước khi ghép.", "Search all pending SePay reviews. Check the receipt and time before matching.")}</p>
       <div className="my-3 flex flex-wrap items-end gap-2">
@@ -156,13 +156,13 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
       )}
       <div className="grid gap-3 lg:grid-cols-2">
         {result?.items.map((event) => (
-          <article key={event.eventId} className="rounded-lg border border-rose-200 bg-white p-4">
+          <article key={event.eventId} className="rounded-lg border border-rose-200 bg-white p-4 [.hotel-dark-mode_&]:border-rose-300/40">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-rose-700">{localize("Chờ đối soát", "Awaiting review")}</p>
+                <p className="text-xs font-bold uppercase tracking-wider text-rose-700 [.hotel-dark-mode_&]:text-rose-200">{localize("Chờ đối soát", "Awaiting review")}</p>
                 <p className="mt-1 break-all font-mono text-xs font-semibold text-[#0F2A43]">{event.providerReference || event.providerEventId}</p>
               </div>
-              <p className="font-bold tabular-nums text-rose-800">{event.amount == null ? "—" : formatVND(event.amount)}</p>
+              <p className="font-bold tabular-nums text-rose-800 [.hotel-dark-mode_&]:text-rose-200">{event.amount == null ? "—" : formatVND(event.amount)}</p>
             </div>
             <dl className="mt-3 grid gap-1 text-xs text-[#66727C]">
               <div>{localize("Mã sự kiện", "Event ID")} · {event.providerEventId} · {event.eventId}</div>
@@ -174,7 +174,7 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
               <div className="flex justify-between gap-4"><dt>{localize("Thời điểm ngân hàng", "Bank time")}</dt><dd className="text-right font-semibold">{time(event, localeTag)}</dd></div>
             </dl>
             <p className="mt-3 text-xs font-medium leading-5 text-[#66727C]">{event.message || localize("Chờ đối soát thủ công.", "Awaiting manual reconciliation.")}</p>
-            {event.cancellationDebit ? <p className="mt-3 font-bold text-rose-900">
+            {event.cancellationDebit ? <p className="mt-3 font-bold text-rose-900 [.hotel-dark-mode_&]:text-rose-200">
                 {isAdmin ? localize("Đối chiếu trên phiếu hoàn cọc của đơn hủy.","Review this on the cancellation refund ticket.") :
                   localize("Liên hệ quản lý để đối soát trên phiếu hoàn cọc.","Ask a manager to review the deposit refund.")}
               </p> : <div className="mt-4 grid gap-2 sm:grid-cols-2">
@@ -187,7 +187,7 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
               {event.transferType?.toLowerCase() === "in" && <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "REFUND")} className="min-h-10 rounded-lg bg-amber-700 px-3 text-xs font-bold text-white disabled:opacity-50">
                 {localize("Tạo hoàn tiền", "Create refund")}
               </button>}
-              <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "IGNORE")} className={`min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-800 disabled:opacity-50 ${event.transferType?.toLowerCase() === "out" ? "sm:col-span-2" : ""}`}>
+              <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "IGNORE")} className={`min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-800 [.hotel-dark-mode_&]:text-rose-200 disabled:opacity-50 ${event.transferType?.toLowerCase() === "out" ? "sm:col-span-2" : ""}`}>
                 {event.transferType?.toLowerCase() === "out" ? localize("Đã đối soát thủ công", "Mark manually reviewed") : localize("Bỏ qua", "Ignore")}
               </button>
             </div>}
