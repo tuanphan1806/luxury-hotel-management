@@ -13,6 +13,11 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.util.ClassUtils;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.method.annotation.ModelAttributeMethodProcessor;
+import org.springframework.web.reactive.socket.WebSocketHandler;
+import org.springframework.web.reactive.socket.server.WebSocketService;
+import org.springframework.web.servlet.function.support.RouterFunctionMapping;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 import org.springframework.web.servlet.view.xslt.XsltView;
 import org.springframework.web.servlet.view.xslt.XsltViewResolver;
@@ -32,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class SpringWebExposureIntegrationTest {
     @Autowired ApplicationContext context;
     @Autowired @Qualifier("requestMappingHandlerMapping") RequestMappingHandlerMapping mappings;
+    @Autowired @Qualifier("requestMappingHandlerAdapter") RequestMappingHandlerAdapter adapter;
 
     @Test
     void refreshRejectionPreservesCookiePolicyOnTheWire(@LocalServerPort int port) throws Exception {
@@ -55,6 +61,34 @@ class SpringWebExposureIntegrationTest {
         assertThat(ClassUtils.isPresent("org.eclipse.jetty.server.Server", context.getClassLoader()))
                 .as("Reassess CVE-2026-47889 before adding a Jetty server")
                 .isFalse();
+    }
+
+    @Test
+    void applicationArgumentsDoNotBindClientPropertyPathsToModelAttributes() {
+        // MVC uses the first matching resolver. Unannotated objects can also be model attributes.
+        var resolvers = adapter.getArgumentResolvers();
+        assertThat(resolvers).isNotEmpty();
+        var handlers = mappings.getHandlerMethods().values().stream()
+                .filter(handler -> handler.getBeanType().getPackageName().startsWith("com.hotel.backend."))
+                .toList();
+        assertThat(handlers).isNotEmpty();
+        for (var handler : handlers) {
+            for (var parameter : handler.getMethodParameters()) {
+                var resolver = resolvers.stream().filter(candidate -> candidate.supportsParameter(parameter))
+                        .findFirst().orElseThrow(() -> new AssertionError("Unknown MVC argument: " + parameter));
+                assertThat(resolver)
+                        .as("Reassess CVE-2026-59282 before enabling property binding for %s", parameter)
+                        .isNotInstanceOf(ModelAttributeMethodProcessor.class);
+            }
+        }
+    }
+
+    @Test
+    void webFluxDoesNotServeWebSocketHandshakes() {
+        assertThat(context).isInstanceOf(ServletWebServerApplicationContext.class);
+        assertThat(context.getBeanNamesForType(org.springframework.web.reactive.DispatcherHandler.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(WebSocketService.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(WebSocketHandler.class)).isEmpty();
     }
 
     @Test
@@ -86,5 +120,10 @@ class SpringWebExposureIntegrationTest {
                 .isEmpty();
         assertThat(context.getBeanNamesForType(org.springframework.web.servlet.function.RouterFunction.class))
                 .isEmpty();
+        // A router can also be supplied directly to a mapping without a RouterFunction bean.
+        context.getBeansOfType(RouterFunctionMapping.class).forEach((name, mapping) ->
+                assertThat(mapping.getRouterFunction())
+                        .as("Reassess CVE-2026-59313 before enabling functional MVC routes on %s", name)
+                        .isNull());
     }
 }

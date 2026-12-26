@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 test.use({ serviceWorkers: "block" });
@@ -21,7 +22,14 @@ const pendingPath = "/api/payments/refunds/pending";
 const refreshLabel = "Làm mới dữ liệu";
 type Reply = (route: Route) => Promise<void>;
 
-async function openDashboard(page: Page, refunds: Reply, reservations: Reply = route => route.fulfill({ json: [booking] })) {
+const emptyReviews = { items: [], total: 0, pages: 0 };
+
+async function openDashboard(
+  page: Page,
+  refunds: Reply,
+  reservations: Reply = route => route.fulfill({ json: [booking] }),
+  reviews: Reply = route => route.fulfill({ json: emptyReviews }),
+) {
   const { project } = test.info();
   if (project.name === "mobile-chrome") await page.setViewportSize({ width: 390, height: 844 });
   const origin = new URL(project.use.baseURL!).origin;
@@ -32,8 +40,9 @@ async function openDashboard(page: Page, refunds: Reply, reservations: Reply = r
     if (url.origin !== origin || request.method() !== "GET") return route.abort();
     if (!url.pathname.startsWith("/backend_proxy/")) return route.continue();
     const path = url.pathname.slice("/backend_proxy".length);
-    if (path === "/api/user/me") return route.fulfill({ json: { data: { type: "ADMIN", username: "qa-admin" } } });
+    if (path === "/api/user/me") return route.fulfill({ json: { data: { id: 3, type: "ADMIN", username: "qa-admin" } } });
     if (path === "/api/reservations") return reservations(route);
+    if (path === "/api/payments/sepay/events/review") return reviews(route);
     if (path === pendingPath) return refunds(route);
     if (path === "/api/reservation-operations/index") return route.fulfill({ json: { pending: [], history: [], contact: [] } });
     return route.fulfill({ json: [] });
@@ -41,6 +50,213 @@ async function openDashboard(page: Page, refunds: Reply, reservations: Reply = r
   await page.goto("/dashboard/reservations", { waitUntil: "domcontentloaded" });
   return page.getByRole("region", { name: "Xử lý đơn hoàn tiền", exact: true });
 }
+
+test("mép phải nút hoàn tiền mặt vẫn nhận được thao tác khi cuộn qua nút lên đầu trang", async ({ page }) => {
+  const rows = Array.from({ length: 4 }, (_, i) => ({
+    ...booking, id: 71 + i, reservationCode: `RES-CASH-${i}`,
+  }));
+  const refunds = rows.map(({ id, reservationCode }) => ({
+    bookingId: id, reservationCode, refundId: `cash-${id}`, refundCode: `RF-${id}`,
+    refundChannel: "CASH_AT_COUNTER", status: "REQUESTED", amount: 35_000,
+  }));
+  const queue = await openDashboard(page, route => route.fulfill({ json: refunds }), route => route.fulfill({ json: rows }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pay = queue.getByRole("article").filter({ hasText: "RES-CASH-2" })
+    .getByRole("button", { name: "Hoàn tiền mặt", exact: true });
+  await expect(pay).toBeEnabled();
+  await pay.evaluate(async el => {
+    await document.fonts.ready;
+    const rect = el.getBoundingClientRect();
+    window.scrollBy({ top: rect.top + rect.height / 2 - innerHeight + 40, behavior: "instant" });
+    // Wait for the floating button's scroll handler and the next paint before checking the hit target.
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(520);
+  await expect(page.getByRole("button", { name: /Lên đầu trang/ })).toBeHidden();
+  await expect.poll(() => pay.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(rect.right - 4, rect.top + rect.height / 2));
+  })).toBe(true);
+});
+
+test("hiện trọn tên hạng ngay trên số phòng khi hai hạng chỉ khác phần cuối", async ({ page }, info) => {
+  const names = ["biển", "vườn"].map(view => `Phòng gia đình cao cấp hai giường đôi có ban công hướng ${view}`);
+  const row = {
+    ...booking, status: "CONFIRMED",
+    roomTypes: names.map((roomTypeName, i) => ({ id: i + 1, roomTypeId: i + 1, roomTypeName, quantity: 1 })),
+    rooms: [{ id: 1, roomName: "401", reservationRoomTypeId: 1 }, { id: 2, roomName: "403", reservationRoomTypeId: 2 }],
+  };
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: [row] }));
+  if (info.project.name === "desktop-chrome") await page.setViewportSize({ width: 1920, height: 900 });
+  const list = page.getByRole("region", { name: "Danh sách đặt phòng" });
+  for (const [index, name] of names.entries()) {
+    const label = list.getByTitle(name, { exact: true }).filter({ visible: true });
+    await expect(label).toBeVisible();
+    await expect(label.locator("..")).toContainText(index === 0 ? "#401" : "#403");
+    expect(await label.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  }
+});
+
+for (const theme of ["light", "dark"]) {
+  test(`đủ tương phản khi có cả giao dịch đối soát và phiếu hoàn (${theme})`, async ({ page }, info) => {
+    if (info.project.name === "desktop-chrome") await page.setViewportSize({ width: 1920, height: 900 });
+    await page.addInitScript(value => localStorage.setItem("hotel_accessibility_preferences", JSON.stringify({ theme: value })), theme);
+    const items = [{ eventId: "evt-1", providerEventId: "BANK-01", transferType: "in", amount: 850_000 }];
+    const cash = { ...linked, refundChannel: "CASH_AT_COUNTER" };
+    const queue = await openDashboard(page, route => route.fulfill({ json: [cash] }), undefined,
+      route => route.fulfill({ json: { items, total: 1, pages: 1 } }));
+    await expect(page.locator("html")).toHaveAttribute("data-hotel-theme", theme);
+    await expect(queue.getByText(/35\.000/)).toBeVisible();
+    await expect(page.getByText("BANK-01", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Bỏ qua", exact: true })).toBeVisible();
+    if (info.project.name === "desktop-chrome") await expect(page.getByRole("columnheader", { name: "Phòng ở" })).toBeVisible();
+    const audit = await new AxeBuilder({ page }).include(".ops-page").withRules(["color-contrast"]).analyze();
+    expect(audit.violations.flatMap(rule => rule.nodes.map(node => [node.html, node.failureSummary]))).toEqual([]);
+  });
+}
+
+test("thẻ hẹp vẫn hiện số khách, giờ thực tế và nhãn tạm tính khi tăng cỡ chữ", async ({ page }, info) => {
+  if (info.project.name === "desktop-chrome") await page.setViewportSize({ width: 1024, height: 768 });
+  await page.addInitScript(() => localStorage.setItem("hotel_accessibility_preferences", JSON.stringify({ textSize: "large" })));
+  const stay = {
+    ...booking, status: "CHECKED_IN", guestCount: 2, actualCheckIn: "2026-12-18T14:12:00",
+    plannedTotalAmount: 800_000, projectedTotalAmount: 950_000, paidAmount: 425_000,
+  };
+  const departed = {
+    ...stay, id: 72, reservationCode: "RES-OUT", status: "CHECKED_OUT", actualCheckOut: "2026-12-19T11:40:00",
+  };
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: [stay, departed] }));
+  await expect(page.locator("html")).toHaveAttribute("data-hotel-text-size", "large");
+  const card = page.getByRole("article").filter({ hasText: stay.reservationCode });
+  await expect(card).toContainText("2 khách", { useInnerText: true });
+  await expect(card.getByText(/Nhận thực tế.*14:12/)).toBeVisible();
+  await expect(card.getByText("Tạm tính hiện tại")).toBeVisible();
+  const other = page.getByRole("article").filter({ hasText: departed.reservationCode });
+  await expect(other.getByText(/Trả thực tế.*11:40/)).toBeVisible();
+  await expect(other.getByText("Tạm tính hiện tại")).toBeHidden();
+});
+
+test("Shift+Tab giữ nút thao tác bên dưới thanh tiêu đề cố định", async ({ page }, info) => {
+  const records = Array.from({ length: 6 }, (_, i) => ({
+    ...booking, id: booking.id + i, reservationCode: `RES-FOCUS-${i}`, status: "CHECKED_IN",
+  }));
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: records }));
+  await page.setViewportSize(info.project.name === "mobile-chrome"
+    ? { width: 390, height: 844 } : { width: 700, height: 760 });
+  // Leave enough rows below the target to place it under the header in either sort order.
+  const card = page.getByRole("article").filter({ hasText: "RES-FOCUS-" }).nth(1);
+  const service = card.getByRole("button", { name: "Chọn dịch vụ", exact: true });
+  const history = card.getByRole("button", { name: "Lịch sử", exact: true });
+  const header = page.locator("header.dashboard-sidebar");
+  await expect(header).toBeVisible();
+  await history.focus();
+  await service.evaluate(async el => {
+    await document.fonts.ready;
+    window.scrollBy({ top: el.getBoundingClientRect().top - 16, behavior: "instant" });
+  });
+  const bottom = await header.evaluate(el => el.getBoundingClientRect().bottom);
+  await expect.poll(() => service.evaluate(el => el.getBoundingClientRect().top)).toBeLessThan(bottom);
+  await page.keyboard.press("Shift+Tab");
+  await expect(service).toBeFocused();
+  await expect.poll(() => service.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return rect.top - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset);
+  })).toBeGreaterThanOrEqual(bottom);
+  await page.keyboard.press("Tab");
+  await expect(history).toBeFocused();
+});
+
+test("nền nút chính và viền nút phụ phân biệt được với thẻ đặt phòng tối", async ({ page }, info) => {
+  await page.addInitScript(() => localStorage.setItem("hotel_accessibility_preferences", JSON.stringify({ theme: "dark" })));
+  const stay = { ...booking, status: "CHECKED_IN", pricingVersion: "MOTEL_PACKAGE_V2" };
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: [stay] }));
+  await expect(page.locator("html")).toHaveClass(/hotel-dark-mode/);
+  const list = page.getByRole("region", { name: "Danh sách đặt phòng" });
+  for (const width of info.project.name === "desktop-chrome" ? [1366, 1920] : [390]) {
+    await page.setViewportSize({ width, height: 850 });
+    const main = list.getByRole("button", { name: "Đối soát & trả phòng", exact: true });
+    await expect(main).toBeVisible();
+    const contrast = await main.evaluate(el => {
+      // Composite any translucent border over the actual button and row colors.
+      const ctx = document.createElement("canvas").getContext("2d")!;
+      const luminance = (...layers: string[]) => {
+        ctx.clearRect(0, 0, 1, 1);
+        for (const color of layers) {
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, 1, 1);
+        }
+        const pixel = ctx.getImageData(0, 0, 1, 1).data;
+        return [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+          const c = pixel[i] / 255;
+          return sum + weight * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+        }, 0);
+      };
+      const row = el.closest("article,tr")!;
+      const background: string[] = [];
+      for (let node: Element | null = row; node; node = node.parentElement) {
+        background.unshift(getComputedStyle(node).backgroundColor);
+      }
+      const base = luminance(...background);
+      const ratio = (value: number) => (Math.max(base, value) + 0.05) / (Math.min(base, value) + 0.05);
+      return Array.from(row.querySelectorAll("button"), button => {
+        const style = getComputedStyle(button);
+        const fill = [...background, style.backgroundColor];
+        const face = ratio(luminance(...fill));
+        const edge = parseFloat(style.borderTopWidth) ? ratio(luminance(...fill, style.borderTopColor)) : 1;
+        return { name: button.innerText, main: button === el, face, edge };
+      });
+    });
+    for (const button of contrast) {
+      expect(Math.max(button.face, button.edge), button.name).toBeGreaterThanOrEqual(3);
+      if (button.main) expect(button.face, button.name).toBeGreaterThanOrEqual(2);
+    }
+  }
+});
+
+test("nút hủy và từ chối đủ tương phản trong danh sách đặt phòng ở giao diện tối", async ({ page }, info) => {
+  await page.addInitScript(() => localStorage.setItem("hotel_accessibility_preferences", JSON.stringify({ theme: "dark" })));
+  const rows = [
+    { ...booking, status: "DRAFT" },
+    { ...booking, status: "CANCELLATION_PENDING", id: 72, reservationCode: "RES-PENDING" },
+  ];
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: rows }));
+  await expect(page.locator("html")).toHaveClass(/hotel-dark-mode/);
+  const list = page.getByRole("region", { name: "Danh sách đặt phòng" });
+  for (const width of info.project.name === "desktop-chrome" ? [1366, 1920] : [390]) {
+    await page.setViewportSize({ width, height: 850 });
+    for (const name of ["Hủy đơn", "Từ chối xác nhận", "Hủy không hoàn"]) {
+      await expect(list.getByRole("button", { name, exact: true })).toBeVisible();
+    }
+    const audit = await new AxeBuilder({ page }).include('section[aria-labelledby="reservation-list-title"]')
+      .withRules(["color-contrast"]).analyze();
+    expect(audit.violations, `Độ tương phản tại ${width}px`).toEqual([]);
+  }
+});
+
+test("nút lên đầu trang nhường chỗ cho ngày trả và tên phòng dài", async ({ page }) => {
+  const rows = Array.from({ length: 6 }, (_, index) => ({
+    ...booking, id: booking.id + index, reservationCode: `RES-ROOM-${index}`,
+    roomTypes: [...booking.roomTypes, { id: 2, roomTypeId: 2, roomTypeName: "Phòng gia đình có ban công hướng biển", quantity: 3 }],
+  }));
+  await openDashboard(page, route => route.fulfill({ json: [] }), route => route.fulfill({ json: rows }));
+  const card = page.getByRole("article").filter({ hasText: "RES-ROOM-2" });
+  const top = page.getByRole("button", { name: /Lên đầu trang/ });
+  for (const [width, line] of [[320, card.getByText(/19\/12\/2026/)], [390, card.getByText(/ban công/)]] as const) {
+    await page.setViewportSize({ width, height: 790 });
+    await expect(line).toBeVisible();
+    await page.evaluate(() => window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" }));
+    await expect(top).toBeVisible();
+    await line.evaluate(async el => {
+      await document.fonts.ready;
+      const rect = el.getClientRects()[0];
+      window.scrollBy({ top: rect.top + rect.height / 2 - window.innerHeight + 40, behavior: "instant" });
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(520);
+    await expect(top).toBeHidden();
+  }
+});
 
 test("nút lên đầu trang nhường chỗ cho bộ lọc ngày rồi hiện lại khi cuộn qua", async ({ page }, info) => {
   const rows = Array.from({ length: 8 }, (_, index) => ({
@@ -74,6 +290,19 @@ test("nút lên đầu trang nhường chỗ cho bộ lọc ngày rồi hiện l
   await expect(panel.locator("footer strong")).toHaveText("0");
   await panel.getByRole("button", { name: "Xóa toàn bộ bộ lọc" }).click();
   await expect(panel.locator("footer strong")).toHaveText(String(rows.length));
+
+  const history = page.getByRole("button", { name: "Lịch sử", exact: true }).nth(2);
+  await history.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    window.scrollBy({ top: rect.top + rect.height / 2 - window.innerHeight + 40, behavior: "instant" });
+  });
+  await expect.poll(() => history.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.height >= 44 && rect.right <= window.innerWidth &&
+      el.contains(document.elementFromPoint(rect.right - 10, rect.top + rect.height / 2));
+  })).toBe(true);
+  if (info.project.name === "mobile-chrome") await expect(toTop).toBeHidden();
+
   await page.evaluate(() => window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" }));
   await expect(toTop).toBeVisible();
   await toTop.click();
@@ -303,7 +532,8 @@ test("lỗi tải không tạo khung rỗng hoặc xóa các khoản đã tải,
   const queue = await openDashboard(page, route => error
     ? route.fulfill({ status: 503, json: { message: "QA" } })
     : route.fulfill({ json: [linked] }));
-  const retry = page.getByRole("button", { name: "Thử lại", exact: true });
+  const retry = page.getByRole("status").filter({ hasText: "danh sách hoàn tiền" })
+    .getByRole("button", { name: "Thử lại", exact: true });
   await expect(page.getByText("Chưa tải được danh sách hoàn tiền.", { exact: true })).toBeVisible();
   await expect(queue).toHaveCount(0);
   error = false;
@@ -318,6 +548,33 @@ test("lỗi tải không tạo khung rỗng hoặc xóa các khoản đã tải,
   await retry.click();
   await expect(retry).toHaveCount(0);
   await expect(queue.getByRole("article")).toHaveCount(1);
+});
+
+test("hai danh sách cùng lỗi chỉ thử lại đúng khu vực được chọn", async ({ page }) => {
+  let refunds = 0;
+  let reviews = 0;
+  const unavailable = { status: 503, json: { message: "QA" } };
+  const queue = await openDashboard(page,
+    route => route.fulfill(++refunds === 1 ? unavailable : { json: [linked] }),
+    undefined,
+    route => route.fulfill(++reviews === 1 ? unavailable : { json: emptyReviews }),
+  );
+  const refundError = page.getByRole("status").filter({ hasText: "danh sách hoàn tiền" });
+  const bankError = page.getByRole("alert").filter({ hasText: "giao dịch chờ đối soát" });
+  const retry = { name: "Thử lại", exact: true };
+  await expect(bankError).toBeVisible();
+  await refundError.getByRole("button", retry).click();
+  await expect(queue).toBeVisible();
+  await expect(refundError).toHaveCount(0);
+  expect([refunds, reviews]).toEqual([2, 1]);
+  // The alert clears as soon as the retry starts, before the request reaches the mock.
+  const reviewRetry = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/backend_proxy/api/payments/sepay/events/review");
+  await bankError.getByRole("button", retry).click();
+  expect((await reviewRetry).status()).toBe(200);
+  await expect(bankError).toHaveCount(0);
+  await expect(queue).toBeVisible();
+  expect([refunds, reviews]).toEqual([2, 2]);
 });
 
 test("thu hồi quyền xem sẽ ẩn cả các khoản đã tải", async ({ page }) => {

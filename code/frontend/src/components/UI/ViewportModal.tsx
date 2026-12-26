@@ -128,7 +128,16 @@ export default function ViewportModal({
       window.cancelAnimationFrame(frame);
       window.removeEventListener("keydown", handleKeyDown);
       unlockDocumentScroll();
-      previousFocus?.focus();
+      // Responsive lists can hide the original trigger while the dialog is open.
+      // Only opt-in triggers can hand focus to their visible counterpart.
+      const returnKey = previousFocus?.dataset.modalReturnKey;
+      if (previousFocus && returnKey && !previousFocus.getClientRects().length) {
+        const selector = `[data-modal-return-key="${CSS.escape(returnKey)}"]:not(:disabled)`;
+        const triggers = document.querySelectorAll<HTMLElement>(selector);
+        Array.from(triggers).find(el => el.getClientRects().length > 0)?.focus();
+      } else {
+        previousFocus?.focus();
+      }
     };
   }, [mounted, open]);
 

@@ -27,6 +27,7 @@ import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { MatchLookup, SePayReviewQueue, useReviewQueue, type SePayActionKind, type SePayReviewEvent } from "./SePayReviewQueue";
 import StayActionModal from "./StayActionModal";
+import { ReservationAction, ReservationActions, ReservationIcon } from "./ReservationAction";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import type { RefundDestinationStatus, RefundRoute } from "@/components/refunds/RefundRecipientForm";
 import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
@@ -537,6 +538,9 @@ const getApiValidationMessages = (error: unknown): string[] => {
   );
 };
 
+const linkedReservationClass = "bg-amber-50/80 [.hotel-dark-mode_&]:bg-[var(--hotel-mist)] shadow-[inset_4px_0_0_#B8944F]";
+const timeGroupLabelClass = "text-[11px] font-black uppercase tracking-[0.12em] text-[#80632F] [.hotel-dark-mode_&]:text-[#E3C88F]";
+
 const formatDate = (value?: string) => {
   if (!value) return "-";
   const date = new Date(value);
@@ -760,9 +764,11 @@ function RefundChannelSelector({
 function AssignedRoomDisplay({
   groups,
   emptyLabel,
+  singleTypeListed = false,
 }: {
   groups: AssignedRoomGroup[];
   emptyLabel: string;
+  singleTypeListed?: boolean;
 }) {
   if (groups.length === 0) {
     return <span className="inline-flex rounded-lg border border-dashed border-[#0F2A43]/15 px-2.5 py-1.5 text-xs font-semibold text-[#66727C]">{emptyLabel}</span>;
@@ -772,7 +778,7 @@ function AssignedRoomDisplay({
     <div className="space-y-2">
       {groups.map((group) => (
         <div key={group.key}>
-          <p className="truncate text-[10px] font-bold uppercase tracking-[0.08em] text-[#66727C]" title={group.label}>{group.label}</p>
+          <p className={`whitespace-normal text-[10px] leading-4 [overflow-wrap:anywhere] font-bold uppercase tracking-[0.08em] text-[#66727C] ${singleTypeListed && group.key !== "ungrouped" ? "@min-[640px]/list:hidden" : ""}`} title={group.label}>{group.label}</p>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {group.roomNames.map((roomName) => (
               <span key={roomName} className="inline-flex min-h-7 items-center rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 font-mono text-xs font-bold text-emerald-800">
@@ -3209,7 +3215,7 @@ export default function ReservationsManagement() {
             )}
             <div className="flex flex-wrap items-center gap-2">
               <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusTone}`}>{statusLabel}</span>
-              <span className="rounded-full bg-[#E5E9ED] px-2 py-0.5 text-[10px] font-bold text-[#66727C]">
+              <span className="rounded-full bg-[#E5E9ED] px-2 py-0.5 text-[10px] font-bold text-[#465867] [.hotel-dark-mode_&]:text-[var(--hotel-muted)]">
                 {isManualTransfer ? "QR" : localize("Tiền mặt", "Cash")}
               </span>
             </div>
@@ -3221,7 +3227,7 @@ export default function ReservationsManagement() {
                 : cashMessage()}
             </p>
           </div>
-          <strong className="shrink-0 text-lg tabular-nums text-amber-800">{formatVND(refund.amount || 0)}</strong>
+          <strong className="shrink-0 text-lg tabular-nums text-amber-800 [.hotel-dark-mode_&]:text-amber-200">{formatVND(refund.amount || 0)}</strong>
         </div>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           {showBookingActions && refund.bookingId != null && (
@@ -3277,10 +3283,10 @@ export default function ReservationsManagement() {
     return getStatusLabel(reservation.status);
   };
 
-  const completedRefundButtons = (reservation: ReservationItem) => reservation.refunds?.map(refund => {
+  const completedRefundButtons = (reservation: ReservationItem, inList = false, returnKey?: (action: string) => string | undefined) => reservation.refunds?.map(refund => {
     const { refundId, channel, status, amount } = refund;
     if (!refundId || status !== "SUCCEEDED" || (channel !== "MANUAL_BANK_TRANSFER" && !refund.cancellationReceiptAvailable)) return null;
-    return <button key={refundId} type="button" onClick={() => {
+    const openRecord = () => {
       setReservationAuditTarget(null);
       if (channel === "CASH_AT_COUNTER") {
         setConfirmAction({kind:"CASH_REFUND",preview:true,refund:{refundId,refundCode:refund.refundCode,
@@ -3289,108 +3295,204 @@ export default function ReservationsManagement() {
         return;
       }
       void openManualRefundDetails({ refundId, refundChannel: channel, bookingId: reservation.id, reservationCode: reservation.reservationCode, amount });
-    }} className="min-h-10 rounded-lg border border-[#B8944F]/60 px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#F1F0EA]">
-      {localize("Hồ sơ hoàn tiền", "Refund record")} · {formatVND(amount)}
-    </button>;
+    };
+    const label = <>{localize("Hồ sơ hoàn tiền", "Refund record")} · {formatVND(amount)}</>;
+    return inList ? (
+      <ReservationAction key={refundId} returnKey={returnKey?.(`receipt:${refundId}`)} wide icon="receipt" onClick={openRecord}>{label}</ReservationAction>
+    ) : (
+      <button key={refundId} type="button" onClick={openRecord} className="min-h-10 rounded-lg border border-[#B8944F]/60 px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#F1F0EA]">
+        {label}
+      </button>
+    );
   });
 
   const renderReservationActions = (reservation: ReservationItem, showRefundList = true) => {
+    // The refund queue has its own buttons. Only pair the table and card for the same booking.
+    const returnKey = (action: string) => showRefundList ? `reservation:${reservation.id}:${action}` : undefined;
     const reservationRefunds = pendingRefundsByReservation.get(reservation.id) || [];
     const cancellationRefundPending = Boolean(reservation.cancellationRefundPending);
     const hasActiveRoomHold = Boolean(reservation.roomTypes?.some(
       (roomType) => roomType.roomHold?.status === "ACTIVE",
     ));
+    const cancellationRequested = reservation.status === "CANCELLATION_PENDING" && !cancellationRefundPending;
+    const trailing = (
+      <>
+        {reservation.status === "DRAFT" && !cancellationRefundPending && (
+          <ReservationAction returnKey={returnKey("reject-draft")} icon="decline" tone="danger" wide disabled={isActionLoading} onClick={() => setStayAction({ stay: reservation, mode: "reject" })}>
+            {localize("Từ chối xác nhận", "Decline booking")}
+          </ReservationAction>
+        )}
+        {(reservation.status === "DRAFT" || reservation.status === "CONFIRMED") && !cancellationRefundPending && (
+          <ReservationAction returnKey={returnKey("cancel")} icon="cancel" tone="danger" disabled={isActionLoading} onClick={() => openStaffCancel(reservation)}>
+            {localize("Hủy đơn", "Cancel")}
+          </ReservationAction>
+        )}
+        {cancellationRequested && (
+          <>
+            <ReservationAction returnKey={returnKey("approve-cancellation")} icon="cancel" tone="danger" wide disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "approve_no_refund" })}>
+              {localize("Hủy không hoàn", "Cancel without refund")}
+            </ReservationAction>
+            <ReservationAction returnKey={returnKey("reject-cancellation")} icon="decline" disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "reject" })}>
+              {localize("Từ chối hủy", "Reject")}
+            </ReservationAction>
+          </>
+        )}
+        {reservation.status === "CONFIRMED" && !cancellationRefundPending && reservation.noShowEligible && (
+          <ReservationAction returnKey={returnKey("no-show")} icon="calendar" tone="warning" disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "NO_SHOW", reservation })}>
+            {localize("Không đến", "No-show")}
+          </ReservationAction>
+        )}
+        {isAdmin && (
+          <ReservationAction returnKey={returnKey("history")} icon="history" tone="history" disabled={isActionLoading} onClick={() => void openReservationAudit(reservation)}>
+            {localize("Lịch sử", "Activity")}
+          </ReservationAction>
+        )}
+      </>
+    );
+
     return (
-    <div className="flex flex-wrap items-center justify-end gap-2">
-      {showRefundList && reservationRefunds.length > 0 && (
-        <button type="button" onClick={() => setRefundReservationTarget(reservation)} className="min-h-10 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100">
-          {localize("Xử lý hoàn tiền", "Process refund")} ({reservationRefunds.length})
-        </button>
-      )}
-      {(reservation.status === "CANCELLED" || cancellationRefundPending || operations.history.includes(reservation.id)
-        || reservation.refunds?.some(r => r.needsPayoutReview || r.verifiedUnpaid)) && <button type="button" onClick={() => setRecoveryTarget(reservation)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-3 text-xs font-bold text-[#0F2A43]">
-        {cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy"}
-      </button>}
-      {completedRefundButtons(reservation)}
-      {hasActiveRoomHold && (
-        <button disabled={isActionLoading} type="button" onClick={() => openRoomHoldRelease(reservation)} className="min-h-10 rounded-lg border border-orange-300 bg-orange-50 px-3 text-xs font-bold text-orange-900 hover:bg-orange-100 disabled:opacity-50">
-          {localize("Nhả giữ phòng", "Release hold")}
-        </button>
-      )}
-      {reservation.status === "DRAFT" && !cancellationRefundPending && (
-        <button type="button" onClick={() => setConfirmAction({ kind: "CONFIRM_RESERVATION", reservation })} className="min-h-10 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800">
-          {localize("Xác nhận", "Confirm")}
-        </button>
-      )}
-      {reservation.status === "DRAFT" && !cancellationRefundPending && (
-        <button disabled={isActionLoading} type="button" onClick={() => setStayAction({ stay: reservation, mode: "reject" })}
-          className="min-h-11 rounded-lg border border-rose-200 px-3 text-xs font-bold text-rose-800">
-          {localize("Từ chối xác nhận", "Decline booking")}
-        </button>
-      )}
-      {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN")
-        && reservation.pricingVersion === "MOTEL_PACKAGE_V2" && !reservation.actualCheckOut && !cancellationRefundPending && (
-        <button disabled={isActionLoading} type="button" onClick={() => setStayAction({ stay: reservation, mode: "extend" })}
-          className="min-h-11 rounded-lg border border-[#0F2A43]/25 px-3 text-xs font-bold text-[#0F2A43]">
-          {localize("Gia hạn", "Extend stay")}
-        </button>
-      )}
-      {(reservation.status === "DRAFT" || reservation.status === "CONFIRMED") && !cancellationRefundPending && (
-        <button disabled={isActionLoading} type="button" onClick={() => openStaffCancel(reservation)} className="min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-50">
-          {localize("Hủy đơn", "Cancel")}
-        </button>
-      )}
-      {reservation.status === "CANCELLATION_PENDING" && !cancellationRefundPending && (
-        <>
-          <button disabled={isActionLoading} type="button" onClick={() => handleCancellationDecision(reservation, "approve_refund")} className="min-h-10 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">
+      <ReservationActions trailing={trailing}>
+        {showRefundList && reservationRefunds.length > 0 && (
+          <ReservationAction returnKey={returnKey("pending-refunds")} icon="money" tone="warning" wide onClick={() => setRefundReservationTarget(reservation)}>
+            {localize("Xử lý hoàn tiền", "Process refund")} ({reservationRefunds.length})
+          </ReservationAction>
+        )}
+        {(reservation.status === "CANCELLED" || cancellationRefundPending || operations.history.includes(reservation.id)
+          || reservation.refunds?.some(r => r.needsPayoutReview || r.verifiedUnpaid)) && (
+          <ReservationAction returnKey={returnKey("cancellation-record")} icon="folder" wide={cancellationRefundPending} onClick={() => setRecoveryTarget(reservation)}>
+            {cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy"}
+          </ReservationAction>
+        )}
+        {completedRefundButtons(reservation, true, returnKey)}
+        {hasActiveRoomHold && (
+          <ReservationAction returnKey={returnKey("release-hold")} icon="room" tone="warning" wide disabled={isActionLoading} onClick={() => openRoomHoldRelease(reservation)}>
+            {localize("Nhả giữ phòng", "Release hold")}
+          </ReservationAction>
+        )}
+        {reservation.status === "DRAFT" && !cancellationRefundPending && (
+          <ReservationAction returnKey={returnKey("confirm")} icon="confirm" tone="approve" wide onClick={() => setConfirmAction({ kind: "CONFIRM_RESERVATION", reservation })}>
+            {localize("Xác nhận", "Confirm")}
+          </ReservationAction>
+        )}
+        {cancellationRequested && (
+          <ReservationAction returnKey={returnKey("refund-cancellation")} icon="money" tone="approve" wide disabled={isActionLoading} onClick={() => handleCancellationDecision(reservation, "approve_refund")}>
             {localize("Hủy & hoàn tiền", "Cancel & refund")}
-          </button>
-          <button disabled={isActionLoading} type="button" onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "approve_no_refund" })} className="min-h-10 rounded-lg bg-rose-700 px-3 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-50">
-            {localize("Hủy không hoàn", "Cancel without refund")}
-          </button>
-          <button disabled={isActionLoading} type="button" onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "reject" })} className="min-h-10 rounded-lg border border-[#0F2A43]/20 bg-white px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#E5E9ED] disabled:opacity-50">
-            {localize("Từ chối hủy", "Reject")}
-          </button>
-        </>
-      )}
-      {reservation.status === "CONFIRMED" && !cancellationRefundPending && !isPastCheckInDate(reservation.checkIn) && (
-        <button type="button" onClick={() => openCheckIn(reservation)} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white hover:bg-[#091E30]">
-          {localize("Nhận phòng", "Check in")}
-        </button>
-      )}
-      {reservation.status === "CONFIRMED" && !cancellationRefundPending && reservation.noShowEligible && (
-        <button disabled={isActionLoading} type="button" onClick={() => setConfirmAction({ kind: "NO_SHOW", reservation })} className="min-h-10 rounded-lg border border-orange-200 bg-orange-50 px-3 text-xs font-bold text-orange-800 hover:bg-orange-100 disabled:opacity-50">
-          {localize("Không đến", "No-show")}
-        </button>
-      )}
-      {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN") && !cancellationRefundPending && (
-        <button
-          type="button"
-          onClick={() => setServiceReservationTarget(reservation)}
-          className="min-h-10 rounded-lg border border-[#B8944F]/60 bg-[#F0EADF] px-3 text-xs font-bold text-[#0F2A43] hover:border-[#B8944F] hover:bg-[#EAE2D2]"
-        >
-          {localize("Chọn dịch vụ", "Select services")}
-          {(reservation.services?.filter((service) => service.status !== "CANCELLED").length || 0) > 0
-            ? ` (${reservation.services?.filter((service) => service.status !== "CANCELLED").length})`
-            : ""}
-        </button>
-      )}
-      {reservation.status === "CHECKED_IN" && (
-        <button type="button" onClick={() => {setStayStart(undefined); void openFinalPayment(reservation);}} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white hover:bg-[#091E30]">
-          {localize("Đối soát & trả phòng", "Settle & check out")}
-        </button>
-      )}
-      {reservation.status === "CHECKED_OUT" && (
-        <button disabled={isActionLoading} type="button" onClick={() => openInvoice(reservation)} className="min-h-10 rounded-lg border border-[#0F2A43]/20 bg-white px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#E5E9ED] disabled:opacity-50">
-          {localize("In hóa đơn", "Print invoice")}
-        </button>
-      )}
-      {isAdmin && (
-        <button disabled={isActionLoading} type="button" onClick={() => void openReservationAudit(reservation)} className="min-h-10 rounded-lg border border-[#B8944F]/60 bg-[#F1F0EA] px-3 text-xs font-bold text-[#0F2A43] hover:bg-white disabled:opacity-50">
-          {localize("Lịch sử", "Activity")}
-        </button>
-      )}
-    </div>
+          </ReservationAction>
+        )}
+        {reservation.status === "CONFIRMED" && !cancellationRefundPending && !isPastCheckInDate(reservation.checkIn) && (
+          <ReservationAction returnKey={returnKey("check-in")} icon="checkIn" tone="primary" wide onClick={() => openCheckIn(reservation)}>
+            {localize("Nhận phòng", "Check in")}
+          </ReservationAction>
+        )}
+        {reservation.status === "CHECKED_IN" && (
+          <ReservationAction returnKey={returnKey("check-out")} icon="checkOut" tone="primary" wide onClick={() => {setStayStart(undefined); void openFinalPayment(reservation);}}>
+            {localize("Đối soát & trả phòng", "Settle & check out")}
+          </ReservationAction>
+        )}
+        {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN")
+          && reservation.pricingVersion === "MOTEL_PACKAGE_V2" && !reservation.actualCheckOut && !cancellationRefundPending && (
+          <ReservationAction returnKey={returnKey("extend")} icon="extend" disabled={isActionLoading} onClick={() => setStayAction({ stay: reservation, mode: "extend" })}>
+            {localize("Gia hạn", "Extend stay")}
+          </ReservationAction>
+        )}
+        {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN") && !cancellationRefundPending && (
+          <ReservationAction returnKey={returnKey("services")} icon="services" onClick={() => setServiceReservationTarget(reservation)}>
+            {localize("Chọn dịch vụ", "Select services")}
+            {(reservation.services?.filter((service) => service.status !== "CANCELLED").length || 0) > 0
+              ? ` (${reservation.services?.filter((service) => service.status !== "CANCELLED").length})`
+              : ""}
+          </ReservationAction>
+        )}
+        {reservation.status === "CHECKED_OUT" && (
+          <ReservationAction returnKey={returnKey("invoice")} icon="print" disabled={isActionLoading} onClick={() => openInvoice(reservation)}>
+            {localize("In hóa đơn", "Print invoice")}
+          </ReservationAction>
+        )}
+      </ReservationActions>
+    );
+  };
+
+  const renderActualTimes = (reservation: ReservationItem) => (
+    <>
+      {reservation.actualCheckIn && <p className="mt-1 font-semibold text-emerald-700 [.hotel-dark-mode_&]:text-emerald-300">{localize("Nhận thực tế", "Actual check-in")}: {formatDate(reservation.actualCheckIn)}</p>}
+      {reservation.actualCheckOut && <p className="font-semibold text-blue-700 [.hotel-dark-mode_&]:text-blue-300">{localize("Trả thực tế", "Actual check-out")}: {formatDate(reservation.actualCheckOut)}</p>}
+    </>
+  );
+
+  // Use the list's width, including when the operator collapses the sidebar.
+  const renderReservationCard = (reservation: ReservationItem) => {
+    const total = Number(reservation.projectedTotalAmount ?? reservation.actualTotalAmount ?? reservation.totalAmount ?? 0);
+    const committed = Number(reservation.plannedTotalAmount ?? reservation.totalAmount ?? 0);
+    const linked = reservation.reservationCode === linkedReservationCode;
+    const roomTypes = reservation.roomTypes?.map(roomType =>
+      `${localize(roomType.roomTypeName, roomType.roomTypeNameEn)} × ${roomType.quantity}`
+    ).join(" · ");
+
+    return (
+      <article key={reservation.id}
+        className={`p-4 text-xs text-[#0F2A43] [overflow-wrap:anywhere] @min-[640px]/list:rounded-xl @min-[640px]/list:border @min-[640px]/list:border-[#0F2A43]/10 @min-[640px]/list:px-5 ${linked ? linkedReservationClass : "bg-white"}`}>
+        <div className="grid grid-cols-1 gap-4 @min-[640px]/list:grid-cols-2 @min-[860px]/list:grid-cols-[1.05fr_1fr_1.2fr_1fr]">
+          <div data-keep-clear-corner className="flex flex-wrap items-start justify-between gap-2 @min-[640px]/list:flex-col @min-[640px]/list:justify-start">
+            <div>
+              <p className="text-base font-bold @min-[640px]/list:text-[15px]">{reservation.customerName || localize("Chưa có tên khách", "Unnamed customer")}</p>
+              <p className="mt-1 font-mono font-bold @min-[640px]/list:font-sans @min-[640px]/list:font-normal @min-[640px]/list:text-[#66727C] [.hotel-dark-mode_&]:text-[#C1CBD2]">
+                {reservation.reservationCode || `#${reservation.id}`}
+                <span className="font-sans"> · {reservation.guestCount} {localize("khách", "guests")}</span>
+              </p>
+            </div>
+            <span className={`inline-flex max-w-full rounded-lg border px-2.5 py-1 text-[11px] font-bold ${reservation.cancellationRefundPending ? "border-amber-200 bg-amber-50 text-amber-800" : getStatusClass(reservation.status)}`}>
+              {rowStatus(reservation)}
+            </span>
+          </div>
+          <div data-keep-clear-corner className="order-2 min-w-0 w-fit max-w-full @min-[640px]/list:order-none">
+            <p className="hidden items-center gap-1.5 font-semibold text-[#66727C] @min-[640px]/list:flex">
+              <ReservationIcon name="room" />{localize("Phòng", "Rooms")}
+            </p>
+            <p className="text-[#66727C] @min-[640px]/list:hidden">{localize("Loại phòng", "Room types")}</p>
+            <p className="mt-1 font-semibold @min-[640px]/list:text-[13px]">{roomTypes || "—"}</p>
+            <p className="mt-3 text-[#66727C] @min-[640px]/list:hidden">{localize("Phòng ở", "Assigned rooms")}</p>
+            <div className="mt-1">
+              <AssignedRoomDisplay
+                groups={getAssignedRoomGroups(reservation)}
+                emptyLabel={localize("Chưa gán phòng", "Not assigned")}
+                singleTypeListed={reservation.roomTypes?.length === 1}
+              />
+            </div>
+          </div>
+          <div data-keep-clear-corner className="order-1 w-fit max-w-full @min-[640px]/list:order-none">
+            <p className="flex items-center gap-1.5 text-[#66727C] @min-[640px]/list:font-semibold">
+              <span className="hidden @min-[640px]/list:inline"><ReservationIcon name="calendar" /></span>
+              {localize("Thời gian dự kiến", "Planned stay")}
+            </p>
+            <div className="mt-1 font-semibold tabular-nums @min-[640px]/list:space-y-1 @min-[640px]/list:text-[13px]">
+              <p className="inline @min-[640px]/list:block"><span className="mr-2 hidden font-normal text-[#66727C] @min-[640px]/list:inline">{localize("Nhận", "In")}</span>{formatDate(reservation.checkIn)}</p>
+              <span className="@min-[640px]/list:hidden"> → </span>
+              <p className="inline @min-[640px]/list:block"><span className="mr-2 hidden font-normal text-[#66727C] @min-[640px]/list:inline">{localize("Trả", "Out")}</span>{formatDate(reservation.checkOut)}</p>
+            </div>
+            {renderActualTimes(reservation)}
+          </div>
+          <div data-keep-clear-corner className="order-3 @min-[640px]/list:order-none">
+            <p className="mb-1 hidden items-center gap-1.5 font-semibold text-[#66727C] @min-[640px]/list:flex">
+              <ReservationIcon name="money" />{localize("Thanh toán", "Payment")}
+            </p>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1 tabular-nums @min-[640px]/list:grid-cols-1">
+              <div className="@min-[640px]/list:flex @min-[640px]/list:flex-wrap @min-[640px]/list:justify-between @min-[640px]/list:gap-x-1">
+                <dt className="text-[#66727C]">{localize("Tổng hiện tại", "Current total")}</dt>
+                <dd className="mt-1 font-bold @min-[640px]/list:mt-0 @min-[640px]/list:text-sm">{formatVND(total)}</dd>
+                {total !== committed && <dd className="mt-1 w-full text-[11px] font-semibold text-[#66727C]">{localize("Cam kết", "Committed")}: {formatVND(committed)}</dd>}
+                {reservation.status === "CHECKED_IN" && reservation.projectedTotalAmount != null && (
+                  <dd className="w-full text-[11px] font-semibold text-[#80632F] [.hotel-dark-mode_&]:text-amber-200">{localize("Tạm tính hiện tại", "Current projection")}</dd>
+                )}
+              </div>
+              <div className="@min-[640px]/list:flex @min-[640px]/list:flex-wrap @min-[640px]/list:justify-between @min-[640px]/list:gap-x-1">
+                <dt className="text-[#66727C]">{localize("Đã thanh toán", "Paid")}</dt>
+                <dd className="mt-1 font-semibold text-emerald-700 [.hotel-dark-mode_&]:text-emerald-300 @min-[640px]/list:mt-0 @min-[640px]/list:text-[13px]">{formatVND(Number(reservation.paidAmount || 0))}</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+        <div className="mt-4 border-t border-[#0F2A43]/10 pt-3 not-has-[button]:hidden">{renderReservationActions(reservation)}</div>
+      </article>
     );
   };
 
@@ -3402,12 +3504,13 @@ export default function ReservationsManagement() {
   const checkInGridColumns = checkInDrafts.length <= 1 ? "grid-cols-1" : "lg:grid-cols-2";
 
   return (
-    <div className="ops-page mx-auto w-full max-w-[1600px] space-y-6 p-4 sm:p-6 lg:p-8">
+    // Allow for the 4.5rem sticky mobile header and the keyboard focus outline.
+    <div className="ops-page mx-auto w-full max-w-[1600px] space-y-6 px-4 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] max-md:[&_:focus-visible]:scroll-mt-20 sm:px-6 sm:pt-6 lg:px-8 lg:pt-8">
       <div className="flex flex-col gap-4 border-b border-[#0F2A43]/5 pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="text-xs font-bold uppercase tracking-[0.25em] text-[#80632F]">{localize("Vận hành lễ tân", "Front desk operations")}</p>
+          <p className="text-xs font-bold uppercase tracking-[0.25em] text-[#80632F] [.hotel-dark-mode_&]:text-[#E3C88F]">{localize("Vận hành lễ tân", "Front desk operations")}</p>
           <h1 className="mt-2 text-3xl font-bold leading-tight tracking-tight text-[#0F2A43]">{localize("Quản lý đặt phòng", "Reservation management")}</h1>
-          <p className="mt-1.5 text-sm font-semibold text-[#66727C]">{localize("Xác nhận, nhận phòng, thanh toán và trả phòng theo dữ liệu backend.", "Confirm, check in, settle payments and check out using backend data.")}</p>
+          <p className="mt-1.5 text-sm font-semibold text-[#465867] [.hotel-dark-mode_&]:text-[var(--hotel-muted)]">{localize("Xác nhận, nhận phòng, thanh toán và trả phòng theo dữ liệu backend.", "Confirm, check in, settle payments and check out using backend data.")}</p>
         </div>
         <button
           type="button"
@@ -3438,7 +3541,7 @@ export default function ReservationsManagement() {
       <div className="flex flex-col gap-4 rounded-xl border border-[#0F2A43]/10 bg-[#E5E9ED] p-5 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <p className="text-lg font-bold text-[#0F2A43]">{localize("Khách walk-in tại quầy", "Front desk walk-in")}</p>
-          <p className="mt-1 text-sm font-medium text-[#66727C]">{localize("Tạo đơn, gán phòng trống sạch và nhận phòng trong một thao tác.", "Create a reservation, assign clean available rooms and check in in one flow.")}</p>
+          <p className="mt-1 text-sm font-medium text-[#465867] [.hotel-dark-mode_&]:text-[var(--hotel-muted)]">{localize("Tạo đơn, gán phòng trống sạch và nhận phòng trong một thao tác.", "Create a reservation, assign clean available rooms and check in in one flow.")}</p>
         </div>
         <button type="button" onClick={() => openWalkInModal()} className="min-h-11 shrink-0 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white hover:bg-[#091E30]">
           {localize("Đặt phòng & nhận phòng", "Reserve & check in")}
@@ -3456,7 +3559,7 @@ export default function ReservationsManagement() {
         </div>
       )}
       {pendingRefunds.length > 0 && (
-        <section className="rounded-xl border border-violet-200 bg-violet-50/60 p-5" aria-labelledby="pending-refunds-title">
+        <section data-keep-clear-corner className="rounded-xl border border-violet-200 bg-violet-50/60 p-5 [.hotel-dark-mode_&]:border-violet-300/40 [.hotel-dark-mode_&]:bg-[var(--ops-surface-muted)]" aria-labelledby="pending-refunds-title">
           <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
             <h2 id="pending-refunds-title" className="text-lg font-bold text-[#0F2A43]">{localize("Xử lý đơn hoàn tiền", "Refunds to process")}</h2>
             <span className="rounded-full bg-violet-100 px-3 py-1 text-xs font-bold text-violet-800">{localize(`${pendingRefunds.length} khoản`, `${pendingRefunds.length} ${pendingRefunds.length === 1 ? "refund" : "refunds"}`)}</span>
@@ -3466,6 +3569,7 @@ export default function ReservationsManagement() {
       )}
 
       <DashboardFilterPanel
+        className="[&_footer_p]:text-[#465867] [&_footer_p_span]:text-inherit [.hotel-dark-mode_&_footer_p]:text-[var(--hotel-muted)] [.hotel-dark-mode_&_footer_strong]:text-[#E3C88F]"
         title={localize("Bộ lọc đơn đặt phòng", "Reservation filters")}
         description={localize("Tìm theo khách hàng, trạng thái thanh toán và ngày sử dụng phòng", "Search by guest, payment status and stay date")}
         resultCount={filteredReservations.length}
@@ -3575,9 +3679,9 @@ export default function ReservationsManagement() {
         </div>
       </DashboardFilterPanel>
 
-      <section className="overflow-hidden rounded-xl border border-[#0F2A43]/10 bg-white" aria-labelledby="reservation-list-title">
+      <section className="@container/list overflow-hidden rounded-xl border border-[#0F2A43]/10 bg-white" aria-labelledby="reservation-list-title">
 
-        <div className="flex flex-col gap-2 border-b border-[#0F2A43]/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 border-b border-[#0F2A43]/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between [.hotel-dark-mode_&_button[aria-pressed=false]]:text-[#C1CBD2] [.hotel-dark-mode_&_button[aria-pressed=false]:hover]:bg-white/10">
           <div><h2 id="reservation-list-title" tabIndex={-1} className="font-bold text-[#0F2A43]">{localize("Danh sách đặt phòng", "Reservation list")}</h2><p className="mt-0.5 text-xs text-[#66727C]">{filteredReservations.length} {localize("kết quả", "results")}</p></div>
           <DashboardTimeGroupingControl
             value={timeGrouping}
@@ -3594,29 +3698,29 @@ export default function ReservationsManagement() {
           <div className="px-6 py-14 text-center"><p className="font-bold text-[#0F2A43]">{localize("Không có đặt phòng phù hợp", "No matching reservations")}</p><p className="mt-2 text-sm text-[#66727C]">{localize("Thử thay đổi từ khóa hoặc bộ lọc trạng thái.", "Try a different keyword or status filter.")}</p></div>
         ) : (
           <>
-          <div className="hidden overflow-x-auto lg:block">
-            <table className="w-full min-w-[1240px] text-left text-sm">
-              <thead className="sticky top-0 bg-[#F1F0EA] text-xs font-bold text-[#66727C]">
+          <div className="hidden @min-[1240px]/list:block">
+            <table className="w-full table-fixed text-left text-sm [overflow-wrap:anywhere]">
+              <thead className="sticky top-0 bg-[#F1F0EA] text-xs font-bold [&_th]:text-[#465867] [.hotel-dark-mode_&_th]:text-[var(--hotel-muted)]">
                 <tr>
-                  <th className="px-5 py-3">{localize("Đơn & khách hàng", "Reservation & customer")}</th>
-                  <th className="px-5 py-3">{localize("Lưu trú & phòng", "Stay & rooms")}</th>
-                  <th className="w-[230px] px-4 py-3">{localize("Phòng ở", "Assigned rooms")}</th>
-                  <th className="px-5 py-3 text-right">{localize("Thanh toán", "Payment")}</th>
-                  <th className="px-4 py-3">{localize("Trạng thái", "Status")}</th>
-                  <th className="w-[290px] px-5 py-3 text-right">{localize("Hành động tiếp theo", "Next action")}</th>
+                  <th scope="col" className="w-[16%] px-5 py-3">{localize("Đơn & khách hàng", "Reservation & customer")}</th>
+                  <th scope="col" className="px-5 py-3">{localize("Lưu trú & phòng", "Stay & rooms")}</th>
+                  <th scope="col" className="w-[15%] px-4 py-3">{localize("Phòng ở", "Assigned rooms")}</th>
+                  <th scope="col" className="w-[16%] px-5 py-3 text-right">{localize("Thanh toán", "Payment")}</th>
+                  <th scope="col" className="w-[13%] px-4 py-3">{localize("Trạng thái", "Status")}</th>
+                  <th scope="col" className="w-[328px] px-5 py-3 text-center">{localize("Hành động tiếp theo", "Next action")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#0F2A43]/5">
                 {timeGroupedReservations.map((timeGroup) => (
                   <React.Fragment key={timeGroup.key}>
-                    <tr className="bg-[#EAE2D2]/70">
+                    <tr className="bg-[#EAE2D2]/70 [.hotel-dark-mode_&]:bg-[var(--hotel-canvas)]">
                       <th colSpan={6} scope="rowgroup" className="px-5 py-2 text-left">
-                        <span className="text-[11px] font-black uppercase tracking-[0.12em] text-[#80632F]">{timeGroupLabel(timeGroup)}</span>
-                        <span className="ml-2 text-[11px] font-semibold text-[#66727C]">· {timeGroup.items.length} {localize("đơn", "reservations")}</span>
+                        <span className={timeGroupLabelClass}>{timeGroupLabel(timeGroup)}</span>
+                        <span className="ml-2 text-[11px] font-semibold text-[#465867] [.hotel-dark-mode_&]:text-[var(--hotel-muted)]">· {timeGroup.items.length} {localize("đơn", "reservations")}</span>
                       </th>
                     </tr>
                 {timeGroup.items.map((reservation) => (
-                  <tr key={reservation.id} className={`align-top transition ${reservation.reservationCode === linkedReservationCode ? "bg-amber-50/80 shadow-[inset_4px_0_0_#B8944F]" : "hover:bg-[#F1F0EA]/70"}`}>
+                  <tr key={reservation.id} className={`align-top transition ${reservation.reservationCode === linkedReservationCode ? linkedReservationClass : "hover:bg-[#F1F0EA]/70 [.hotel-dark-mode_&]:hover:bg-white/5"}`}>
                     <td className="px-5 py-4">
                       <p className="font-bold text-[#0F2A43]">{reservation.customerName || localize("Chưa có tên khách", "Unnamed customer")}</p>
                       <p className="mt-1 font-mono text-xs font-bold text-[#0F2A43]">{reservation.reservationCode || `#${reservation.id}`}</p>
@@ -3625,8 +3729,7 @@ export default function ReservationsManagement() {
                     <td className="px-5 py-4 text-xs text-[#66727C]">
                       <p className="font-semibold text-[#0F2A43]">{formatDate(reservation.checkIn)} <span className="mx-1 text-[#A39B92]">→</span> {formatDate(reservation.checkOut)}</p>
                       <p className="mt-1.5 max-w-md leading-5">{(reservation.roomTypes || []).length ? reservation.roomTypes?.map((roomType) => `${localize(roomType.roomTypeName, roomType.roomTypeNameEn)} × ${roomType.quantity}`).join(" · ") : localize("Chưa có thông tin loại phòng", "No room type information")}</p>
-                      {reservation.actualCheckIn && <p className="mt-1 font-semibold text-emerald-700">{localize("Nhận thực tế", "Actual check-in")}: {formatDate(reservation.actualCheckIn)}</p>}
-                      {reservation.actualCheckOut && <p className="font-semibold text-blue-700">{localize("Trả thực tế", "Actual check-out")}: {formatDate(reservation.actualCheckOut)}</p>}
+                      {renderActualTimes(reservation)}
                     </td>
                     <td className="px-4 py-4">
                       <AssignedRoomDisplay
@@ -3640,9 +3743,9 @@ export default function ReservationsManagement() {
                         <p className="mt-1 text-[11px] font-semibold text-[#66727C]">{localize("Cam kết", "Committed")}: {formatVND(Number(reservation.plannedTotalAmount ?? reservation.totalAmount ?? 0))}</p>
                       )}
                       {reservation.status === "CHECKED_IN" && reservation.projectedTotalAmount != null && (
-                        <p className="mt-1 text-[10px] font-bold uppercase tracking-[0.08em] text-[#80632F]">{localize("Tạm tính hiện tại", "Current projection")}</p>
+                        <p className="mt-1 text-[10px] font-bold uppercase tracking-[0.08em] text-[#80632F] [.hotel-dark-mode_&]:text-amber-200">{localize("Tạm tính hiện tại", "Current projection")}</p>
                       )}
-                      <p className="mt-1 text-xs font-semibold text-emerald-700">{localize("Đã trả", "Paid")}: {formatVND(Number(reservation.paidAmount || 0))}</p>
+                      <p className="mt-1 text-xs font-semibold text-emerald-700 [.hotel-dark-mode_&]:text-emerald-300">{localize("Đã trả", "Paid")}: {formatVND(Number(reservation.paidAmount || 0))}</p>
                     </td>
                     <td className="px-4 py-4">
                       <span className={`inline-flex rounded-lg border px-2.5 py-1 text-xs font-bold ${reservation.cancellationRefundPending ? "border-amber-200 bg-amber-50 text-amber-800" : getStatusClass(reservation.status)}`}>{rowStatus(reservation)}</span>
@@ -3655,36 +3758,15 @@ export default function ReservationsManagement() {
               </tbody>
             </table>
           </div>
-          <div className="lg:hidden">
+          <div className="@min-[1240px]/list:hidden">
             {timeGroupedReservations.map((timeGroup) => (
               <section key={timeGroup.key} aria-labelledby={`reservation-time-group-${timeGroup.key}`}>
-                <div className="flex items-center justify-between border-y border-[#0F2A43]/8 bg-[#EAE2D2]/70 px-4 py-2">
-                  <h3 id={`reservation-time-group-${timeGroup.key}`} className="text-[11px] font-black uppercase tracking-[0.12em] text-[#80632F]">{timeGroupLabel(timeGroup)}</h3>
-                  <span className="text-[11px] font-semibold text-[#66727C]">{timeGroup.items.length}</span>
+                <div className="flex items-center justify-between border-y border-[#0F2A43]/8 bg-[#EAE2D2]/70 px-4 py-2 [.hotel-dark-mode_&]:bg-[var(--hotel-canvas)]">
+                  <h3 id={`reservation-time-group-${timeGroup.key}`} className={timeGroupLabelClass}>{timeGroupLabel(timeGroup)}</h3>
+                  <span className="text-[11px] font-semibold text-[#465867] [.hotel-dark-mode_&]:text-[var(--hotel-muted)]">{timeGroup.items.length}</span>
                 </div>
-                <div className="divide-y divide-[#0F2A43]/10">
-            {timeGroup.items.map((reservation) => (
-              <article key={reservation.id} className={`p-4 ${reservation.reservationCode === linkedReservationCode ? "bg-amber-50/80 shadow-[inset_4px_0_0_#B8944F]" : ""}`}>
-                <div className="flex items-start justify-between gap-3">
-                  <div><p className="font-bold text-[#0F2A43]">{reservation.customerName || localize("Chưa có tên khách", "Unnamed customer")}</p><p className="mt-1 font-mono text-xs font-bold text-[#0F2A43]">{reservation.reservationCode || `#${reservation.id}`}</p></div>
-                  <span className={`inline-flex shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${reservation.cancellationRefundPending ? "border-amber-200 bg-amber-50 text-amber-800" : getStatusClass(reservation.status)}`}>{rowStatus(reservation)}</span>
-                </div>
-                <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
-                  <div className="col-span-2"><dt className="text-[#66727C]">{localize("Thời gian dự kiến", "Planned stay")}</dt><dd className="mt-1 font-semibold text-[#0F2A43]">{formatDate(reservation.checkIn)} → {formatDate(reservation.checkOut)}</dd></div>
-                  <div className="col-span-2"><dt className="text-[#66727C]">{localize("Loại phòng", "Room types")}</dt><dd className="mt-1 font-semibold text-[#0F2A43]">{(reservation.roomTypes || []).length ? reservation.roomTypes?.map((roomType) => `${localize(roomType.roomTypeName, roomType.roomTypeNameEn)} × ${roomType.quantity}`).join(" · ") : "—"}</dd></div>
-                  <div className="col-span-2"><dt className="text-[#66727C]">{localize("Phòng ở", "Assigned rooms")}</dt><dd className="mt-1"><AssignedRoomDisplay groups={getAssignedRoomGroups(reservation)} emptyLabel={localize("Chưa gán phòng", "Not assigned")} /></dd></div>
-                  <div>
-                    <dt className="text-[#66727C]">{localize("Tổng hiện tại", "Current total")}</dt>
-                    <dd className="mt-1 font-bold tabular-nums text-[#0F2A43]">{formatVND(Number(reservation.projectedTotalAmount ?? reservation.actualTotalAmount ?? reservation.totalAmount ?? 0))}</dd>
-                    {Number(reservation.projectedTotalAmount ?? reservation.actualTotalAmount ?? reservation.totalAmount ?? 0) !== Number(reservation.plannedTotalAmount ?? reservation.totalAmount ?? 0) && (
-                      <p className="mt-1 text-[11px] font-semibold text-[#66727C]">{localize("Cam kết", "Committed")}: {formatVND(Number(reservation.plannedTotalAmount ?? reservation.totalAmount ?? 0))}</p>
-                    )}
-                  </div>
-                  <div><dt className="text-[#66727C]">{localize("Đã thanh toán", "Paid")}</dt><dd className="mt-1 font-bold tabular-nums text-emerald-700">{formatVND(Number(reservation.paidAmount || 0))}</dd></div>
-                </dl>
-                <div className="mt-4 border-t border-[#0F2A43]/10 pt-3">{renderReservationActions(reservation)}</div>
-              </article>
-            ))}
+                <div className="divide-y divide-[#0F2A43]/10 @min-[640px]/list:space-y-3 @min-[640px]/list:divide-none @min-[640px]/list:bg-[var(--hotel-canvas)] @min-[640px]/list:p-3">
+                  {timeGroup.items.map(renderReservationCard)}
                 </div>
               </section>
             ))}
@@ -4598,7 +4680,7 @@ export default function ReservationsManagement() {
             </header>
             <div className="lux-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
               <label className="block text-sm font-semibold text-[#0F2A43]">Lý do hủy
-                <textarea autoFocus rows={3} value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} placeholder="Nhập lý do hủy đơn..." className="mt-2 w-full rounded-lg border border-[#0F2A43]/15 px-4 py-3 text-sm font-normal outline-none focus:border-[#B8944F] focus:ring-2 focus:ring-[#B8944F]/20" />
+                <textarea data-modal-autofocus rows={3} value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} placeholder="Nhập lý do hủy đơn..." className="mt-2 w-full rounded-lg border border-[#0F2A43]/15 px-4 py-3 text-sm font-normal outline-none focus:border-[#B8944F] focus:ring-2 focus:ring-[#B8944F]/20" />
               </label>
               <section className="rounded-xl border border-[#0F2A43]/10 bg-[#FBFAF6] p-4">
                 <div className="grid gap-3 sm:grid-cols-3">
