@@ -49,17 +49,47 @@ Prerequisites:
 - Node.js 22 or 24
 - pnpm 11
 
-Create local configuration files from the committed templates:
+### Configure a fresh local installation
+
+Run the following PowerShell commands from the repository root (`Ma-nguon` in
+the handoff ZIP). They create missing configuration files and leave existing
+files untouched. **If you are reusing a database, restore its original backend
+configuration first.** A new refund key cannot decrypt existing refund data.
+Never commit these files or use production secrets for a local demo.
 
 ```powershell
-Copy-Item code/backend/.env.example code/backend/.env
-Copy-Item code/frontend/.env.example code/frontend/.env.local
+if (-not (Test-Path -LiteralPath code/backend/.env)) {
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $settings = Get-Content code/backend/.env.example -Encoding UTF8 | ForEach-Object {
+            if ($_ -match '^(JWT_ACCESS_KEY|JWT_REFRESH_KEY|REFUND_DATA_ENCRYPTION_KEY)=$') {
+                $bytes = [byte[]]::new(32)
+                $rng.GetBytes($bytes)
+                "$($Matches[1])=$([Convert]::ToBase64String($bytes))"
+            } else {
+                $_
+            }
+        }
+        $settings | Out-File code/backend/.env -Encoding utf8 -NoClobber
+    } finally {
+        $rng.Dispose()
+    }
+}
+if (-not (Test-Path -LiteralPath code/frontend/.env.local)) {
+    Copy-Item code/frontend/.env.example code/frontend/.env.local
+}
 ```
 
-Start the complete production-like local stack from the repository root:
+If you previously copied the blank template, fill the three empty fields in
+`code/backend/.env` before starting. Use independent Base64 values for
+`JWT_ACCESS_KEY` and `JWT_REFRESH_KEY` (at least 32 random bytes each) and a
+dedicated `REFUND_DATA_ENCRYPTION_KEY` (exactly 32 random bytes). Keep these
+values stable across restarts.
+
+### Start the local stack
 
 ```powershell
-docker compose up -d --build
+docker compose up -d --build --wait
 docker compose ps
 ```
 
@@ -74,6 +104,28 @@ Follow startup or shutdown without deleting database data:
 docker compose logs -f backend frontend
 docker compose down
 ```
+
+### Existing local upload volume
+
+New volumes inherit the permissions of `/app/storage` in the backend image.
+If an older installation reports `Upload directory is not writable: /app/storage`
+with `APP_UPLOAD_STORAGE=local`, check the mount as the application user.
+
+```powershell
+docker compose run --rm --no-deps --entrypoint sh backend -c 'id && ls -ld /app/storage && test -w /app/storage'
+```
+
+Only if the default local volume is owned by root and the write check fails,
+back up the volume and run this one-time repair. It changes only the mount
+directory owner and leaves the files inside untouched. The application
+continues to run as `hotel`. Do not delete the volume.
+
+```powershell
+docker compose run --rm --no-deps --user 0:0 --entrypoint chown backend hotel:hotel /app/storage
+docker compose up -d --wait
+```
+
+### Development with hot reload
 
 For source-level development with hot reload, start only PostgreSQL with
 `docker compose up -d postgres`, then run Spring Boot and Next.js from their

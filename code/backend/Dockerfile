@@ -28,6 +28,8 @@ RUN apt-get -o Acquire::Retries=0 update \
     && useradd --system --gid hotel --home-dir /app --shell /usr/sbin/nologin hotel
 
 WORKDIR /app
+# Docker seeds a new local upload volume with this directory's ownership.
+RUN install -d -o hotel -g hotel -m 0750 /app/storage
 
 # Stay times are hotel-local while provider/ledger timestamps remain Instant/UTC.
 ENV TZ=Asia/Ho_Chi_Minh \
