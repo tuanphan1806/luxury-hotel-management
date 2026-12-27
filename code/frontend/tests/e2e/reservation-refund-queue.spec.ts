@@ -29,6 +29,7 @@ async function openDashboard(
   refunds: Reply,
   reservations: Reply = route => route.fulfill({ json: [booking] }),
   reviews: Reply = route => route.fulfill({ json: emptyReviews }),
+  role: "ADMIN" | "STAFF" = "ADMIN",
 ) {
   const { project } = test.info();
   if (project.name === "mobile-chrome") await page.setViewportSize({ width: 390, height: 844 });
@@ -40,7 +41,7 @@ async function openDashboard(
     if (url.origin !== origin || request.method() !== "GET") return route.abort();
     if (!url.pathname.startsWith("/backend_proxy/")) return route.continue();
     const path = url.pathname.slice("/backend_proxy".length);
-    if (path === "/api/user/me") return route.fulfill({ json: { data: { id: 3, type: "ADMIN", username: "qa-admin" } } });
+    if (path === "/api/user/me") return route.fulfill({ json: { data: { id: 3, type: role, username: `qa-${role.toLowerCase()}` } } });
     if (path === "/api/reservations") return reservations(route);
     if (path === "/api/payments/sepay/events/review") return reviews(route);
     if (path === pendingPath) return refunds(route);
@@ -49,6 +50,172 @@ async function openDashboard(
   });
   await page.goto("/dashboard/reservations", { waitUntil: "domcontentloaded" });
   return page.getByRole("region", { name: "Xử lý đơn hoàn tiền", exact: true });
+}
+
+for (const role of ["ADMIN", "STAFF"] as const) {
+  test(`${role} · ghép nút theo đơn, giữ đúng thao tác khi chờ hoàn hoặc quá giờ nhận`, async ({ page }, info) => {
+    const admin = role === "ADMIN";
+    await page.clock.setFixedTime(new Date("2026-12-18T13:30:00+07:00"));
+    const stay = {
+      ...booking, status: "CHECKED_IN", pricingVersion: "MOTEL_PACKAGE_V2",
+      services: [{ status: "ACTIVE" }, { status: "CANCELLED" }],
+    };
+    const arrival = { ...stay, id: 72, reservationCode: "RES-LATE", status: "CONFIRMED", noShowEligible: true };
+    const receipt = { refundId: "A", amount: 35_000, status: "SUCCEEDED", channel: "MANUAL_BANK_TRANSFER" };
+    const cancelled = {
+      ...booking, id: 73, reservationCode: "RES-RECEIPTS",
+      refunds: [receipt, { ...receipt }, { ...receipt, refundId: "B" }],
+    };
+    await openDashboard(page, route => route.fulfill({ json: [linked] }),
+      route => route.fulfill({ json: [stay, arrival, cancelled] }), undefined, role);
+    const list = page.getByRole("region", { name: "Danh sách đặt phòng" });
+    const buttons = (id: number) => list.locator(`button[data-modal-return-key^="reservation:${id}:"]:visible`);
+    const service = "Chọn dịch vụ (1)";
+    const history = admin ? ["Lịch sử"] : [];
+    for (const width of info.project.name === "desktop-chrome" ? [1366, 1920] : [320, 390]) {
+      await page.setViewportSize({ width, height: 840 });
+      await expect(buttons(71)).toHaveText([
+        "Xử lý hoàn tiền (1)", "Đối soát & trả phòng",
+        ...(admin ? [service, "Gia hạn"] : ["Gia hạn", service]), ...history,
+      ]);
+      await expect(buttons(72)).toHaveText(["Nhận phòng", "Không đến", "Gia hạn", service, "Hủy đơn", ...history]);
+      const record = "Hồ sơ hoàn tiền · 35.000 ₫";
+      await expect(buttons(73)).toHaveText([`${record} · A`, `${record} · B`, "Hồ sơ hủy", ...history]);
+      await expect(buttons(73).nth(0)).toHaveAttribute("title", "A");
+      await expect(buttons(73).nth(1)).toHaveAttribute("title", "B");
+      const rects = await buttons(71).evaluateAll(items => items.map(item => {
+        const { x, y, width, height } = item.getBoundingClientRect();
+        return { x, y, width, height };
+      }));
+      const first = rects[0], last = rects.at(-1)!, prev = rects.at(-2)!;
+      expect(rects.every(r => r.height >= 44)).toBe(true);
+      expect(first.width).toBeLessThanOrEqual(600);
+      expect(rects[1].width).toBeCloseTo(first.width);
+      expect(rects[1].y - first.y - first.height).toBeCloseTo(12);
+      if (first.width >= 248) {
+        expect(prev.y).toBeCloseTo(last.y);
+        expect(last.x - prev.x - prev.width).toBeCloseTo(12);
+        expect(last.width).toBeCloseTo(prev.width, 0);
+      } else {
+        expect(rects.every(r => r.width === first.width)).toBe(true);
+      }
+    }
+    if (admin) {
+      await buttons(73).last().click();
+      await expect(page.getByTestId("reservation-audit-modal").getByRole("button", { name: /Hồ sơ hoàn tiền/ })).toHaveCount(2);
+    }
+  });
+
+  test(`${role} · đóng hóa đơn trả tiêu điểm về đúng đơn kể cả khi chuyển bảng và thẻ`, async ({ page }, info) => {
+    const stay = { ...booking, status: "CHECKED_OUT", paidAmount: booking.totalAmount };
+    const other = { ...stay, id: 72, reservationCode: "RES-OTHER" };
+    await openDashboard(page, route => route.fulfill({ json: [] }),
+      route => route.fulfill({ json: [stay, other] }), undefined, role);
+    const trigger = page.locator('button[data-modal-return-key="reservation:72:invoice"]:visible');
+    const dialog = page.getByRole("dialog", { name: "Hóa đơn", exact: true });
+    const desktop = info.project.name === "desktop-chrome";
+    for (const escape of [true, false]) {
+      const response = Promise.withResolvers<void>();
+      await page.route("**/api/reservations/72/invoice", async route => {
+        await response.promise;
+        await route.fulfill({ json: { data: {
+          ...other, invoiceNumber: "QA-72", issuedAt: other.checkOut, roomCharge: other.totalAmount,
+          netPaidAmount: other.totalAmount, balanceAmount: 0, settlementStatus: "PAID", payments: [],
+        } } });
+      }, { times: 1 });
+      if (desktop) await trigger.press("Enter");
+      else await trigger.tap();
+      try {
+        await expect(trigger).toBeDisabled();
+      } finally {
+        response.resolve();
+      }
+      await expect(dialog).toBeVisible();
+      if (desktop) await page.setViewportSize({ width: escape ? 1920 : 1366, height: 850 });
+      if (escape) await page.keyboard.press("Escape");
+      else await dialog.getByRole("button", { name: "Đóng", exact: true }).click();
+      await expect(dialog).toBeHidden();
+      await expect(trigger).toBeFocused();
+    }
+  });
+
+  test(`${role} · hóa đơn đến muộn không giành bàn phím của hộp thoại dịch vụ`, async ({ page, isMobile }) => {
+    const stay = { ...booking, status: "CHECKED_OUT", paidAmount: booking.totalAmount };
+    const other = { ...booking, id: 72, reservationCode: "RES-OTHER", status: "CHECKED_IN" };
+    await openDashboard(page, route => route.fulfill({ json: [] }),
+      route => route.fulfill({ json: [stay, other] }), undefined, role);
+    const response = Promise.withResolvers<void>();
+    const requested = page.waitForRequest("**/api/reservations/71/invoice");
+    await page.route("**/api/reservations/71/invoice", async route => {
+      await response.promise;
+      await route.fulfill({ json: { data: {
+        ...stay, invoiceNumber: "QA-71", issuedAt: stay.checkOut, roomCharge: stay.totalAmount,
+        netPaidAmount: stay.totalAmount, balanceAmount: 0, settlementStatus: "PAID", payments: [],
+      } } });
+    });
+    const trigger = page.locator('button[data-modal-return-key="reservation:71:invoice"]:visible');
+    const services = page.getByRole("button", { name: "Chọn dịch vụ", exact: true });
+    const panel = page.getByTestId("reservation-services-modal");
+    const close = panel.getByRole("button", { name: "Đóng", exact: true }).first();
+    try {
+      if (isMobile) await trigger.tap();
+      else await trigger.press("Enter");
+      const invoiceRequest = await requested;
+      await expect(trigger).toBeDisabled();
+      if (isMobile) await services.tap();
+      else await services.click();
+      await expect(panel.getByRole("dialog", { name: "Dịch vụ thêm · RES-OTHER" })).toBeVisible();
+      await expect(close).toBeFocused();
+      // Changing tasks must retire the old request before its response is released.
+      await expect.poll(() => invoiceRequest.failure()).not.toBeNull();
+    } finally {
+      response.resolve();
+    }
+    await expect(trigger).toBeEnabled();
+    await expect(page.getByRole("dialog", { name: "Hóa đơn", exact: true })).toHaveCount(0);
+    await expect(close).toBeFocused();
+    for (const key of ["Shift+Tab", "Tab"]) {
+      await page.keyboard.press(key);
+      await expect(panel.locator(":focus")).toHaveCount(1);
+      await expect(page.getByRole("dialog")).toHaveCount(1);
+    }
+    await page.keyboard.press("Escape");
+    await expect(services).toBeFocused();
+  });
+
+  test(`${role} · tải hóa đơn thất bại trả tiêu điểm về đúng nút và cho phép thử lại`, async ({ page, isMobile }) => {
+    const stay = { ...booking, status: "CHECKED_OUT", paidAmount: booking.totalAmount };
+    await openDashboard(page, route => route.fulfill({ json: [] }),
+      route => route.fulfill({ json: [stay] }), undefined, role);
+    const response = Promise.withResolvers<void>();
+    let requests = 0;
+    await page.route("**/api/reservations/71/invoice", async route => {
+      if (++requests === 1) {
+        await response.promise;
+        return route.fulfill({ status: 409, json: { message: "Chưa tải được hóa đơn QA" } });
+      }
+      await route.fulfill({ json: { data: {
+        ...stay, invoiceNumber: "QA-71", issuedAt: stay.checkOut, roomCharge: stay.totalAmount,
+        netPaidAmount: stay.totalAmount, balanceAmount: 0, settlementStatus: "PAID", payments: [],
+      } } });
+    });
+    const trigger = page.getByRole("button", { name: "In hóa đơn", exact: true });
+    await trigger.press("Enter");
+    try {
+      await expect(trigger).toBeDisabled();
+      if (!isMobile) await page.setViewportSize({ width: 1920, height: 940 });
+    } finally {
+      response.resolve();
+    }
+    await expect(page.getByText("Chưa tải được hóa đơn QA", { exact: true })).toBeVisible();
+    await expect(trigger).toBeEnabled();
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog", { name: "Hóa đơn", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    expect(requests).toBe(2);
+  });
 }
 
 test("mép phải nút hoàn tiền mặt vẫn nhận được thao tác khi cuộn qua nút lên đầu trang", async ({ page }) => {
@@ -101,7 +268,10 @@ for (const theme of ["light", "dark"]) {
   test(`đủ tương phản khi có cả giao dịch đối soát và phiếu hoàn (${theme})`, async ({ page }, info) => {
     if (info.project.name === "desktop-chrome") await page.setViewportSize({ width: 1920, height: 900 });
     await page.addInitScript(value => localStorage.setItem("hotel_accessibility_preferences", JSON.stringify({ theme: value })), theme);
-    const items = [{ eventId: "evt-1", providerEventId: "BANK-01", transferType: "in", amount: 850_000 }];
+    const items = [{
+      eventId: "evt-1", providerEventId: "BANK-01", transferType: "in", amount: 850_000,
+      bankReferenceCode: "QA-REF-01", paymentTransactionId: "QA-PAY-01",
+    }];
     const cash = { ...linked, refundChannel: "CASH_AT_COUNTER" };
     const queue = await openDashboard(page, route => route.fulfill({ json: [cash] }), undefined,
       route => route.fulfill({ json: { items, total: 1, pages: 1 } }));
@@ -110,7 +280,8 @@ for (const theme of ["light", "dark"]) {
     await expect(page.getByText("BANK-01", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Bỏ qua", exact: true })).toBeVisible();
     if (info.project.name === "desktop-chrome") await expect(page.getByRole("columnheader", { name: "Phòng ở" })).toBeVisible();
-    const audit = await new AxeBuilder({ page }).include(".ops-page").withRules(["color-contrast"]).analyze();
+    const audit = await new AxeBuilder({ page }).include(".ops-page")
+      .withRules(["color-contrast", "definition-list", "dlitem"]).analyze();
     expect(audit.violations.flatMap(rule => rule.nodes.map(node => [node.html, node.failureSummary]))).toEqual([]);
   });
 }
@@ -472,10 +643,10 @@ test("nút QR trên khung và trong đơn mở đúng cùng khoản giữa hai k
 });
 
 for (const count of [1, 2]) {
-  test(`đơn hủy có ${count} khoản hoàn chỉ ghi số tiền trên nút và mở đúng hồ sơ`, async ({ page }) => {
+  test(`đơn hủy có ${count} khoản hoàn chỉ thêm mã khi trùng số tiền và mở đúng hồ sơ`, async ({ page }) => {
     const amount = count === 1 ? 70_000 : 35_000;
     const refunds = Array.from({ length: count }, (_, i) => ({
-      refundId: `completed-${i}`, refundCode: `RF-QA-COMPLETED-${i}`,
+      refundId: `completed-${i}`, refundCode: `RF-0${i + 1}`,
       channel: "MANUAL_BANK_TRANSFER", status: "SUCCEEDED", completionMethod: "SEPAY_WEBHOOK", amount,
     }));
     await openDashboard(page, route => route.fulfill({ json: [] }),
@@ -488,19 +659,20 @@ for (const count of [1, 2]) {
         : route.fulfill({ status: 404, json: {} });
     });
 
-    const label = { name: `Hồ sơ hoàn tiền · ${amount.toLocaleString("vi-VN")} ₫`, exact: true };
-    const buttons = page.getByRole("button", label);
+    const label = `Hồ sơ hoàn tiền · ${amount.toLocaleString("vi-VN")} ₫`;
+    const names = refunds.map(refund => count === 1 ? label : `${label} · ${refund.refundCode}`);
+    const buttons = page.getByRole("button", { name: /^Hồ sơ hoàn tiền ·/ });
     const details = page.getByTestId("manual-refund-modal");
-    await expect(buttons).toHaveCount(count);
+    await expect(buttons).toHaveText(names);
     for (const [index, refund] of refunds.entries()) {
-      await buttons.nth(index).click();
+      await page.getByRole("button", { name: names[index], exact: true }).click();
       await expect(details.getByText(refund.refundCode, { exact: true })).toBeVisible();
       await details.getByRole("button", { name: "Đóng", exact: true }).click();
     }
 
     await page.getByRole("button", { name: "Lịch sử", exact: true }).click();
-    const historyButtons = page.getByTestId("reservation-audit-modal").getByRole("button", label);
-    await expect(historyButtons).toHaveCount(count);
+    const historyButtons = page.getByTestId("reservation-audit-modal").getByRole("button", { name: /^Hồ sơ hoàn tiền ·/ });
+    await expect(historyButtons).toHaveText(names);
     await historyButtons.last().click();
     await expect(details.getByText(refunds[count - 1].refundCode, { exact: true })).toBeVisible();
   });

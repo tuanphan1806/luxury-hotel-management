@@ -12,6 +12,25 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+export function activeModalPanel() {
+  const panels = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]):not([inert])',
+  );
+  return Array.from(panels).reverse().find(panel => panel.getClientRects().length > 0);
+}
+
+// A responsive list may have swapped the original button for its card/table counterpart.
+export function restoreModalTrigger(trigger: HTMLElement) {
+  const key = trigger.dataset.modalReturnKey;
+  if (key && !trigger.getClientRects().length) {
+    const selector = `[data-modal-return-key="${CSS.escape(key)}"]:not(:disabled)`;
+    Array.from(document.querySelectorAll<HTMLElement>(selector))
+      .find(el => el.getClientRects().length > 0)?.focus();
+  } else {
+    trigger.focus();
+  }
+}
+
 let activeScrollLocks = 0;
 let bodyOverflowBeforeFirstModal = "";
 
@@ -33,6 +52,8 @@ function unlockDocumentScroll() {
 interface ViewportModalProps {
   open: boolean;
   onClose: () => void;
+  /** Use the original trigger if loading the dialog temporarily disabled it. */
+  returnFocusTo?: HTMLElement;
   onBackdropClose?: () => void;
   labelledBy: string;
   describedBy?: string;
@@ -54,6 +75,7 @@ interface ViewportModalProps {
 export default function ViewportModal({
   open,
   onClose,
+  returnFocusTo,
   onBackdropClose,
   labelledBy,
   describedBy,
@@ -80,9 +102,7 @@ export default function ViewportModal({
   useEffect(() => {
     if (!open || !mounted) return;
 
-    const previousFocus = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     lockDocumentScroll();
 
     const frame = window.requestAnimationFrame(() => {
@@ -128,18 +148,19 @@ export default function ViewportModal({
       window.cancelAnimationFrame(frame);
       window.removeEventListener("keydown", handleKeyDown);
       unlockDocumentScroll();
-      // Responsive lists can hide the original trigger while the dialog is open.
-      // Only opt-in triggers can hand focus to their visible counterpart.
-      const returnKey = previousFocus?.dataset.modalReturnKey;
-      if (previousFocus && returnKey && !previousFocus.getClientRects().length) {
-        const selector = `[data-modal-return-key="${CSS.escape(returnKey)}"]:not(:disabled)`;
-        const triggers = document.querySelectorAll<HTMLElement>(selector);
-        Array.from(triggers).find(el => el.getClientRects().length > 0)?.focus();
-      } else {
-        previousFocus?.focus();
+      // An async dialog must never return focus behind a still-open dialog.
+      const panel = returnFocusTo && activeModalPanel();
+      if (panel && returnFocusTo && !panel.contains(returnFocusTo)) {
+        if (!panel.contains(document.activeElement)) {
+          const target = previousFocus && panel.contains(previousFocus) ? previousFocus : panel;
+          target.focus();
+        }
+        return;
       }
+      const trigger = returnFocusTo ?? previousFocus;
+      if (trigger) restoreModalTrigger(trigger);
     };
-  }, [mounted, open]);
+  }, [mounted, open, returnFocusTo]);
 
   if (!mounted || !open) return null;
 

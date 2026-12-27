@@ -74,7 +74,7 @@ test('retries the same stay after an outage while optional catalog details are s
     if (searches.length === 1) return route.fulfill({ status: 503, body: '{}' });
     return route.fulfill({ json: { data: [{
       roomTypeId: 9, roomTypeName: 'Phòng trống theo ngày', availableRooms: 2, maxGuestsPerRoom: 4,
-      estimatedPricePerRoom: 250000, estimatedPackage: 'HOURLY',
+      estimatedPricePerRoom: 250000, estimatedPackage: 'HOURLY', totalHours: 2,
     }] } });
   });
   const day = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
@@ -88,6 +88,10 @@ test('retries the same stay after an outage while optional catalog details are s
   await expect(retry).toBeVisible();
   await retry.click();
   await expect(results.getByRole('heading', { name: 'Phòng trống theo ngày' })).toBeVisible();
+  const card = results.getByRole('article');
+  await expect(card.getByText('250.000 ₫', { exact: true })).toBeVisible();
+  await expect(card.getByText('Nghỉ giờ', { exact: true })).toBeVisible();
+  await expect(card).not.toContainText('2 giờ');
   await expect(results.getByRole('alert')).toHaveCount(0);
   expect(searches).toHaveLength(2);
   expect(searches[0]).toBe(searches[1]);

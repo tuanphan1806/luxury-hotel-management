@@ -165,9 +165,18 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
               <p className="font-bold tabular-nums text-rose-800 [.hotel-dark-mode_&]:text-rose-200">{event.amount == null ? "—" : formatVND(event.amount)}</p>
             </div>
             <dl className="mt-3 grid gap-1 text-xs text-[#66727C]">
-              <div>{localize("Mã sự kiện", "Event ID")} · {event.providerEventId} · {event.eventId}</div>
-              {event.bankReferenceCode && <div>{localize("Tham chiếu ngân hàng", "Bank reference")} · {event.bankReferenceCode}</div>}
-              {event.paymentTransactionId && <div>{localize("Mã giao dịch", "Transaction ID")} · {event.paymentTransactionId}</div>}
+              <div>
+                <dt className="inline">{localize("Mã sự kiện", "Event ID")}</dt>
+                <dd className="inline"><span aria-hidden="true"> · </span>{event.providerEventId} · {event.eventId}</dd>
+              </div>
+              {event.bankReferenceCode && <div>
+                <dt className="inline">{localize("Tham chiếu ngân hàng", "Bank reference")}</dt>
+                <dd className="inline"><span aria-hidden="true"> · </span>{event.bankReferenceCode}</dd>
+              </div>}
+              {event.paymentTransactionId && <div>
+                <dt className="inline">{localize("Mã giao dịch", "Transaction ID")}</dt>
+                <dd className="inline"><span aria-hidden="true"> · </span>{event.paymentTransactionId}</dd>
+              </div>}
               <div className="flex justify-between gap-4"><dt>{localize("Mã trích xuất", "Extracted code")}</dt><dd className="font-mono font-semibold">{event.paymentCode || "—"}</dd></div>
               <div className="flex justify-between gap-4"><dt>{localize("Loại giao dịch", "Transfer type")}</dt><dd className="font-semibold">{event.transferType?.toLowerCase() === "out" ? localize("Tiền ra", "Outgoing") : event.transferType?.toLowerCase() === "in" ? localize("Tiền vào", "Incoming") : localize("Chưa xác định", "Unknown")}</dd></div>
               <div className="flex justify-between gap-4"><dt>{localize("Tài khoản nhận", "Receiving account")}</dt><dd className="font-semibold">{event.accountNumberMasked || "—"}</dd></div>

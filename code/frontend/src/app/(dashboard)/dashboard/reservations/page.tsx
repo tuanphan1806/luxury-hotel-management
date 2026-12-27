@@ -23,11 +23,11 @@ import CancellationOperationsModal from "@/components/reservations/CancellationO
 import { RecipientVersionEye, SavedRefundAccounts } from "@/components/refunds/RefundAccountEye";
 import ReportWrongAccount from "@/components/refunds/ReportWrongAccount";
 import CorrectionEmailStatus, { type CorrectionEmail, refundTime } from "@/components/refunds/CorrectionEmailStatus";
-import ViewportModal from "@/components/UI/ViewportModal";
+import ViewportModal, { activeModalPanel, restoreModalTrigger } from "@/components/UI/ViewportModal";
 import type { ReservationInvoice } from "@/components/reservations/ReservationInvoiceModal";
 import { MatchLookup, SePayReviewQueue, useReviewQueue, type SePayActionKind, type SePayReviewEvent } from "./SePayReviewQueue";
 import StayActionModal from "./StayActionModal";
-import { ReservationAction, ReservationActions, ReservationIcon } from "./ReservationAction";
+import { type ReservationAction, ReservationActions, ReservationIcon } from "./ReservationAction";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import type { RefundDestinationStatus, RefundRoute } from "@/components/refunds/RefundRecipientForm";
 import type { CustomerRefund } from "@/components/refunds/RefundProgressCard";
@@ -856,7 +856,9 @@ export default function ReservationsManagement() {
   const [timeScope, setTimeScope] = useState<DashboardTimeScope>("ALL");
   const [timeGrouping, setTimeGrouping] = useState<DashboardTimeGrouping>("DAY");
   const [isLoading, setIsLoading] = useState(true);
-  const [isActionLoading, setIsActionLoading] = useState(false);
+  const [actionLoading, setIsActionLoading] = useState(false);
+  const [invoiceRequest, setInvoiceRequest] = useState<{ id: number; trigger: HTMLButtonElement } | null>(null);
+  const isActionLoading = actionLoading || invoiceRequest !== null;
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const [pendingFinalPaymentId, setPendingFinalPaymentId] = useState<number | null>(null);
   const [isWalkInOpen, setIsWalkInOpen] = useState(false);
@@ -978,7 +980,8 @@ export default function ReservationsManagement() {
   const [receiptChangeReason, setReceiptChangeReason] = useState("");
   const [isManualProofUploading, setIsManualProofUploading] = useState(false);
   const [manualQrFailed, setManualQrFailed] = useState(false);
-  const [invoice, setInvoice] = useState<ReservationInvoice | null>(null);
+  const [invoicePreview, setInvoicePreview] = useState<{ invoice: ReservationInvoice; trigger: HTMLButtonElement } | null>(null);
+  const failedInvoiceTrigger = useRef<HTMLButtonElement | null>(null);
   const [departureTarget, setDepartureTarget] = useState<ReservationItem | null>(null);
   const [stayStart,setStayStart] = useState<{slot:number; purpose?:number; depart?:"GROUP"|"SEPARATE"}>();
   const [serviceReservationTarget, setServiceReservationTarget] = useState<ReservationItem | null>(null);
@@ -1932,17 +1935,50 @@ export default function ReservationsManagement() {
     }
   };
 
-  const openInvoice = async (reservation: ReservationItem) => {
-    setIsActionLoading(true);
-    try {
-      const response = await apiClient.get(`/api/reservations/${reservation.id}/invoice`);
-      setInvoice(toData<ReservationInvoice>(response));
-    } catch (error: unknown) {
-      showToast(getApiErrorMessage(error, "Không thể tải hóa đơn reservation"), "error");
-    } finally {
-      setIsActionLoading(false);
+  useEffect(() => {
+    if (!invoiceRequest) return;
+    const { id, trigger } = invoiceRequest;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    // Retire only this preview when the operator starts another task.
+    const moveOn = (event: Event) => {
+      if (!(event.target instanceof Element) || trigger.contains(event.target)) return;
+      if (event.type === "click" && !event.target.closest("button, a[href], input, select, textarea, [role=button]")) return;
+      controller.abort();
+      setInvoiceRequest(null);
+    };
+    document.addEventListener("focusin", moveOn, { capture: true, signal });
+    document.addEventListener("click", moveOn, { capture: true, signal });
+
+    const load = async () => {
+      try {
+        const response = await apiClient.get(`/api/reservations/${id}/invoice`, { signal });
+        if (signal.aborted || activeModalPanel()) return;
+        const invoice = toData<ReservationInvoice>(response);
+        if (!invoice) throw new Error("Không thể tải hóa đơn");
+        setInvoicePreview({ invoice, trigger });
+      } catch (error: unknown) {
+        if (signal.aborted || activeModalPanel()) return;
+        failedInvoiceTrigger.current = trigger;
+        showToast(getApiErrorMessage(error, "Không thể tải hóa đơn reservation"), "error");
+      } finally {
+        if (!signal.aborted) setInvoiceRequest(null);
+      }
+    };
+    void load();
+    return () => controller.abort();
+  }, [invoiceRequest, showToast]);
+
+  useEffect(() => {
+    // Wait for React to re-enable the button. Never take focus from a newer task.
+    const trigger = failedInvoiceTrigger.current;
+    if (!trigger || isActionLoading) return;
+    failedInvoiceTrigger.current = null;
+    if (document.activeElement === document.body && !activeModalPanel()) {
+      restoreModalTrigger(trigger);
     }
-  };
+  }, [isActionLoading]);
 
   const handleSubmitCheckIn = async () => {
     if (!selectedReservation || isActionLoading || checkInGuard !== "ready") return;
@@ -3283,133 +3319,170 @@ export default function ReservationsManagement() {
     return getStatusLabel(reservation.status);
   };
 
-  const completedRefundButtons = (reservation: ReservationItem, inList = false, returnKey?: (action: string) => string | undefined) => reservation.refunds?.map(refund => {
-    const { refundId, channel, status, amount } = refund;
-    if (!refundId || status !== "SUCCEEDED" || (channel !== "MANUAL_BANK_TRANSFER" && !refund.cancellationReceiptAvailable)) return null;
-    const openRecord = () => {
-      setReservationAuditTarget(null);
-      if (channel === "CASH_AT_COUNTER") {
-        setConfirmAction({kind:"CASH_REFUND",preview:true,refund:{refundId,refundCode:refund.refundCode,
-          refundChannel:channel,bookingId:reservation.id,reservationCode:reservation.reservationCode,amount,
-          status,refundVersion:refund.refundVersion,transactionId:"",cancellationRefund:true}});
-        return;
-      }
-      void openManualRefundDetails({ refundId, refundChannel: channel, bookingId: reservation.id, reservationCode: reservation.reservationCode, amount });
-    };
-    const label = <>{localize("Hồ sơ hoàn tiền", "Refund record")} · {formatVND(amount)}</>;
-    return inList ? (
-      <ReservationAction key={refundId} returnKey={returnKey?.(`receipt:${refundId}`)} wide icon="receipt" onClick={openRecord}>{label}</ReservationAction>
-    ) : (
-      <button key={refundId} type="button" onClick={openRecord} className="min-h-10 rounded-lg border border-[#B8944F]/60 px-3 text-xs font-bold text-[#0F2A43] hover:bg-[#F1F0EA]">
-        {label}
-      </button>
-    );
-  });
+  const completedRefundActions = (reservation: ReservationItem) => {
+    const records: (ReservationAction & { title: string; refundId: string })[] = [];
+    const seen = new Set<string>();
+    for (const refund of reservation.refunds ?? []) {
+      const { refundId, channel, status, amount } = refund;
+      if (!refundId || status !== "SUCCEEDED" || (channel !== "MANUAL_BANK_TRANSFER" && !refund.cancellationReceiptAvailable)) continue;
+      // Equal amounts may belong to different payouts. De-duplicate only eligible records with the same ID.
+      if (seen.has(refundId)) continue;
+      seen.add(refundId);
+      const openRecord = () => {
+        setReservationAuditTarget(null);
+        if (channel === "CASH_AT_COUNTER") {
+          setConfirmAction({kind:"CASH_REFUND",preview:true,refund:{refundId,refundCode:refund.refundCode,
+            refundChannel:channel,bookingId:reservation.id,reservationCode:reservation.reservationCode,amount,
+            status,refundVersion:refund.refundVersion,transactionId:"",cancellationRefund:true}});
+          return;
+        }
+        void openManualRefundDetails({ refundId, refundChannel: channel, bookingId: reservation.id, reservationCode: reservation.reservationCode, amount });
+      };
+      records.push({
+        id: `receipt:${refundId}`, icon: "receipt", tone: "mint", wide: true,
+        label: `${localize("Hồ sơ hoàn tiền", "Refund record")} · ${formatVND(amount)}`,
+        refundId, title: refund.refundCode?.trim() || refundId, onClick: openRecord,
+      });
+    }
+    if (records.length < 2) return records;
+
+    // Compare the amount as shown, after excluding unavailable or repeated receipts.
+    const groups = new Map<string, typeof records>();
+    for (const record of records) {
+      const group = groups.get(record.label);
+      if (group) group.push(record);
+      else groups.set(record.label, [record]);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const codes = group.map(record => record.title);
+      // Fall back to the unique refund IDs if the API supplied the same code twice.
+      const refs = new Set(codes).size === group.length ? codes : group.map(record => record.refundId);
+      const short = refs.map(code => code.length > 9 ? `…${code.slice(-6)}` : code);
+      const labels = new Set(short).size === group.length ? short : refs;
+      group.forEach((record, index) => { record.label += ` · ${labels[index]}`; });
+    }
+    return records;
+  };
 
   const renderReservationActions = (reservation: ReservationItem, showRefundList = true) => {
-    // The refund queue has its own buttons. Only pair the table and card for the same booking.
-    const returnKey = (action: string) => showRefundList ? `reservation:${reservation.id}:${action}` : undefined;
+    const actions: ReservationAction[] = [];
     const reservationRefunds = pendingRefundsByReservation.get(reservation.id) || [];
     const cancellationRefundPending = Boolean(reservation.cancellationRefundPending);
     const hasActiveRoomHold = Boolean(reservation.roomTypes?.some(
       (roomType) => roomType.roomHold?.status === "ACTIVE",
     ));
     const cancellationRequested = reservation.status === "CANCELLATION_PENDING" && !cancellationRefundPending;
-    const trailing = (
-      <>
-        {reservation.status === "DRAFT" && !cancellationRefundPending && (
-          <ReservationAction returnKey={returnKey("reject-draft")} icon="decline" tone="danger" wide disabled={isActionLoading} onClick={() => setStayAction({ stay: reservation, mode: "reject" })}>
-            {localize("Từ chối xác nhận", "Decline booking")}
-          </ReservationAction>
-        )}
-        {(reservation.status === "DRAFT" || reservation.status === "CONFIRMED") && !cancellationRefundPending && (
-          <ReservationAction returnKey={returnKey("cancel")} icon="cancel" tone="danger" disabled={isActionLoading} onClick={() => openStaffCancel(reservation)}>
-            {localize("Hủy đơn", "Cancel")}
-          </ReservationAction>
-        )}
-        {cancellationRequested && (
-          <>
-            <ReservationAction returnKey={returnKey("approve-cancellation")} icon="cancel" tone="danger" wide disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "approve_no_refund" })}>
-              {localize("Hủy không hoàn", "Cancel without refund")}
-            </ReservationAction>
-            <ReservationAction returnKey={returnKey("reject-cancellation")} icon="decline" disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "reject" })}>
-              {localize("Từ chối hủy", "Reject")}
-            </ReservationAction>
-          </>
-        )}
-        {reservation.status === "CONFIRMED" && !cancellationRefundPending && reservation.noShowEligible && (
-          <ReservationAction returnKey={returnKey("no-show")} icon="calendar" tone="warning" disabled={isActionLoading} onClick={() => setConfirmAction({ kind: "NO_SHOW", reservation })}>
-            {localize("Không đến", "No-show")}
-          </ReservationAction>
-        )}
-        {isAdmin && (
-          <ReservationAction returnKey={returnKey("history")} icon="history" tone="history" disabled={isActionLoading} onClick={() => void openReservationAudit(reservation)}>
-            {localize("Lịch sử", "Activity")}
-          </ReservationAction>
-        )}
-      </>
-    );
 
-    return (
-      <ReservationActions trailing={trailing}>
-        {showRefundList && reservationRefunds.length > 0 && (
-          <ReservationAction returnKey={returnKey("pending-refunds")} icon="money" tone="warning" wide onClick={() => setRefundReservationTarget(reservation)}>
-            {localize("Xử lý hoàn tiền", "Process refund")} ({reservationRefunds.length})
-          </ReservationAction>
-        )}
-        {(reservation.status === "CANCELLED" || cancellationRefundPending || operations.history.includes(reservation.id)
-          || reservation.refunds?.some(r => r.needsPayoutReview || r.verifiedUnpaid)) && (
-          <ReservationAction returnKey={returnKey("cancellation-record")} icon="folder" wide={cancellationRefundPending} onClick={() => setRecoveryTarget(reservation)}>
-            {cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy"}
-          </ReservationAction>
-        )}
-        {completedRefundButtons(reservation, true, returnKey)}
-        {hasActiveRoomHold && (
-          <ReservationAction returnKey={returnKey("release-hold")} icon="room" tone="warning" wide disabled={isActionLoading} onClick={() => openRoomHoldRelease(reservation)}>
-            {localize("Nhả giữ phòng", "Release hold")}
-          </ReservationAction>
-        )}
-        {reservation.status === "DRAFT" && !cancellationRefundPending && (
-          <ReservationAction returnKey={returnKey("confirm")} icon="confirm" tone="approve" wide onClick={() => setConfirmAction({ kind: "CONFIRM_RESERVATION", reservation })}>
-            {localize("Xác nhận", "Confirm")}
-          </ReservationAction>
-        )}
-        {cancellationRequested && (
-          <ReservationAction returnKey={returnKey("refund-cancellation")} icon="money" tone="approve" wide disabled={isActionLoading} onClick={() => handleCancellationDecision(reservation, "approve_refund")}>
-            {localize("Hủy & hoàn tiền", "Cancel & refund")}
-          </ReservationAction>
-        )}
-        {reservation.status === "CONFIRMED" && !cancellationRefundPending && !isPastCheckInDate(reservation.checkIn) && (
-          <ReservationAction returnKey={returnKey("check-in")} icon="checkIn" tone="primary" wide onClick={() => openCheckIn(reservation)}>
-            {localize("Nhận phòng", "Check in")}
-          </ReservationAction>
-        )}
-        {reservation.status === "CHECKED_IN" && (
-          <ReservationAction returnKey={returnKey("check-out")} icon="checkOut" tone="primary" wide onClick={() => {setStayStart(undefined); void openFinalPayment(reservation);}}>
-            {localize("Đối soát & trả phòng", "Settle & check out")}
-          </ReservationAction>
-        )}
-        {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN")
-          && reservation.pricingVersion === "MOTEL_PACKAGE_V2" && !reservation.actualCheckOut && !cancellationRefundPending && (
-          <ReservationAction returnKey={returnKey("extend")} icon="extend" disabled={isActionLoading} onClick={() => setStayAction({ stay: reservation, mode: "extend" })}>
-            {localize("Gia hạn", "Extend stay")}
-          </ReservationAction>
-        )}
-        {(reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN") && !cancellationRefundPending && (
-          <ReservationAction returnKey={returnKey("services")} icon="services" onClick={() => setServiceReservationTarget(reservation)}>
-            {localize("Chọn dịch vụ", "Select services")}
-            {(reservation.services?.filter((service) => service.status !== "CANCELLED").length || 0) > 0
-              ? ` (${reservation.services?.filter((service) => service.status !== "CANCELLED").length})`
-              : ""}
-          </ReservationAction>
-        )}
-        {reservation.status === "CHECKED_OUT" && (
-          <ReservationAction returnKey={returnKey("invoice")} icon="print" disabled={isActionLoading} onClick={() => openInvoice(reservation)}>
-            {localize("In hóa đơn", "Print invoice")}
-          </ReservationAction>
-        )}
-      </ReservationActions>
-    );
+    if (showRefundList && reservationRefunds.length > 0) {
+      actions.push({
+        id: "pending-refunds", icon: "money", tone: "amber", wide: true,
+        label: `${localize("Xử lý hoàn tiền", "Process refund")} (${reservationRefunds.length})`,
+        onClick: () => setRefundReservationTarget(reservation),
+      });
+    }
+    if (reservation.status === "CANCELLED" || cancellationRefundPending || operations.history.includes(reservation.id)
+      || reservation.refunds?.some(r => r.needsPayoutReview || r.verifiedUnpaid)) {
+      actions.push({
+        id: "cancellation-record", icon: "folder", tone: cancellationRefundPending ? "rose" : "purple", wide: cancellationRefundPending,
+        label: cancellationRefundPending ? "Chốt hủy đặt phòng" : "Hồ sơ hủy",
+        onClick: () => setRecoveryTarget(reservation),
+      });
+    }
+    actions.push(...completedRefundActions(reservation));
+    if (hasActiveRoomHold) {
+      actions.push({
+        id: "release-hold", icon: "room", tone: "amber", wide: true, disabled: isActionLoading,
+        label: localize("Nhả giữ phòng", "Release hold"), onClick: () => openRoomHoldRelease(reservation),
+      });
+    }
+    if (reservation.status === "DRAFT" && !cancellationRefundPending) {
+      actions.push({
+        id: "confirm", icon: "confirm", tone: "green", wide: true,
+        label: localize("Xác nhận", "Confirm"),
+        onClick: () => setConfirmAction({ kind: "CONFIRM_RESERVATION", reservation }),
+      });
+    }
+    if (cancellationRequested) {
+      actions.push({
+        id: "refund-cancellation", icon: "money", tone: "amber", wide: true, disabled: isActionLoading,
+        label: localize("Hủy & hoàn tiền", "Cancel & refund"),
+        onClick: () => handleCancellationDecision(reservation, "approve_refund"),
+      });
+    }
+    if (reservation.status === "CONFIRMED" && !cancellationRefundPending && !isPastCheckInDate(reservation.checkIn)) {
+      actions.push({
+        id: "check-in", icon: "checkIn", tone: "navy", wide: true,
+        label: localize("Nhận phòng", "Check in"), onClick: () => openCheckIn(reservation),
+      });
+    }
+    if (reservation.status === "CHECKED_IN") {
+      actions.push({
+        id: "check-out", icon: "checkOut", tone: "navy", wide: true,
+        label: localize("Đối soát & trả phòng", "Settle & check out"),
+        onClick: () => { setStayStart(undefined); void openFinalPayment(reservation); },
+      });
+    }
+    if ((reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN")
+      && reservation.pricingVersion === "MOTEL_PACKAGE_V2" && !reservation.actualCheckOut && !cancellationRefundPending) {
+      actions.push({
+        id: "extend", icon: "extend", tone: "sky", disabled: isActionLoading,
+        label: localize("Gia hạn", "Extend stay"), onClick: () => setStayAction({ stay: reservation, mode: "extend" }),
+      });
+    }
+    if ((reservation.status === "CONFIRMED" || reservation.status === "CHECKED_IN") && !cancellationRefundPending) {
+      const count = reservation.services?.filter(service => service.status !== "CANCELLED").length ?? 0;
+      const label = localize("Chọn dịch vụ", "Select services") + (count ? ` (${count})` : "");
+      actions.push({
+        id: "services", icon: "services", tone: "sky", wide: label.length > 18,
+        label, onClick: () => setServiceReservationTarget(reservation),
+      });
+    }
+    if (reservation.status === "DRAFT" && !cancellationRefundPending) {
+      actions.push({
+        id: "reject-draft", icon: "decline", tone: "rose", wide: true, disabled: isActionLoading,
+        label: localize("Từ chối xác nhận", "Decline booking"), onClick: () => setStayAction({ stay: reservation, mode: "reject" }),
+      });
+    }
+    if ((reservation.status === "DRAFT" || reservation.status === "CONFIRMED") && !cancellationRefundPending) {
+      actions.push({
+        id: "cancel", icon: "cancel", tone: "rose", disabled: isActionLoading,
+        label: localize("Hủy đơn", "Cancel"), onClick: () => openStaffCancel(reservation),
+      });
+    }
+    if (cancellationRequested) {
+      actions.push({
+        id: "approve-cancellation", icon: "cancel", tone: "rose", wide: true, disabled: isActionLoading,
+        label: localize("Hủy không hoàn", "Cancel without refund"),
+        onClick: () => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "approve_no_refund" }),
+      }, {
+        id: "reject-cancellation", icon: "decline", tone: "slate", disabled: isActionLoading,
+        label: localize("Từ chối hủy", "Reject"),
+        onClick: () => setConfirmAction({ kind: "CANCELLATION_DECISION", reservation, decision: "reject" }),
+      });
+    }
+    if (reservation.status === "CONFIRMED" && !cancellationRefundPending && reservation.noShowEligible) {
+      actions.push({
+        id: "no-show", icon: "calendar", tone: "amber", wide: true, disabled: isActionLoading,
+        label: localize("Không đến", "No-show"), onClick: () => setConfirmAction({ kind: "NO_SHOW", reservation }),
+      });
+    }
+    if (reservation.status === "CHECKED_OUT") {
+      actions.push({
+        id: "invoice", icon: "print", tone: "azure", disabled: isActionLoading,
+        label: localize("In hóa đơn", "Print invoice"),
+        onClick: event => setInvoiceRequest({ id: reservation.id, trigger: event.currentTarget }),
+      });
+    }
+    if (isAdmin) {
+      actions.push({
+        id: "history", icon: "history", tone: "sand", disabled: isActionLoading,
+        label: localize("Lịch sử", "Activity"), onClick: () => void openReservationAudit(reservation),
+      });
+    }
+
+    // The refund queue has its own focus target. Pair only the table and card for the same booking.
+    return <ReservationActions actions={actions} reservationId={showRefundList ? reservation.id : undefined} />;
   };
 
   const renderActualTimes = (reservation: ReservationItem) => (
@@ -3812,7 +3885,13 @@ export default function ReservationsManagement() {
         {reservationAuditTarget && <section className="flex min-h-0 flex-1 flex-col">
             <header className="flex items-start justify-between gap-4 border-b border-[#0F2A43]/10 bg-[#FBFAF6] px-5 py-4 sm:px-6"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#80632F]">{localize("Chỉ quản lý", "Managers only")}</p><h2 id="reservation-audit-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Lịch sử hoạt động", "Activity history")} · {reservationAuditTarget.reservationCode}</h2><p className="mt-1 text-sm text-[#66727C]">{localize("Chỉ hiển thị các hành động liên quan đến reservation này.", "Only actions related to this reservation are shown.")}</p></div><button type="button" onClick={() => setReservationAuditTarget(null)} aria-label={localize("Đóng", "Close")} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border text-lg text-[#66727C] hover:bg-white">×</button></header>
             <div className="lux-scrollbar min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">{reservationAuditError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm font-semibold text-rose-700">{reservationAuditError}</p>}
-            <div className="mb-3 flex flex-wrap gap-2 empty:hidden">{completedRefundButtons(reservationAuditTarget)}</div>
+            <div className="mb-3 flex flex-wrap gap-2 empty:hidden">
+              {completedRefundActions(reservationAuditTarget).map(action => (
+                <button key={action.id} type="button" title={action.title} onClick={action.onClick} className="min-h-10 min-w-0 max-w-full rounded-lg border border-[#B8944F]/60 px-3 text-xs font-bold text-[#0F2A43] [overflow-wrap:anywhere] hover:bg-[#F1F0EA]">
+                  {action.label}
+                </button>
+              ))}
+            </div>
             <SavedRefundAccounts key={reservationAuditTarget.id} bookingId={reservationAuditTarget.id}/>
             {isReservationAuditLoading ? <div className="space-y-3">{[1, 2, 3].map((item) => <div key={item} className="h-16 animate-pulse rounded-lg bg-[#F1F0EA]" />)}</div> : <ol className="space-y-3">
             {reservationAuditLogs.map((log) => <li key={log.id} className={`rounded-xl border p-4 ${log.riskLevel === "HIGH" || log.riskLevel === "CRITICAL" ? "border-orange-300 bg-orange-50" : "border-[#0F2A43]/10 bg-white"}`}><div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-bold text-[#0F2A43]">{log.targetType === "BOOKING_EMAIL" || (log.action === "CANCEL" && log.details?.startsWith("Đã xếp hàng email "))
@@ -5073,7 +5152,13 @@ export default function ReservationsManagement() {
       </ViewportModal>
 
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
-      {invoice && <ReservationInvoiceModal invoice={invoice} onClose={() => setInvoice(null)} />}
+      {invoicePreview && (
+        <ReservationInvoiceModal
+          invoice={invoicePreview.invoice}
+          returnFocusTo={invoicePreview.trigger}
+          onClose={() => setInvoicePreview(null)}
+        />
+      )}
       {departureTarget && <RoomDepartureModal key={departureTarget.id} id={departureTarget.id} code={departureTarget.reservationCode}
         onEditFee={() => void openFinalPayment(departureTarget, true)} feeEditorOpen={isRefundFeeOpen}
         onClose={() => setDepartureTarget(null)} onSaved={() => void loadReservations()} />}

@@ -1,7 +1,7 @@
 "use client";
 
 import axios from "axios";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiClient } from "@/lib/api";
 import Toast from "@/components/UI/Toast";
@@ -172,6 +172,7 @@ export default function ReservationPage() {
   const previewRoom = rooms.find((room) => room.id === previewRoomId) ?? null;
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const resultsRef = useRef<HTMLElement>(null);
+  const summaryRef = useRef<HTMLDivElement>(null);
   const manualSearchKey = useRef<string | null>(null);
   const [manualSearchCount, setManualSearchCount] = useState(0);
 
@@ -292,6 +293,79 @@ export default function ReservationPage() {
   const hasCurrentAvailability = !isLoading
     && loadedAvailabilityKey !== ""
     && loadedAvailabilityKey === currentAvailabilityKey;
+  const showSummary = hasCurrentAvailability && selectedRoomBreakdown.length > 0;
+
+  useLayoutEffect(() => {
+    const results = resultsRef.current;
+    const summary = summaryRef.current;
+    if (!results || !summary) return;
+
+    // The first selection can mount the summary over an already focused field.
+    // Move the page only by the overlap, leaving focus on the same room.
+    const revealQuantity = () => {
+      const field = document.activeElement;
+      if (!(field instanceof HTMLSelectElement) || !results.contains(field)) return;
+      const box = field.getBoundingClientRect();
+      const bar = summary.getBoundingClientRect();
+      if (box.bottom > bar.top && box.top < bar.bottom) {
+        window.scrollBy({ top: box.bottom - bar.top + 12, behavior: "instant" });
+      }
+    };
+
+    // Reserve the middle of the screen for the focused control, its outline and
+    // the bottom inset. More room types or larger text can make the summary taller.
+    const measure = () => {
+      const height = summary.offsetHeight;
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const sticky = height + 3.5 * rem <= window.innerHeight / 2;
+      summary.style.position = sticky ? "" : "static";
+      results.style.setProperty("--summary-height", sticky ? `${height}px` : "0px");
+      if (sticky) revealQuantity();
+    };
+    const resize = new ResizeObserver(measure);
+    resize.observe(summary);
+    measure();
+    window.addEventListener("resize", measure);
+    results.addEventListener("focusin", revealQuantity);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("resize", measure);
+      results.removeEventListener("focusin", revealQuantity);
+      results.style.removeProperty("--summary-height");
+    };
+  }, [showSummary]);
+
+  useLayoutEffect(() => {
+    const results = resultsRef.current;
+    if (!results || !rooms.length) return;
+    const targets = results.querySelectorAll("select, .reservation-estimate, [data-stay-summary]");
+    let observer: IntersectionObserver;
+    // Watch only the bottom-right corner occupied by chat and Back to top.
+    // No per-card layout reads during scrolling, even with a long room list.
+    const watchCorner = () => {
+      observer?.disconnect();
+      const corner = 11 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const top = Math.max(0, window.innerHeight - corner);
+      const left = Math.max(0, document.documentElement.clientWidth - corner);
+      const overlapping = new Set<Element>();
+      observer = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) overlapping.add(entry.target);
+          else overlapping.delete(entry.target);
+        }
+        results.toggleAttribute("data-keep-clear", overlapping.size > 0);
+      }, { rootMargin: `-${top}px 0px 0px -${left}px` });
+      targets.forEach(target => observer.observe(target));
+    };
+    watchCorner();
+    window.addEventListener("resize", watchCorner);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", watchCorner);
+      results.removeAttribute("data-keep-clear");
+    };
+  }, [rooms, showSummary]);
+
   useEffect(() => {
     if (!isFormReady) return;
     const manual = manualSearchKey.current === currentAvailabilityKey;
@@ -445,7 +519,7 @@ export default function ReservationPage() {
       />
 
       <section className="relative z-20 mx-auto -mt-16 max-w-6xl px-5 md:-mt-20 md:px-10">
-        <form onSubmit={handleSearch} className="rounded-[1.75rem] border border-[#0F2A43]/14 bg-[#EAE2D2] p-5 shadow-[0_24px_70px_rgba(15,42,67,0.16)] md:p-7">
+        <form onSubmit={handleSearch} className="reservation-search rounded-[1.75rem] border border-[#0F2A43]/14 bg-[#EAE2D2] p-5 shadow-[0_24px_70px_rgba(15,42,67,0.16)] md:p-7">
           <div className="grid gap-5 lg:grid-cols-2 lg:gap-6">
             <DateTimeField
               label={localize("Nhận phòng", "Check-in")}
@@ -486,7 +560,7 @@ export default function ReservationPage() {
                 {Array.from({ length: 9 }, (_, index) => index).map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
             </label>
-            <div className="flex min-h-12 items-center justify-between rounded-xl border border-[#0F2A43]/10 bg-[#E5EEE9] px-4 lg:block lg:py-2">
+            <div className="flex min-h-12 items-center justify-between rounded-xl border border-[#0F2A43]/10 bg-[#E5EEE9] px-4 lg:block lg:py-2 [.hotel-dark-mode_&]:bg-[var(--hotel-surface)]">
               <span className="text-xs font-semibold text-[#66727C]">{localize("Tổng số khách", "Total guests")}</span>
               <strong className="text-lg font-bold tabular-nums text-[#0F2A43] lg:mt-0.5 lg:block">{totalGuests}</strong>
             </div>
@@ -573,7 +647,7 @@ export default function ReservationPage() {
                   {room.estimatedPricePerRoom != null && room.estimatedPackage && <RoomRateCompact
                     rate={room}
                     display="stay-estimate"
-                    className="absolute right-4 top-4"
+                    className="reservation-estimate absolute right-4 top-4 [.hotel-dark-mode_&]:bg-[var(--hotel-surface)]"
                   />}
                 </div>
                 <div className="flex flex-1 flex-col px-6 pb-4 pt-6">
@@ -612,7 +686,7 @@ export default function ReservationPage() {
                       value={selectedRooms[room.id] || 0}
                       disabled={!hasCurrentAvailability}
                       onChange={(event) => updateQuantity(room, Number(event.target.value))}
-                      className="h-10 w-20 rounded-xl border border-[#0F2A43]/10 bg-white px-3 text-center font-bold outline-none focus:border-[#B8944F]"
+                      className="h-11 w-20 scroll-mt-28 scroll-mb-[calc(var(--summary-height,0px)+7rem)] rounded-xl border border-[#0F2A43]/10 bg-white px-3 text-center font-bold outline-none focus:border-[#B8944F]"
                     >
                       {Array.from({ length: Math.min(room.availableRooms ?? 0, 20) + 1 }, (_, index) => index).map((value) => <option key={value} value={value}>{value}</option>)}
                     </select>
@@ -622,8 +696,8 @@ export default function ReservationPage() {
           </div>
         )}
 
-        {hasCurrentAvailability && selectedRoomBreakdown.length > 0 && (
-          <div className="sticky bottom-5 z-30 mt-10 flex flex-col items-center justify-between gap-4 rounded-[1.75rem] bg-[#0F2A43] px-6 py-5 text-white shadow-2xl md:flex-row">
+        {showSummary && (
+          <div ref={summaryRef} data-stay-summary className="sticky bottom-5 z-30 mt-10 flex flex-col items-center justify-between gap-4 rounded-[1.75rem] bg-[#0F2A43] px-6 py-5 text-white shadow-2xl md:flex-row">
             <div>
               <p className="text-sm font-semibold">
                 {localize(`Đã chọn ${selectedRoomTotal} phòng thuộc ${selectedRoomBreakdown.length} loại`, `${selectedRoomTotal} rooms selected across ${selectedRoomBreakdown.length} types`)}
@@ -658,7 +732,7 @@ export default function ReservationPage() {
               <button
                 onClick={continueBooking}
                 disabled={!hasEnoughGuestCapacity}
-                className="min-h-12 rounded-[1.25rem] bg-[#B8944F] px-7 py-4 text-xs font-bold uppercase tracking-[0.18em] text-[#0F2A43] transition hover:bg-[#C9A863] disabled:cursor-not-allowed disabled:bg-white/20 disabled:text-white/55"
+                className="min-h-12 rounded-[1.25rem] bg-[#B8944F] px-7 py-4 text-xs font-bold uppercase tracking-[0.18em] text-[var(--hotel-navy)] transition hover:bg-[#C9A863] disabled:cursor-not-allowed disabled:bg-white/20 disabled:text-white/55"
               >
                 {localize("Tiếp tục đặt phòng", "Continue booking")}
               </button>

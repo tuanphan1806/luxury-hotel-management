@@ -90,9 +90,10 @@ export interface ReservationInvoice {
 interface Props {
   invoice: ReservationInvoice;
   onClose: () => void;
+  returnFocusTo?: HTMLButtonElement;
 }
 
-export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
+export default function ReservationInvoiceModal({ invoice, onClose, returnFocusTo }: Props) {
   const { locale, localeTag, localize } = useLanguage();
   const [document, setDocument] = useState("ALL");
   const separate = (invoice.roomFolios || []).filter(f => f.billingMode === "SEPARATE");
@@ -193,6 +194,7 @@ export default function ReservationInvoiceModal({ invoice, onClose }: Props) {
     <ViewportModal
       open
       onClose={onClose}
+      returnFocusTo={returnFocusTo}
       labelledBy="invoice-title"
       panelClassName="max-w-[210mm] print:max-h-none print:max-w-none print:overflow-visible print:rounded-none print:border-0 print:shadow-none"
       backdropClassName="invoice-modal-backdrop bg-[#091E30]/65"

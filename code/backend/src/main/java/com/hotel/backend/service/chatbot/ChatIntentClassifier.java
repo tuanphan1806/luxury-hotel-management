@@ -28,7 +28,7 @@ public class ChatIntentClassifier {
     );
 
     private static final List<String> LOOKUP_PHRASES = List.of(
-            "ma dat phong", "booking code", "reservation code",
+            "ma dat phong", "booking code", "reservation code", "don khac cua toi",
             "don cua toi", "my booking", "my reservation", "toi da dat phong",
             "kiem tra don", "trang thai don", "lich su dat phong", "danh sach don dat phong"
     );
@@ -63,6 +63,13 @@ public class ChatIntentClassifier {
                 || (normalized.contains("tra cuu") && !ROOM_AVAILABILITY.matcher(normalized).find())) {
             return ChatIntent.PRIVATE_BOOKING_LOOKUP;
         }
+        // An unquantified mention of booking often just introduces a policy question.
+        if (BOOKING_COMMAND.matcher(normalized).find()
+                && (ChatStayAdvice.asksAboutTime(normalized) || ChatStayAdvice.isRateQuestion(normalized)
+                        || ChatTopics.TIMING.matches(normalized) || normalized.contains("du giuong"))
+                && !normalized.matches(".*\\b(?:dat|book) (?:\\d+|mot|hai|ba|one|two|three|a|an)\\b.*")) {
+            return ChatIntent.HOTEL_FAQ;
+        }
         if (!containsAny(normalized, INFORMATIONAL_BOOKING_PHRASES)
                 && BOOKING_COMMAND.matcher(normalized).find()) {
             return ChatIntent.RESERVATION_CREATE;
@@ -70,7 +77,8 @@ public class ChatIntentClassifier {
         if (isAvailabilityQuestion(normalized)) {
             return ChatIntent.AVAILABILITY;
         }
-        if (inputPolicy.isGreeting(question)) {
+        if (inputPolicy.isGreeting(question) && !inputPolicy.isHotelRelated(question)
+                && !ChatStayAdvice.isPolicyQuestion(normalized) && !ChatTopics.TIMING.matches(normalized)) {
             return ChatIntent.GREETING;
         }
         return inputPolicy.isHotelRelated(question) ? ChatIntent.HOTEL_FAQ : ChatIntent.OUT_OF_SCOPE;
@@ -82,7 +90,8 @@ public class ChatIntentClassifier {
 
     public boolean isAvailabilityQuestion(String question) {
         String normalized = inputPolicy.normalizeForMatching(question == null ? "" : question);
-        if (ROOM_AVAILABILITY.matcher(normalized).find()) {
+        if (ROOM_AVAILABILITY.matcher(normalized).find()
+                || normalized.matches(".*\\bcon \\d{1,2} phong\\b.*")) {
             return true;
         }
         boolean availabilityPhrase = normalized.contains("con phong")

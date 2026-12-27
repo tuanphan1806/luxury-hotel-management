@@ -355,6 +355,24 @@ html.hotel-high-contrast [class*="text-[#66727C]"] {
   color: #354655 !important;
 }
 
+/* The reservation form and room cards use tinted surfaces, including the shared date fields. */
+:is(.reservation-search, #availability-results) [class~="text-[#66727C]"] {
+  color: #465867;
+}
+
+:is(.reservation-search, #availability-results) [class~="text-[#80632F]"] {
+  color: #735525;
+}
+
+html.hotel-dark-mode :is(.reservation-search, #availability-results) [class~="text-[#80632F]"] {
+  color: #E3C88F;
+}
+
+/* Keep the guest's booking controls tappable. An open chat keeps its close button. */
+body:has(#availability-results[data-keep-clear]) :is(.ux-back-to-top, [data-chat-launcher][aria-expanded="false"]) {
+  display: none;
+}
+
 html.hotel-high-contrast [class*="border-[#0F2A43]/10"],
 html.hotel-high-contrast [class*="border-[#0F2A43]/12"],
 html.hotel-high-contrast [class*="border-[#0F2A43]/14"] {
