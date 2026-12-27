@@ -12,7 +12,7 @@ public record ChatClockTimes(List<Reading> readings, boolean invalid) {
 
     private static final Pattern CLOCK = Pattern.compile(
             "(?<![\\p{L}\\d/:])(?<!\\d{4}-)(?<!\\d{2}-\\d{2}-)(\\d{1,3})"
-            + "(?:(?:\\s*(h|gio|:)\\s*(?:(\\d{1,3}|ruoi)(?![/-]\\d)(?:\\s*phut)?)?\\s*(am|pm|sang|trua|chieu|toi|dem)?)"
+            + "(?:(?:\\s*(h|gio|:)\\s*(?:(\\d{1,3}|ruoi)(?![/-]\\d)(?:\\s*phut)?\\s*)?(am|pm|sang|trua|chieu|toi|dem)?)"
             + "|\\s*(am|pm|sang|trua|chieu|toi|dem))\\b");
     private static final Pattern FIELD = Pattern.compile(
             "\\b(?:(nhan|check[ -]?in|arrive|arrival|gio vao|den luc|vao luc)|tra|check[ -]?out|leave|depart|departure|gio ra)\\b");

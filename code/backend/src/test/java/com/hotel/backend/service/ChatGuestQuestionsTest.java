@@ -22,6 +22,7 @@ import com.hotel.backend.dto.response.AvailabilityResponse;
 import com.hotel.backend.dto.response.ChatResponse;
 import com.hotel.backend.dto.response.FacilityResponse;
 import com.hotel.backend.dto.response.RoomTypeResponse;
+import com.hotel.backend.service.chatbot.ChatClockTimes;
 import com.hotel.backend.service.chatbot.ChatInputPolicy;
 import com.hotel.backend.service.chatbot.ChatIntentClassifier;
 import com.hotel.backend.service.chatbot.ChatPrivacyRedactor;
@@ -48,6 +49,18 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class ChatGuestQuestionsTest {
+    @Test
+    void clockSeparatorsPreservePeriodsMinutesAndReadingBoundaries() {
+        String gap = " ".repeat(512);
+        String text = "nhan 8 gio" + gap + "toi tra 9h" + gap + "30 phut" + gap + "sang";
+        var clock = ChatClockTimes.read(text);
+        assertThat(clock.times()).containsExactly(LocalTime.of(20, 0), LocalTime.of(9, 30));
+        assertThat(clock.readings().get(0).end()).isEqualTo(text.indexOf(" tra"));
+        assertThat(clock.readings().get(1).end()).isEqualTo(text.length());
+        assertThat(ChatClockTimes.read("luc 8h" + gap).readings().get(0).end()).isEqualTo(6);
+        assertThat(ChatClockTimes.read("luc 8:" + gap + "toi").invalid()).isTrue();
+    }
+
     private final ChatbotPublicDataGateway data = mock(ChatbotPublicDataGateway.class);
     private final GeminiChatClient ai = mock(GeminiChatClient.class);
     private final ChatInputPolicy input = new ChatInputPolicy();
