@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect } from "react";
 import axios from "axios";
 import Link from "next/link";
+import styles from "./ChatWidget.module.css";
 import { useRouter } from "next/navigation";
 import { publicApiClient, type ApiErrorPayload } from "@/lib/api";
 import {
@@ -83,6 +84,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
   const [isSessionHydrated, setIsSessionHydrated] = useState(false);
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const lastMessageRef = useRef<HTMLDivElement>(null);
   const quickToggleRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -128,7 +130,14 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
     if (isWelcome) {
       chat.scrollTop = 0;
     } else {
-      chat.scrollTo({ top: chat.scrollHeight, behavior: "smooth" });
+      const last = messages[messages.length - 1];
+      const row = lastMessageRef.current;
+      // Long informational replies should open at the first line. Keep action buttons in view on booking prompts.
+      const showStart = row && last?.role === "bot" && !last.action && !showQuickQuestions;
+      const top = showStart
+        ? chat.scrollTop + row.getBoundingClientRect().top - chat.getBoundingClientRect().top - 8
+        : chat.scrollHeight;
+      chat.scrollTo({ top, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     }
   }, [isOpen, isWelcome, messages, showQuickQuestions]);
 
@@ -149,7 +158,10 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIsOpen(false);
+      if (event.key === "Escape" && isOpenRef.current) {
+        setIsOpen(false);
+        bubbleRef.current?.focus({ preventScroll: true });
+      }
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
@@ -204,15 +216,10 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
   };
 
   const isReservationCancellation = (value: string) => {
-    const normalized = normalizeMessage(value);
-    return [
-      "huy",
-      "huy yeu cau",
-      "khong dat nua",
-      "cancel",
-      "cancel booking",
-      "cancel request",
-    ].includes(normalized);
+    const normalized = normalizeMessage(value).replace(/\s+/g, " ").replace(/[.!?,]+$/, "");
+    // Only discard the local inquiry. Existing bookings use the My bookings flow.
+    return /^(?:(?:thoi|toi|minh|em|cho minh|cho toi) )*(?:huy|huy (?:yeu cau|ban nhap)(?: dat phong)?|khong (?:muon )?dat(?: phong)? nua|thoi khong dat)(?: nhe| nha| a)?$/.test(normalized)
+      || ["cancel", "cancel request", "cancel draft", "never mind"].includes(normalized);
   };
 
   const clearPendingActions = (source: StoredChatMessage[]) => source.map((message) => (
@@ -327,6 +334,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
       }
 
       if (pendingBookingState && isAmbiguousReservationDecline(trimmed)) {
+        setMessages(clearPendingActions);
         appendBotMessage(localize(
           "Bạn muốn hủy yêu cầu đặt phòng đang nhập, hay chỉ muốn sửa một thông tin? Hãy nhắn “hủy yêu cầu” hoặc nói rõ nội dung cần đổi.",
           "Do you want to cancel the pending booking inquiry, or only change a detail? Reply “cancel request” or tell me what to update.",
@@ -448,7 +456,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
         aria-labelledby="luxury-hotel-chat-title"
         aria-hidden={!isOpen}
         inert={!isOpen}
-        className={`fixed ${
+        className={`${styles.panel} fixed ${
           avoidMobileBookingBar
             ? "[--chat-panel-bottom:9.5rem]"
             : "[--chat-panel-bottom:4.75rem]"
@@ -460,7 +468,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
       >
         <div className="flex h-[min(608px,calc(100dvh-var(--chat-panel-bottom)-env(safe-area-inset-bottom)-1rem))] flex-col overflow-hidden rounded-2xl border border-white/10 shadow-2xl">
           {/* Header */}
-          <div className="bg-[#0F2A43] px-5 py-4 flex items-center gap-3 shrink-0">
+          <div className={`${styles.header} bg-[#0F2A43] px-5 py-4 flex items-center gap-3 shrink-0`}>
             {/* Bot Avatar */}
             <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#C8A35B] to-[#c99a4e] flex items-center justify-center shrink-0 shadow-md">
               <svg
@@ -489,7 +497,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
             <button
               type="button"
               onClick={handleClearConversation}
-              className="flex h-8 w-8 items-center justify-center rounded-full text-white/60 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C8A35B]"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white/60 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C8A35B]"
               aria-label={localize("Xóa cuộc trò chuyện", "Clear conversation")}
               title={localize("Xóa cuộc trò chuyện", "Clear conversation")}
             >
@@ -500,8 +508,11 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
             {/* Close button */}
             <button
               type="button"
-              onClick={() => setIsOpen(false)}
-              className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center transition-colors text-white/60 hover:text-white"
+              onClick={() => {
+                setIsOpen(false);
+                bubbleRef.current?.focus({ preventScroll: true });
+              }}
+              className="w-11 h-11 shrink-0 rounded-full hover:bg-white/10 flex items-center justify-center transition-colors text-white/60 hover:text-white"
               aria-label={localize("Đóng chat", "Close chat")}
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -513,13 +524,14 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
           {/* Messages */}
           <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto bg-[#F1F0EA] px-4 py-4">
             <div role="log" aria-live="polite" aria-busy={isLoading} className="space-y-3">
-              {messages.map((msg) => (
+              {messages.map((msg, index) => (
                 <div
                   key={msg.id}
+                  ref={index === messages.length - 1 ? lastMessageRef : null}
                   className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
                   <div
-                    className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm ${
+                    className={`min-w-0 [overflow-wrap:anywhere] max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm ${
                       msg.role === "user"
                         ? "bg-[#0F2A43] text-white rounded-br-md"
                         : "bg-white text-[#0F2A43] border border-[#D8DDE1] rounded-bl-md"
@@ -595,7 +607,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
               className="mt-1 inline-flex min-h-11 items-center gap-2 rounded-lg px-1 text-xs font-bold text-[#395266] hover:text-[#0F2A43] focus-visible:outline-2 focus-visible:outline-[#0F2A43]"
             >
               {localize("Hỏi nhanh", "Quick questions")}
-              <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className={`h-3.5 w-3.5 ${showQuickQuestions ? "" : "rotate-180"}`}>
+              <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" className={`h-3.5 w-3.5 ${showQuickQuestions ? "rotate-180" : ""}`}>
                 <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </button>
@@ -624,7 +636,7 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
           </div>
 
           {/* Input */}
-          <div className="bg-white border-t border-[#D8DDE1] px-4 py-3 shrink-0">
+          <div className={`${styles.composer} bg-white border-t border-[#D8DDE1] px-4 py-3 shrink-0`}>
             <div className="flex items-center gap-2">
               <input
                 ref={inputRef}
@@ -636,13 +648,13 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
                 placeholder={localize("Nhập câu hỏi của bạn...", "Type your question...")}
                 aria-label={localize("Câu hỏi cho trợ lý khách sạn", "Question for the hotel assistant")}
                 disabled={isLoading}
-                className="flex-1 bg-[#F1F0EA] border border-[#D8DDE1] rounded-xl px-4 py-2.5 text-sm text-[#0F2A43] placeholder:text-[#66727C] focus:outline-none focus:border-[#C8A35B] focus:ring-1 focus:ring-[#C8A35B]/30 transition-colors disabled:opacity-50"
+                className="min-w-0 flex-1 bg-[#F1F0EA] border border-[#D8DDE1] rounded-xl px-4 py-2.5 text-sm text-[#0F2A43] placeholder:text-[#66727C] focus:outline-none focus:border-[#C8A35B] focus:ring-1 focus:ring-[#C8A35B]/30 transition-colors disabled:opacity-50"
               />
               <button
                 type="button"
                 onClick={() => void sendMessage()}
                 disabled={!input.trim() || isLoading}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0F2A43] text-white transition-all hover:bg-[#091E30] active:scale-95 disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#0F2A43] text-white transition-all hover:bg-[#091E30] active:scale-95 disabled:cursor-not-allowed disabled:opacity-30"
                 aria-label={localize("Gửi tin nhắn", "Send message")}
               >
                 <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -664,6 +676,8 @@ export default function ChatWidget({ avoidMobileBookingBar = false }: ChatWidget
       <button
         type="button"
         ref={bubbleRef}
+        data-chat-launcher
+        aria-expanded={isOpen}
         onClick={() => setIsOpen(!isOpen)}
         className={`group fixed ${
           avoidMobileBookingBar

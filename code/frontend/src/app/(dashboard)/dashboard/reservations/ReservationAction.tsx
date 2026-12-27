@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import type { MouseEventHandler } from "react";
+import styles from "./ReservationAction.module.css";
 
 const paths = {
   checkIn: "M10 4h10v16H10M3 12h12m-5-5 5 5-5 5",
@@ -28,45 +29,63 @@ export function ReservationIcon({ name }: { name: Icon }) {
   );
 }
 
-const tones = {
-  normal: "border-[#0F2A43]/20 bg-white text-[#0F2A43] hover:bg-[#E5E9ED] [.hotel-dark-mode_&]:border-[#7396AD] [.hotel-dark-mode_&]:hover:border-sky-200",
-  primary: "border-transparent bg-[#0F2A43] text-white hover:bg-[#091E30] @min-[580px]/actions:min-w-[156px] [.hotel-dark-mode_&]:border-[#82C5EF] [.hotel-dark-mode_&]:bg-[#26769F] [.hotel-dark-mode_&]:hover:bg-[#216791]",
-  approve: "border-transparent bg-emerald-700 text-white hover:bg-emerald-800 @min-[580px]/actions:min-w-[156px] [.hotel-dark-mode_&]:border-emerald-300",
-  danger: "border-rose-200 bg-white text-rose-700 hover:bg-rose-50 [.hotel-dark-mode_&]:border-rose-300/75 [.hotel-dark-mode_&]:text-rose-200",
-  history: "border-[#B8944F]/30 bg-[#FBFAF6] text-[#0F2A43] hover:bg-[#F1F0EA] ml-auto [.hotel-dark-mode_&]:border-[#C5A56B] [.hotel-dark-mode_&]:hover:border-amber-200",
-  warning: "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100",
-};
+type Tone = "navy" | "green" | "sky" | "amber" | "rose" | "slate" | "purple" | "mint" | "sand" | "azure";
 
-type Props = {
+export type ReservationAction = {
+  id: string;
   icon: Icon;
-  returnKey?: string;
-  tone?: keyof typeof tones;
+  tone: Tone;
+  label: string;
+  title?: string;
   wide?: boolean;
   disabled?: boolean;
-  onClick: () => void;
-  children: ReactNode;
+  onClick: MouseEventHandler<HTMLButtonElement>;
 };
 
-export function ReservationAction({ icon, returnKey, tone = "normal", wide, children, disabled, onClick }: Props) {
-  // Pair short actions in a narrow cell. Let an unpaired action fill the row, except history.
-  const compact = wide ? "basis-full" : "basis-full @min-[248px]/actions:basis-[calc(50%-0.25rem)]";
-  const grow = tone === "history" ? "" : "grow @min-[580px]/actions:grow-0";
-  return (
-    <button type="button" data-modal-return-key={returnKey} disabled={disabled} onClick={onClick}
-      className={`inline-flex min-h-11 min-w-0 max-w-full items-center justify-center gap-1.5 rounded-lg border px-1 py-1 text-center text-xs font-semibold leading-4 disabled:opacity-50 @min-[580px]/actions:basis-auto @min-[580px]/actions:gap-2 @min-[580px]/actions:px-4 @min-[580px]/actions:text-[13px] ${tones[tone]} ${compact} ${grow}`}>
-      <ReservationIcon name={icon} />
-      <span className="min-w-0 text-balance [overflow-wrap:anywhere]">{children}</span>
-    </button>
-  );
+// Arrange only the actions already allowed for this booking. DOM and tab order stay in sync.
+function arrange(actions: ReservationAction[]) {
+  const full: ReservationAction[] = [];
+  const pairs: ReservationAction[] = [];
+  for (const action of actions) {
+    if (action.wide) full.push(action);
+    else pairs.push(action);
+  }
+
+  // History is always supplied last. Make room for it on the right when the count is odd.
+  if (pairs.length % 2 === 1) {
+    if (pairs.at(-1)?.id !== "history") {
+      const last = pairs.length - 1;
+      pairs[last] = { ...pairs[last], wide: true };
+    } else if (pairs.length > 1) {
+      const promote = pairs.find(item => item.id === "services")
+        ?? pairs.find(item => item.id === "cancellation-record") ?? pairs[0];
+      full.push({ ...promote, wide: true });
+      return [...full, ...pairs.filter(item => item !== promote)];
+    }
+  }
+  return [...full, ...pairs];
 }
 
-// The same actions can appear in a table cell, a booking card, or the refund queue.
-export function ReservationActions({ children, trailing }: { children: ReactNode; trailing: ReactNode }) {
+// Table, booking card and expanded refund queue use the same layout.
+export function ReservationActions({ actions, reservationId }: { actions: ReservationAction[]; reservationId?: number }) {
+  if (!actions.length) return null;
   return (
-    <div data-keep-clear-corner className="@container/actions not-has-[button]:hidden">
-      <div className="flex flex-wrap gap-2">
-        <div className="contents flex-wrap gap-2 empty:hidden @min-[580px]/actions:flex">{children}</div>
-        <div className="ml-auto contents flex-wrap justify-end gap-2 empty:hidden @min-[580px]/actions:flex">{trailing}</div>
+    <div data-keep-clear-corner className="@container/actions ml-auto max-w-[600px]">
+      <div className="grid grid-cols-1 gap-[12px] @min-[248px]/actions:grid-cols-2">
+        {arrange(actions).map(action => (
+          <button
+            key={action.id}
+            type="button"
+            data-modal-return-key={reservationId == null ? undefined : `reservation:${reservationId}:${action.id}`}
+            title={action.title}
+            disabled={action.disabled}
+            onClick={action.onClick}
+            className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-lg border px-1 py-[5px] text-center text-xs font-semibold leading-4 tabular-nums disabled:opacity-[.54] ${styles.action} ${styles[action.tone]} ${action.wide ? "col-span-full" : action.id === "history" ? "@min-[248px]/actions:col-start-2" : ""}`}
+          >
+            <ReservationIcon name={action.icon} />
+            <span className="min-w-0 text-balance [overflow-wrap:anywhere]">{action.label}</span>
+          </button>
+        ))}
       </div>
     </div>
   );
