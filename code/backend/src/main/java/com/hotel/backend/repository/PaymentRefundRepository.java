@@ -21,8 +21,10 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     boolean existsByRecipientId(String recipientId);
     boolean existsByRecipientIdAndIdNot(String recipientId, String refundId);
 
+    // Lock and read the version in the same statement, including standalone refunds.
+    // Outer fetch joins can cause Hibernate to read first and lock in a second query.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.recipient LEFT JOIN FETCH r.proofAsset WHERE r.id = :id")
+    @Query("SELECT r FROM PaymentRefund r WHERE r.id = :id")
     Optional<PaymentRefund> findByIdForUpdate(@Param("id") String id);
 
     @Query("""
