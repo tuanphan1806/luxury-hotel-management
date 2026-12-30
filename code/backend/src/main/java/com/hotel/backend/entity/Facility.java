@@ -16,10 +16,6 @@ import java.io.Serializable;
 @NoArgsConstructor @AllArgsConstructor
 @Builder
 public class Facility extends AbstractEntity<Long> implements Serializable {
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
-    private Long id;
-
     @Column(name = "facility_name")
     private String facilityName;
 
