@@ -95,6 +95,9 @@ public class PaymentProviderEvent {
     @Column(name = "payment_code", length = 40)
     private String paymentCode;
 
+    @Column(name = "refund_attempt", length = 48)
+    private String refundAttempt;
+
     @Column(name = "provider_occurred_at", length = 40)
     private String providerOccurredAt;
 

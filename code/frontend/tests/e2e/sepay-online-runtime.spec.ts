@@ -1,5 +1,7 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
+import { requireIsolation } from '../qa/require-isolation';
+import { deliverSignedWebhook, settleThroughSignedWebhook, sePayTransactionDate } from '../qa/sepay-fixture';
 
 const QA_API = process.env.E2E_QA_API || "http://localhost:18080";
 const DEMO_PASSWORD = "123456";
@@ -57,8 +59,18 @@ type ManualRefundDetails = {
   status: string;
   transferContent: string;
   awaitingBankConfirmation: boolean;
+  awaitingStaffConfirmation: boolean;
+  completionMethod?: string;
   bankReferenceCode?: string;
 };
+
+function expectCompletedBankRefund(details: ManualRefundDetails) {
+  expect(details.status).toBe("SUCCEEDED");
+  expect(details.completionMethod).toBe("SEPAY_WEBHOOK");
+  expect(details.awaitingBankConfirmation).toBe(false);
+  expect(details.awaitingStaffConfirmation).toBe(false);
+  expect(details.bankReferenceCode).toBeTruthy();
+}
 
 function qaUrl(path: string) {
   return `${QA_API}${path}`;
@@ -73,19 +85,6 @@ function hotelLocalDateTime(daysFromNow: number, hour: number, minute: number) {
     day: "2-digit",
   }).format(date);
   return `${parts}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00`;
-}
-
-function sePayTransactionDate() {
-  return new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Asia/Ho_Chi_Minh",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date()).replace("T", " ");
 }
 
 async function login(request: APIRequestContext, username: string) {
@@ -108,6 +107,7 @@ async function findAvailability(
   });
   expect(response.status(), await response.text()).toBe(200);
   const available = (await response.json() as ApiEnvelope<Availability[]>).data
+    .sort((a, b) => a.roomTypeId - b.roomTypeId)
     .find((item) => item.availableRooms > 0);
   expect(available, "QA seed phải có ít nhất một loại phòng trống").toBeTruthy();
   return available!;
@@ -122,6 +122,11 @@ async function createReservation(
   roomTypeId: number,
   quantity = 1,
 ) {
+  const quoteResponse = await request.post(qaUrl('/api/pricing/quote'), {
+    data: { checkIn, checkOut, guestCount: quantity, rooms: [{ roomTypeId, quantity, lineGuestCount: quantity }] },
+  });
+  expect(quoteResponse.status(), await quoteResponse.text()).toBe(200);
+  const quote = (await quoteResponse.json() as ApiEnvelope<{ quoteId: string; quoteHash: string }>).data;
   const response = await request.post(qaUrl("/api/reservations"), {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -130,10 +135,12 @@ async function createReservation(
     data: {
       checkIn,
       checkOut,
-      guestCount: 1,
+      guestCount: quantity,
       note: `QA online ${plan} ${randomUUID().slice(0, 8)}`,
       paymentPlan: plan,
-      roomTypes: [{ roomTypeId, quantity }],
+      quoteId: quote.quoteId,
+      quoteHash: quote.quoteHash,
+      roomTypes: [{ roomTypeId, quantity, lineGuestCount: quantity }],
     },
   });
   expect(response.status(), await response.text()).toBe(201);
@@ -161,82 +168,46 @@ async function createDepositQr(
   return { response, idempotencyKey };
 }
 
-function signedWebhook(rawBody: string) {
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const digest = createHmac("sha256", WEBHOOK_SECRET)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-  return {
-    "Content-Type": "application/json",
-    "X-SePay-Timestamp": timestamp,
-    "X-SePay-Signature": `sha256=${digest}`,
-  };
-}
-
-async function deliverSignedWebhook(
-  request: APIRequestContext,
-  payload: Record<string, unknown>,
-  rejectInvalidFirst = false,
-) {
-  const rawBody = JSON.stringify(payload);
-  if (rejectInvalidFirst) {
-    const rejected = await request.post(qaUrl("/api/payments/sepay/webhook"), {
-      headers: {
-        "Content-Type": "application/json",
-        "X-SePay-Timestamp": Math.floor(Date.now() / 1000).toString(),
-        "X-SePay-Signature": "sha256=invalid",
-      },
-      data: rawBody,
-    });
-    expect(rejected.status()).toBe(401);
-  }
-
-  const accepted = await request.post(qaUrl("/api/payments/sepay/webhook"), {
-    headers: signedWebhook(rawBody),
-    data: rawBody,
-  });
-  expect(accepted.status(), await accepted.text()).toBe(200);
-  expect(await accepted.json()).toEqual({ success: true });
-
-  const replay = await request.post(qaUrl("/api/payments/sepay/webhook"), {
-    headers: signedWebhook(rawBody),
-    data: rawBody,
-  });
-  expect(replay.status(), await replay.text()).toBe(200);
-  expect(await replay.json()).toEqual({ success: true });
-}
-
-async function settleThroughSignedWebhook(
-  request: APIRequestContext,
-  payment: Payment,
-  eventOffset: number,
-  transferAmount = Number(payment.expectedAmount),
-) {
-  await deliverSignedWebhook(request, {
-    id: Date.now() + eventOffset,
-    gateway: "TPBank",
-    transactionDate: sePayTransactionDate(),
-    accountNumber: MERCHANT_ACCOUNT,
-    code: null,
-    content: payment.transferContent || payment.transactionReference,
-    transferType: "in",
-    transferAmount,
-    accumulated: 0,
-    subAccount: null,
-    referenceCode: `QA-SEPAY-${Date.now()}-${eventOffset}`,
-  }, true);
-}
-
 test.describe("isolated online reservation, RoomHold and signed SePay webhook", () => {
+  test.beforeAll(requireIsolation);
   test.describe.configure({ mode: "serial" });
 
   test.beforeEach(({}, testInfo) => {
     test.skip(testInfo.project.name !== "desktop-chrome", "The isolated QA backend is exercised once.");
   });
 
+  test("a guest can reopen their own booking from a new or legacy email link", async ({ page, request }) => {
+    const checkIn = hotelLocalDateTime(8, 14, 0);
+    const checkOut = hotelLocalDateTime(9, 12, 0);
+    const { roomTypeId } = await findAvailability(request, checkIn, checkOut);
+    const stay = { checkIn, checkOut, guestCount: 1 };
+    const rooms = [{ roomTypeId, quantity: 1, lineGuestCount: 1 }];
+    const priced = await request.post(qaUrl("/api/pricing/quote"), { data: { ...stay, rooms } });
+    expect(priced.status()).toBe(200);
+    const { quoteId, quoteHash } = (await priced.json()).data;
+    const created = await request.post(qaUrl("/api/reservations"), {
+      headers: { "Idempotency-Key": randomUUID() },
+      data: {
+        ...stay, roomTypes: rooms, quoteId, quoteHash, paymentPlan: "DEPOSIT_50",
+        customer: { fullName: "Đặng Thị Mai QA", email: "lookup@example.invalid", phone: "0900000123" },
+      },
+    });
+    expect(created.status()).toBe(201);
+    const { guestToken, reservationCode } = (await created.json()).data;
+    expect(guestToken).toEqual(expect.any(String));
+    for (const prefix of ["#", "?"]) {
+      await page.goto(`/booking/lookup${prefix}token=${encodeURIComponent(guestToken)}`);
+      const heading = page.getByRole("heading", { name: reservationCode, exact: true });
+      await expect(heading).toBeVisible();
+      await expect(page).toHaveURL(/\/booking\/lookup$/);
+      await page.reload();
+      await expect(heading).toBeVisible();
+    }
+  });
+
   test("DEPOSIT_50 and PREPAY_100 preserve hold, payment and staff-confirm ordering", async ({ request }) => {
-    expect(WEBHOOK_SECRET, "QA_SEPAY_WEBHOOK_SECRET phải được nạp từ backend .env").not.toBe("");
-    expect(MERCHANT_ACCOUNT, "QA_MERCHANT_BANK_ACCOUNT phải được nạp từ backend .env").not.toBe("");
+    expect(WEBHOOK_SECRET, "QA webhook secret must come from the isolated QA configuration").not.toBe("");
+    expect(MERCHANT_ACCOUNT, "QA merchant must come from the isolated QA configuration").not.toBe("");
 
     const customerToken = await login(request, "customer1");
     const staffToken = await login(request, "staff1");
@@ -295,6 +266,17 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     expect(competingQr.response.status()).toBeGreaterThanOrEqual(400);
     expect(competingQr.response.status()).toBeLessThan(500);
 
+    const checkProtectedAvailability = async () => {
+      // The daily entitlement can end exactly at the next guest's 14:17 arrival, or overlap by one minute.
+      for (const [minute, expected] of [[17, availability50.availableRooms], [18, 0]]) {
+        const params = { checkIn: hotelLocalDateTime(11, 14, minute), checkOut: hotelLocalDateTime(12, 12, 0) };
+        const response = await request.get(qaUrl("/api/reservations/availability"), { params });
+        expect(response.status()).toBe(200);
+        const options = (await response.json() as ApiEnvelope<Availability[]>).data;
+        expect(options.find(item => item.roomTypeId === availability50.roomTypeId)?.availableRooms).toBe(expected);
+      }
+    };
+    await checkProtectedAvailability();
     await settleThroughSignedWebhook(request, firstPayment, 11);
 
     const paid50Response = await request.get(
@@ -325,6 +307,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     );
     expect(confirm50.status(), await confirm50.text()).toBe(200);
     expect((await confirm50.json() as ApiEnvelope<Reservation>).data.status).toBe("CONFIRMED");
+    await checkProtectedAvailability();
 
     const checkIn100 = hotelLocalDateTime(14, 9, 11);
     const checkOut100 = hotelLocalDateTime(14, 13, 29);
@@ -367,7 +350,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     expect((await confirm100.json() as ApiEnvelope<Reservation>).data.status).toBe("CONFIRMED");
   });
 
-  test("underpayment cancels immediately; overpayment refunds only the excess; outgoing webhook completes each refund once", async ({ request }) => {
+  test("underpayment cancels, overpayment refunds the excess, and each matching debit completes its refund automatically", async ({ request }) => {
     expect(WEBHOOK_SECRET).not.toBe("");
     expect(MERCHANT_ACCOUNT).not.toBe("");
 
@@ -478,8 +461,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
     );
     expect(completedUnderResponse.status()).toBe(200);
     const completedUnder = await completedUnderResponse.json() as ManualRefundDetails;
-    expect(completedUnder.status).toBe("SUCCEEDED");
-    expect(completedUnder.bankReferenceCode).toBeTruthy();
+    expectCompletedBankRefund(completedUnder);
 
     const overCheckIn = hotelLocalDateTime(20, 15, 7);
     const overCheckOut = hotelLocalDateTime(20, 19, 31);
@@ -580,7 +562,7 @@ test.describe("isolated online reservation, RoomHold and signed SePay webhook", 
       { headers: staffHeaders },
     );
     expect(completedOverResponse.status()).toBe(200);
-    expect((await completedOverResponse.json() as ManualRefundDetails).status).toBe("SUCCEEDED");
+    expectCompletedBankRefund(await completedOverResponse.json() as ManualRefundDetails);
 
     const overLedgerResponse = await request.get(
       qaUrl(`/api/payments/booking/${overReservation.id}`),

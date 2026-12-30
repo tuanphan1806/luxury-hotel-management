@@ -1,3 +1,4 @@
+import { browserSession } from './browser-storage';
 const PREFIX = "hotel:idempotency:";
 
 function newKey(): string {
@@ -15,14 +16,14 @@ function newKey(): string {
 export function getOrCreateIdempotencyKey(operationScope: string): string {
   if (typeof window === "undefined") return newKey();
   const storageKey = `${PREFIX}${operationScope}`;
-  const existing = window.sessionStorage.getItem(storageKey);
+  const existing = browserSession.getItem(storageKey);
   if (existing) return existing;
   const created = newKey();
-  window.sessionStorage.setItem(storageKey, created);
+  browserSession.setItem(storageKey, created);
   return created;
 }
 
 export function clearIdempotencyKey(operationScope: string): void {
   if (typeof window === "undefined") return;
-  window.sessionStorage.removeItem(`${PREFIX}${operationScope}`);
+  browserSession.removeItem(`${PREFIX}${operationScope}`);
 }

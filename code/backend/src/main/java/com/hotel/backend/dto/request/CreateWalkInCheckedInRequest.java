@@ -41,7 +41,7 @@ public class CreateWalkInCheckedInRequest {
     @NotEmpty(message = "Phải chọn ít nhất 1 phòng")
     @Size(max = 100, message = "Một đơn tối đa 100 phòng")
     @Valid
-    private List<AssignRoomRequest> rooms;
+    private List<@NotNull(message = "Danh sách không được chứa phần tử trống") AssignRoomRequest> rooms;
 
     /**
      * Optional, explicit overrides for walk-in only. The amount is the total
@@ -49,16 +49,27 @@ public class CreateWalkInCheckedInRequest {
      */
     @Valid
     @Size(max = 100, message = "Một đơn tối đa 100 mức giá thay thế")
-    private List<WalkInPriceOverrideRequest> priceOverrides;
+    private List<@NotNull(message = "Danh sách không được chứa phần tử trống") WalkInPriceOverrideRequest> priceOverrides;
 
     @Valid
     @Size(max = 100, message = "Một đơn tối đa 100 dịch vụ")
     @Builder.Default
-    private List<ServiceOrderRequest> services = List.of();
+    private List<@NotNull(message = "Danh sách không được chứa phần tử trống") ServiceOrderRequest> services = List.of();
 
     @NotNull(message = "Phương án thanh toán walk-in không được để trống")
     private WalkInPaymentOption paymentOption;
 
     @Positive(message = "Số tiền thanh toán phải lớn hơn 0")
     private Long paymentAmount;
+
+    // Keep the serialized form of historical, already accepted commands.
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedTotal;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedShiftId;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long expectedOperatorId;
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String externalCashPayer;
 }

@@ -40,6 +40,16 @@ public interface RoomRepository extends JpaRepository<Room, Long> {
        List<Room> findByRoomTypeId(Long roomTypeId);    
        long countByRoomTypeId(Long roomTypeId);
 
+       // Scalar projection only. Loading Room here would pin a stale @Version
+       // while another desk holds the room type lock.
+       interface AssignmentKey {
+              Long getRoomId();
+              Long getTypeId();
+       }
+
+       @Query("SELECT r.id AS roomId, r.roomType.id AS typeId FROM Room r WHERE r.id IN :ids")
+       List<AssignmentKey> findAssignmentKeys(@Param("ids") java.util.Set<Long> ids);
+
        @Lock(LockModeType.PESSIMISTIC_WRITE)
        @Query("SELECT r FROM Room r WHERE r.id = :id")
        Optional<Room> findByIdForUpdate(@Param("id") Long id);

@@ -8,7 +8,6 @@ import com.hotel.backend.entity.MediaAsset;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.repository.MediaAssetRepository;
-import com.hotel.backend.storage.UploadStorage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,7 +45,7 @@ class MediaAssetServiceTest {
     private MediaAssetRepository mediaAssetRepository;
 
     @Mock
-    private UploadStorage uploadStorage;
+    private FileStorageService fileStorage;
 
     private MediaAssetService mediaAssetService;
 
@@ -55,7 +54,7 @@ class MediaAssetServiceTest {
         mediaAssetService = new MediaAssetService(
                 mediaAssetRepository,
                 new MediaAssetOwnershipPolicy(),
-                new MediaAssetCleanupService(mediaAssetRepository, uploadStorage));
+                new MediaAssetCleanupService(mediaAssetRepository, fileStorage));
         ReflectionTestUtils.setField(mediaAssetService, "managedBaseUrl", BASE_URL);
         ReflectionTestUtils.setField(mediaAssetService, "storageProvider", "local");
         ReflectionTestUtils.setField(mediaAssetService, "cloudinaryCloudName", "");
@@ -316,7 +315,7 @@ class MediaAssetServiceTest {
         assertThat(oldAsset.getOrphanedAt()).isNotNull();
         assertThat(newAsset.getStatus()).isEqualTo(MediaAssetStatus.ACTIVE);
         assertThat(newAsset.getOwnerId()).isEqualTo(20L);
-        verify(uploadStorage, never()).delete(any());
+        verify(fileStorage, never()).delete(any());
     }
 
     /** URL cũ/CDN ngoài hệ thống không đổi vẫn tương thích với seed và OAuth. */
@@ -404,9 +403,9 @@ class MediaAssetServiceTest {
                 any(),
                 any(Pageable.class)))
                 .thenReturn(List.of(deletable, failed));
-        doNothing().when(uploadStorage).delete(deletable.getObjectKey());
+        doNothing().when(fileStorage).delete(deletable.getObjectKey());
         doThrow(new IOException("object storage unavailable"))
-                .when(uploadStorage).delete(failed.getObjectKey());
+                .when(fileStorage).delete(failed.getObjectKey());
 
         int cleaned = mediaAssetService.cleanupExpired(
                 Duration.ofHours(24), Duration.ofHours(24), 100);

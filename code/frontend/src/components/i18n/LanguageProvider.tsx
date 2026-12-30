@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NextIntlClientProvider, useTranslations } from "next-intl";
 import type { AbstractIntlMessages } from "next-intl";
@@ -89,7 +90,7 @@ export function LanguageProvider({
     void messageLoaders[nextLocale]().then((module) => {
       if (requestId !== localeRequestId.current) return;
       document.cookie = `${localeCookieName}=${nextLocale}; Path=/; Max-Age=31536000; SameSite=Lax`;
-      localStorage.setItem(localeCookieName, nextLocale);
+      browserLocal.setItem(localeCookieName, nextLocale);
       document.documentElement.lang = nextLocale;
       setActiveMessages(module.default);
       setActiveLocale(nextLocale);
@@ -98,7 +99,7 @@ export function LanguageProvider({
 
   useEffect(() => {
     document.documentElement.lang = locale;
-    const storedLocale = localStorage.getItem(localeCookieName);
+    const storedLocale = browserLocal.getItem(localeCookieName);
     const cookieLocale = document.cookie
       .split("; ")
       .find((item) => item.startsWith(`${localeCookieName}=`))

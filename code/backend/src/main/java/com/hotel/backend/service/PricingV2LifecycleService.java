@@ -39,6 +39,36 @@ public class PricingV2LifecycleService {
     private final ReservationRateSnapshotRepository snapshotRepository;
     private final CanonicalJsonHasher jsonHasher;
 
+    public void validateCheckInTime(
+            Reservation reservation,
+            LocalDateTime now) {
+        LocalDateTime earliestAllowed = reservation.getCheckIn().minusHours(2);
+        if (now.isBefore(earliestAllowed)) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Chỉ có thể check-in sớm tối đa 2 giờ so với thời gian đã đặt");
+        }
+        if (!now.isBefore(reservation.getCheckOut())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Đã quá thời gian trả phòng dự kiến, reservation cần được nhân viên xử lý lại");
+        }
+        // Reaching the no-show grace threshold only makes the reservation
+        // eligible for an explicit staff no-show action; it must not silently
+        // turn a still-CONFIRMED reservation into a rejected check-in. Keep
+        // the legacy next-calendar-day boundary, while Pricing V2 overnight
+        // reservations may arrive after midnight as long as their scheduled
+        // checkout has not passed.
+        boolean arrivalDatePassed = reservation.getCheckIn().toLocalDate()
+                .isBefore(now.toLocalDate());
+        boolean v2OvernightLateArrival =
+                supports(reservation)
+                        && reservation.getDisplayPackageSummary()
+                                == StayPackage.OVERNIGHT;
+        if (arrivalDatePassed && !v2OvernightLateArrival) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Đã qua ngày nhận phòng; nhân viên cần xử lý reservation là no-show");
+        }
+    }
+
     public boolean supports(Reservation reservation) {
         return reservation != null
                 && reservation.getPricingVersion()
@@ -111,6 +141,10 @@ public class PricingV2LifecycleService {
             List<ReservationRateSnapshot> preloadedSnapshots,
             boolean allowExtraGuestCorrection) {
         requireV2(reservation);
+        // A multi-room stay may have physically ended while a shared balance is being settled.
+        if (reservation.getStatus() == ReservationStatus.CHECKED_IN && reservation.getActualCheckOut() != null) {
+            requestedCheckout = reservation.getActualCheckOut();
+        }
         if (requestedCheckout == null) {
             throw new AppException(
                     ErrorCode.RESERVATION_INVALID_DATE);
@@ -197,8 +231,10 @@ public class PricingV2LifecycleService {
             PricingBreakdown recalculated;
             Integer overriddenGuestCount =
                     lineGuestCountOverrides.get(reservationLine.getId());
+            DepartedRoomCharges departed = DepartedRoomCharges.from(reservationLine);
             int effectiveLineGuestCount = overriddenGuestCount != null
-                    ? overriddenGuestCount
+                    // A handover freezes the price while its guests still appear in the live count.
+                    ? overriddenGuestCount + Reservation.departedGuests(List.of(reservationLine))
                     : latest.getLineGuestCount();
             int maximumLineGuests = Math.multiplyExact(
                     latest.getMaxGuestsSnapshot(),
@@ -231,6 +267,8 @@ public class PricingV2LifecycleService {
                                 effectiveLineGuestCount),
                         definitionFactory.roomRate(rate),
                         definitionFactory.stayPolicy(policy));
+                recalculated = departed.usage(recalculated, effectiveLineGuestCount,
+                        latest.getIncludedGuests(), rate.getExtraGuestPrice());
             } catch (IllegalArgumentException exception) {
                 throw new AppException(
                         ErrorCode.INVALID_REQUEST, exception.getMessage());
@@ -240,36 +278,39 @@ public class PricingV2LifecycleService {
                     && commitment.getInitialPackage() == StayPackage.OVERNIGHT
                     && overnightRefundFloorApplies(
                             commitment, policy, pricingCheckout);
+            BigDecimal usageRoom = recalculated.roomCharge();
+            BigDecimal usageExtra = recalculated.extraGuestCharge();
+            BigDecimal roomFloor = departed.withActiveRooms(commitment.getMinimumCommittedRoomCharge());
             BigDecimal finalRoomCharge;
             BigDecimal finalExtraGuestCharge;
             if (earlyCheckout && !overnightFloorApplies) {
                 // Hourly, rolling-day and pre-23:00 overnight departures are
                 // authoritative actual-usage reprices and may create a refund.
-                finalRoomCharge = money(recalculated.roomCharge());
-                finalExtraGuestCharge = money(
-                        recalculated.extraGuestCharge());
+                finalRoomCharge = money(usageRoom);
+                finalExtraGuestCharge = money(usageExtra);
             } else if (overnightFloorApplies) {
                 // Once the operational night reaches the lock boundary, only
                 // the overnight package itself is non-refundable. Unused
                 // future extension units are not retained as a second floor.
                 finalRoomCharge = maxMoney(
-                        commitment.getMinimumCommittedRoomCharge(),
-                        recalculated.roomCharge());
+                        roomFloor, usageRoom);
                 finalExtraGuestCharge = maxMoney(
-                        commitment.getExtraGuestCharge(),
-                        recalculated.extraGuestCharge());
+                        departed.withActiveExtras(commitment.getExtraGuestCharge(), commitment.getExtraGuestCount()),
+                        usageExtra);
             } else {
-                // Check-in and non-early/late transitions must never lower the
-                // currently committed obligation.
-                finalRoomCharge = maxMoney(
-                        latest.getFinalRoomCharge(),
-                        commitment.getMinimumCommittedRoomCharge(),
-                        recalculated.roomCharge());
+                // Handover fixes a room before a departure snapshot is written. Apply the
+                // previous price floor to the active share, preserving the locked amount.
+                boolean frozen = reservationLine.getRooms().stream()
+                        .anyMatch(room -> room.getDeparture() == null && room.terms().handoverPrice() != null);
+                BigDecimal previousRoom = latest.getFinalRoomCharge();
+                BigDecimal previousExtra = latest.getExtraGuestCharge();
+                if (frozen) {
+                    previousRoom = previousRoom.min(departed.withActiveRooms(previousRoom));
+                    previousExtra = previousExtra.min(departed.withActiveExtras(previousExtra, latest.getExtraGuestCount()));
+                }
+                finalRoomCharge = maxMoney(previousRoom, roomFloor, usageRoom);
                 finalExtraGuestCharge = allowExtraGuestCorrection
-                        ? money(recalculated.extraGuestCharge())
-                        : maxMoney(
-                                latest.getExtraGuestCharge(),
-                                recalculated.extraGuestCharge());
+                        ? money(usageExtra) : maxMoney(previousExtra, usageExtra);
             }
             BigDecimal latestBase = money(latest.getFinalRoomCharge())
                     .add(money(latest.getExtraGuestCharge()));
@@ -285,7 +326,12 @@ public class PricingV2LifecycleService {
             committedBase = committedBase.add(initialBase);
             plannedRoomCharge = plannedRoomCharge.add(
                     money(commitment.getFinalRoomCharge()));
+            // An early arrival can raise the estimate through the scheduled
+            // departure. Only the booked stay and agreed extensions set the
+            // price against which an early departure gives a discount.
             BigDecimal lineReductionReference = snapshots.stream()
+                    .filter(snapshot -> snapshot.getSnapshotStage() == RateSnapshotStage.COMMITMENT
+                            || snapshot.getSnapshotStage() == RateSnapshotStage.EXTENSION)
                     .map(ReservationRateSnapshot::getFinalRoomCharge)
                     .map(this::money)
                     .max(BigDecimal::compareTo)
