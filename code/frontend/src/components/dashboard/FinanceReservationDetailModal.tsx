@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationMoneyEntry } from "@/lib/business-statistics";
 
@@ -107,6 +108,7 @@ export default function FinanceReservationDetailModal({
   onClose,
   onRetry,
 }: Props) {
+  const { localize } = useLanguage();
   const amounts = selected?.amounts;
   const obligation = Number(detail?.actualTotalAmount ?? detail?.totalAmount ?? 0);
   const paid = detail?.paidAmount == null ? null : Number(detail.paidAmount);
@@ -259,7 +261,7 @@ export default function FinanceReservationDetailModal({
                     ["Tổng thu trong kỳ", amounts.totalIncome, "text-emerald-800"],
                     ["Hoàn tiền mặt", amounts.cashRefund, "text-rose-700"],
                     ["Hoàn chuyển khoản", amounts.transferRefund, "text-rose-700"],
-                    ["Thực nhận trong kỳ", amounts.netRevenue, "text-[#0F2A43]"],
+                    [localize("Thu ròng trong kỳ", "Net receipts for the period"), amounts.netRevenue, "text-[#0F2A43]"],
                   ].map(([label, value, color]) => (
                     <div key={String(label)} className="bg-white p-3">
                       <dt className="text-xs text-[#66727C]">{label}</dt>

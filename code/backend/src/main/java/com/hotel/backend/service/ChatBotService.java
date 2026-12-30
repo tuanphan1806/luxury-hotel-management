@@ -11,32 +11,36 @@ import com.hotel.backend.dto.response.ChatLinkPayload;
 import com.hotel.backend.dto.response.FacilityResponse;
 import com.hotel.backend.dto.response.GalleryResponse;
 import com.hotel.backend.dto.response.RoomTypeResponse;
+import com.hotel.backend.service.chatbot.ChatClockTimes;
+import com.hotel.backend.service.chatbot.ChatbotPublicDataGateway.StayRate;
 import com.hotel.backend.service.chatbot.ChatInputPolicy;
 import com.hotel.backend.service.chatbot.ChatIntent;
 import com.hotel.backend.service.chatbot.ChatIntentClassifier;
 import com.hotel.backend.service.chatbot.ChatPrivacyRedactor;
 import com.hotel.backend.service.chatbot.ChatResponsePolicy;
 import com.hotel.backend.service.chatbot.ChatSemanticBookingFallback;
+import com.hotel.backend.service.chatbot.ChatStayAdvice;
+import com.hotel.backend.service.chatbot.ChatTopics;
 import com.hotel.backend.service.chatbot.ChatbotPublicDataGateway;
 import com.hotel.backend.service.chatbot.GeminiChatClient;
 import com.hotel.backend.service.chatbot.GeminiChatResult;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.text.NumberFormat;
 import java.time.Duration;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.regex.Pattern;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class ChatBotService {
 
@@ -53,6 +57,7 @@ public class ChatBotService {
      * - Không đưa reservation, payment, user account hoặc dữ liệu cá nhân vào prompt.
      */
     private static final Duration HOTEL_CONTEXT_TTL = Duration.ofMinutes(10);
+    private static final ZoneId HOTEL_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int MAX_ROOM_TYPES_IN_CONTEXT = 12;
     private static final int MAX_FACILITIES_IN_CONTEXT = 20;
     private static final int MAX_HISTORY_TURNS = 12;
@@ -60,7 +65,7 @@ public class ChatBotService {
     private static final String OUT_OF_SCOPE_MESSAGE =
             "Xin lỗi, tôi chỉ có thể hỗ trợ các câu hỏi liên quan đến khách sạn.";
     private static final String HOTEL_LOCATION =
-            "Hiện hệ thống chưa có dữ liệu public về địa chỉ/khoảng cách vị trí của khách sạn.";
+            "Mình chưa có địa chỉ và khoảng cách được khách sạn xác nhận.";
     private static final String CREATE_RESERVATION_CONFIRM_ACTION = "CREATE_RESERVATION_CONFIRM";
     private static final String CONTINUE_RESERVATION_ACTION = "CONTINUE_RESERVATION";
     private static final String OPEN_MY_BOOKINGS_ACTION = "OPEN_MY_BOOKINGS";
@@ -68,13 +73,11 @@ public class ChatBotService {
     private static final Pattern ISO_DATE_PATTERN =
             Pattern.compile("\\b(\\d{4})-(\\d{1,2})-(\\d{1,2})\\b");
     private static final Pattern VI_DATE_PATTERN =
-            Pattern.compile("\\b(\\d{1,2})[/-](\\d{1,2})(?:[/-](\\d{2,4}))?\\b");
+            Pattern.compile("(?<![\\d/-])(\\d{1,2})[/-](\\d{1,2})(?:[/-](\\d{2,4}))?\\b(?![/-]\\d)");
     private static final Pattern VI_DATE_RANGE_WITH_MONTH_PATTERN =
             Pattern.compile("\\b(?:ngay\\s*)?(\\d{1,2})\\s*(?:den|toi|-)\\s*(?:ngay\\s*)?(\\d{1,2})\\s*thang\\s*(\\d{1,2})(?:\\s*nam\\s*(\\d{2,4}))?\\b");
     private static final Pattern RELATIVE_DATE_PATTERN =
             Pattern.compile("\\b(hom nay|toi nay|dem nay|ngay mai|ngay kia|mai|today|tonight|tomorrow|day after tomorrow)\\b");
-    private static final Pattern TIME_PATTERN =
-            Pattern.compile("(?<![\\d/-])(\\d{1,2})(?:(?::|[hH])(\\d{1,2})?\\s*(am|pm)?|\\s+(am|pm))\\b(?![/-]\\d)");
     private static final Pattern ADULT_COUNT_PATTERN =
             Pattern.compile("(\\d{1,3})\\s*(?:nguoi lon|adult|adults)\\b");
     private static final Pattern CHILD_COUNT_PATTERN =
@@ -82,7 +85,15 @@ public class ChatBotService {
     private static final Pattern TOTAL_GUEST_COUNT_PATTERN =
             Pattern.compile("(\\d{1,3})\\s*(?:khach|guest|guests|nguoi(?!\\s+lon))\\b");
     private static final String POSITIVE_NUMBER_WORDS =
-            "mot|hai|ba|bon|nam|sau|bay|tam|chin|muoi|one|two|three|four|five|six|seven|eight|nine|ten";
+            "mot|hai|ba|bon|nam|(?<!hom )(?<!ngay )sau|bay|tam|chin|muoi|one|two|three|four|five|six|seven|eight|nine|ten";
+    // Numbers must belong to the noun phrase. Do not consume "hôm sau của phòng",
+    // dates, clock minutes or a guest count as a room quantity.
+    private static final Pattern ROOM_QUANTITY = Pattern.compile(
+            "(?<![\\p{L}\\d:/-])(\\d{1,2}|" + POSITIVE_NUMBER_WORDS + "|an?)"
+                    + "(?:\\s*(?:can\\s+)?phong|\\s+(?!(?:guests?|adults?|children|hours?)\\b)"
+                    + "(?:[a-z-]+\\s+){0,3}rooms?)\\b");
+    private static final Pattern UNASSIGNED_ROOM_COUNT = Pattern.compile(
+            "(?<![\\p{L}\\d:/-])(\\d{1,2}|" + POSITIVE_NUMBER_WORDS + ")\\s+(?:phong|rooms?)\\b");
 
     private final ThreadLocal<List<String>> apiFetchErrors = ThreadLocal.withInitial(ArrayList::new);
     private final ChatInputPolicy inputPolicy;
@@ -95,13 +106,31 @@ public class ChatBotService {
     private volatile String cachedHotelContext;
     private volatile Instant hotelContextCachedAt;
 
-    @Value("${hotel.check-in-time}")
-    private String publicCheckInTime;
-
-    @Value("${hotel.check-out-time}")
-    private String publicCheckOutTime;
-
     private final ChatbotPublicDataGateway publicDataGateway;
+    private final Clock clock;
+
+    @Autowired
+    public ChatBotService(ChatInputPolicy inputPolicy, ChatIntentClassifier intentClassifier,
+            ChatPrivacyRedactor privacyRedactor, ChatResponsePolicy responsePolicy,
+            ChatSemanticBookingFallback semanticBookingFallback, GeminiChatClient geminiChatClient,
+            ChatbotPublicDataGateway publicDataGateway) {
+        this(inputPolicy, intentClassifier, privacyRedactor, responsePolicy,
+                semanticBookingFallback, geminiChatClient, publicDataGateway, Clock.systemUTC());
+    }
+
+    ChatBotService(ChatInputPolicy inputPolicy, ChatIntentClassifier intentClassifier,
+            ChatPrivacyRedactor privacyRedactor, ChatResponsePolicy responsePolicy,
+            ChatSemanticBookingFallback semanticBookingFallback, GeminiChatClient geminiChatClient,
+            ChatbotPublicDataGateway publicDataGateway, Clock clock) {
+        this.inputPolicy = inputPolicy;
+        this.intentClassifier = intentClassifier;
+        this.privacyRedactor = privacyRedactor;
+        this.responsePolicy = responsePolicy;
+        this.semanticBookingFallback = semanticBookingFallback;
+        this.geminiChatClient = geminiChatClient;
+        this.publicDataGateway = publicDataGateway;
+        this.clock = clock.withZone(HOTEL_ZONE);
+    }
 
     public String ask(String question) {
         return ask(question, "unknown");
@@ -131,7 +160,8 @@ public class ChatBotService {
         String locale = normalizeLocale(request == null ? null : request.getLocale());
         List<ChatTurnRequest> history = request == null || request.getHistory() == null
                 ? List.of()
-                : request.getHistory().stream().skip(Math.max(0, request.getHistory().size() - MAX_HISTORY_TURNS)).toList();
+                : request.getHistory().stream().filter(Objects::nonNull)
+                        .skip(Math.max(0, request.getHistory().size() - MAX_HISTORY_TURNS)).toList();
 
         // Guard cứng trước khi gọi Gemini để giảm chi phí và tránh abuse.
         if (normalizedQuestion.isBlank()) {
@@ -152,7 +182,78 @@ public class ChatBotService {
                 : request == null ? null : request.getBookingContext();
 
         ChatIntent currentIntent = intentClassifier.classify(normalizedQuestion);
-        if (semanticBookingFallback.shouldAttempt(normalizedQuestion, currentIntent)) {
+        String text = normalizeForMatching(normalizedQuestion);
+        boolean continuingBooking = hasBookingState(bookingState)
+                || previousBookingContext != null && !previousBookingContext.isBlank();
+        ChatTopics subject = ChatTopics.subject(text);
+        // After a declined selection only carry over an explicit dated window.
+        // Never reuse the rejected room count or infer a different room.
+        if (!continuingBooking && containsAnyWholePhrase(text, "vay chon", "chon thay", "choose instead")
+                && extractRoomQuantity(text).isPresent() && extractGuestCount(text).isPresent()
+                && extractDateTimes(text).isEmpty() && ChatClockTimes.read(text).times().isEmpty()) {
+            var recent = recentQuestions(history);
+            if (!recent.isEmpty() && intentClassifier.isReservationCreation(recent.get(0))) {
+                var dates = extractDateTimes(recent.get(0));
+                if (dates.size() == 2 && dates.stream().allMatch(d -> d.time() != null)) {
+                    previousBookingContext = "Từ " + dates.get(0).date() + " " + dates.get(0).time()
+                            + " đến " + dates.get(1).date() + " " + dates.get(1).time();
+                    currentIntent = ChatIntent.RESERVATION_CREATE;
+                }
+            }
+        }
+        boolean completeRequest = currentIntent == ChatIntent.RESERVATION_CREATE
+                && isCompleteNewBookingMessage(normalizedQuestion);
+        boolean asksPrice = ChatStayAdvice.isRateQuestion(text);
+        if (currentIntent == ChatIntent.RESERVATION_CREATE && !completeRequest
+                && (asksPrice || ChatStayAdvice.asksAboutTime(text))) {
+            currentIntent = ChatIntent.HOTEL_FAQ;
+        }
+        boolean faq = currentIntent == ChatIntent.HOTEL_FAQ || currentIntent == ChatIntent.OUT_OF_SCOPE;
+        var clockInput = ChatClockTimes.read(text);
+        boolean hypothetical = ChatStayAdvice.asksAboutCost(text) || containsAnyWholePhrase(text,
+                "neu", "gia su", "what if", "tinh goi", "goi nao", "tinh them", "muc phi", "co duoc khong");
+        boolean editing = isDraftTimeEdit(text, continuingBooking) && !hypothetical;
+        boolean bookingDates = continuingBooking && !extractDateTimes(text).isEmpty()
+                && !ChatStayAdvice.asksAboutTime(text) && !hypothetical;
+        var support = guestSupport(text, locale, subject);
+        // Private lookups, disputes and cancellation requests never turn into a new booking.
+        if (support.isPresent() && (!completeRequest || !subject.combinable
+                || support.get().getAction() != null || isTransferProblem(text) || asksForAnotherGuest(text))) {
+            return support.get();
+        }
+        if (currentIntent == ChatIntent.RESERVATION_CANCEL_OR_CHANGE
+                && (!continuingBooking || containsAnyWholePhrase(text, "huy", "cancel", "don cu", "truoc do",
+                        "my booking", "my reservation", "da dat"))) {
+            return openMyBookings(locale,
+                    "Với đơn đã tạo, hãy chọn đúng đơn trong Lịch sử đặt phòng để yêu cầu hủy hoặc thay đổi. "
+                            + "Nếu chỉ muốn dừng bản nháp, hãy nhắn “hủy yêu cầu”. Mình không tự hủy đơn hay hoàn tiền.",
+                    "For an existing booking, select it in My bookings to request a change or cancellation. "
+                            + "To discard just the draft, reply “cancel request”. I cannot cancel or refund an order in chat.");
+        }
+        boolean resume = continuingBooking && containsAnyWholePhrase(text, "giu nguyen", "nhu luc dau", "keep as is")
+                && !asksPrice;
+        boolean timeReply = continuingBooking && (!clockInput.readings().isEmpty() || clockInput.invalid())
+                && !ChatStayAdvice.asksAboutTime(text) && !hypothetical && !ChatStayAdvice.hasPackage(text);
+        if (continuingBooking && !hypothetical && !bookingDates && !editing && clockInput.times().isEmpty()
+                && !clockInput.invalid() && (mentionsCheckinField(text) || mentionsCheckoutField(text))
+                && containsAnyWholePhrase(text, "doi", "sua", "change", "modify")) {
+            return answerOnly(localize(locale, "Bạn muốn đổi sang ngày và giờ nào? Vui lòng ghi giờ cụ thể như 21:30.",
+                    "Which date and time should I use? Please specify a time such as 21:30."));
+        }
+        if (faq && !bookingDates && !resume && !timeReply && !editing) {
+            var info = stayInquiry(text, locale, history, bookingState, subject, asksPrice);
+            if (info.isPresent()) return answerOnly(info.get());
+        }
+        if (continuingBooking && text.matches("(xac nhan|dong y|confirm|yes|ok|okay)[.!]?")) {
+            return answerOnly(localize(locale,
+                    "Vui lòng kiểm tra lại bản nháp trước khi tiếp tục. Nhắn “giữ nguyên” để kiểm tra lại phòng trống hoặc ghi rõ thông tin cần đổi.",
+                    "Review the draft before continuing. Reply “keep as is” to recheck availability or specify a change."));
+        }
+        // Structured fields take precedence over generic words in a question.
+        boolean draftReply = continuingBooking && faq && !hypothetical
+                && (editing || resume || timeReply || ChatClockTimes.extensionHours(text) > 0
+                    || isBookingContinuationQuestion(normalizedQuestion, bookingState));
+        if (!draftReply && !asksPrice && semanticBookingFallback.shouldAttempt(normalizedQuestion, currentIntent)) {
             Optional<ChatSemanticBookingFallback.Result> semanticResult = semanticBookingFallback.extract(
                     normalizedQuestion,
                     history,
@@ -167,13 +268,11 @@ public class ChatBotService {
                 currentIntent = ChatIntent.RESERVATION_CREATE;
             }
         }
-        if (currentIntent == ChatIntent.RESERVATION_CREATE
+        if (completeRequest || currentIntent == ChatIntent.RESERVATION_CREATE
                 && isCompleteNewBookingMessage(normalizedQuestion)) {
             bookingState = null;
             previousBookingContext = null;
         }
-        boolean continuingBooking = hasBookingState(bookingState)
-                || previousBookingContext != null && !previousBookingContext.isBlank();
         if (currentIntent == ChatIntent.GREETING) {
             return answerOnly(localize(locale,
                     "Xin chào! Tôi có thể hỗ trợ bạn về phòng, giá, tiện nghi và thông tin đặt phòng của khách sạn.",
@@ -182,37 +281,39 @@ public class ChatBotService {
 
         if (currentIntent == ChatIntent.PRIVATE_BOOKING_LOOKUP) {
             return openMyBookings(locale,
-                    "Chatbot public không đọc hoặc hiển thị dữ liệu đơn riêng tư. Hãy mở Lịch sử đặt phòng để tra cứu an toàn sau khi đăng nhập.",
-                    "The public chatbot cannot read or reveal private booking data. Open My bookings to look it up securely after signing in.");
-        }
-
-        if (currentIntent == ChatIntent.RESERVATION_CANCEL_OR_CHANGE && !continuingBooking) {
-            return openMyBookings(locale,
-                    "Để hủy hoặc thay đổi đơn, hãy mở Lịch sử đặt phòng và chọn đúng đơn. Chatbot sẽ không tự hủy đơn hay hoàn tiền.",
-                    "To cancel or change a booking, open My bookings and select the correct booking. The chatbot never cancels or refunds it directly.");
+                    "Bạn chọn “Mở lịch sử đặt phòng” bên dưới để xem các đơn của mình. Nếu chưa đăng nhập, bạn có thể đăng nhập ở trang đó. Trợ lý không đọc thông tin riêng trong đơn.",
+                    "Select “Open My bookings” below to see your bookings. If you’re signed out, you can sign in on that page. The assistant cannot read your private booking details.");
         }
 
         String bookingQuestion = mergeBookingContext(
                 previousBookingContext,
                 normalizedQuestion
         );
-        boolean reservationCreation = currentIntent == ChatIntent.RESERVATION_CREATE
+        boolean handlesStayInquiry = currentIntent == ChatIntent.RESERVATION_CREATE
                 || currentIntent == ChatIntent.RESERVATION_CANCEL_OR_CHANGE
                 || currentIntent == ChatIntent.AVAILABILITY
-                || continuingBooking && isBookingContinuationQuestion(normalizedQuestion, bookingState);
+                || draftReply;
 
         // Tool-aware path: câu hỏi availability có ngày/giờ sẽ gọi GET API thật thay vì để LLM đoán.
-        if (reservationCreation) {
+        if (handlesStayInquiry) {
+            ChatIntent inquiryIntent = currentIntent;
+            if (currentIntent != ChatIntent.RESERVATION_CREATE && currentIntent != ChatIntent.AVAILABILITY
+                    && previousBookingContext != null
+                    && intentClassifier.classify(previousBookingContext) == ChatIntent.AVAILABILITY) {
+                inquiryIntent = ChatIntent.AVAILABILITY;
+            }
             Optional<ChatResponse> availabilityAnswer = answerAvailabilityQuestion(
                     normalizedQuestion,
                     bookingQuestion,
                     bookingState,
                     clientKey,
                     locale,
-                    currentIntent == ChatIntent.RESERVATION_CREATE
+                    inquiryIntent
             );
             if (availabilityAnswer.isPresent()) {
-                return availabilityAnswer.get();
+                ChatResponse result = availabilityAnswer.get();
+                support.ifPresent(detail -> result.setAnswer(detail.getAnswer() + "\n" + result.getAnswer()));
+                return result;
             }
         }
 
@@ -296,6 +397,294 @@ public class ChatBotService {
         ));
     }
 
+    private boolean asksForAnotherGuest(String text) {
+        return containsAnyWholePhrase(text, "khach khac", "nguoi khac", "another guest", "someone else")
+                && containsAnyWholePhrase(text, "xem", "kiem tra", "tra cuu", "thong tin", "lich su",
+                        "see", "view", "look up", "show", "details");
+    }
+
+    private boolean isTransferProblem(String text) {
+        return containsAnyWholePhrase(text, "chuyen khoan", "chuyen tien", "chuyen lai", "da chuyen",
+                "chuyen thieu", "chuyen trung", "tru tien", "transfer", "paid", "thanh toan trung");
+    }
+
+    private Optional<ChatResponse> guestSupport(String text, String locale, ChatTopics subject) {
+        if (asksForAnotherGuest(text) || subject == ChatTopics.PRIVATE && !text.contains("don khac cua toi")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Mình không thể cung cấp thông tin đặt phòng của khách khác hoặc danh sách khách đang ở. Bạn chỉ có thể xem đơn của mình trong Lịch sử đặt phòng.",
+                    "I cannot share other guests' bookings or the guest list. You can view your own reservations in My bookings.")));
+        }
+        if (subject == ChatTopics.ABANDON) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Mình sẽ dừng yêu cầu đặt phòng này. Đơn đã tạo chỉ có thể yêu cầu hủy trong Lịch sử đặt phòng.",
+                    "I will stop this inquiry. For an existing booking, request cancellation in My bookings.")));
+        }
+        if (subject == ChatTopics.TRANSFER) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Nếu đã chuyển tiền, hãy giữ chứng từ và không chuyển thêm. Kiểm tra trạng thái đơn rồi liên hệ lễ tân để đối soát số tiền, nội dung và thời điểm chuyển. Khoản dư hoặc khoản cần hoàn phải được xác minh. Nếu QR đã hết hạn, không dùng lại mã đó.",
+                    "If you already paid, keep the receipt and do not transfer again. Check the booking and ask reception to reconcile the amount, reference and time, including any overpayment or refund due. Do not reuse an expired QR.")));
+        }
+        if ((containsAnyWholePhrase(text, "chia", "tach", "lam 2 lan", "lam hai lan", "split", "installments")
+                || containsAnyWholePhrase(text, "hai lan", "2 lan") && containsAnyWholePhrase(text, "co cho", "co the", "duoc khong")
+                        && !containsAnyWholePhrase(text, "da chuyen", "da thanh toan"))
+                && containsAnyWholePhrase(text, "chuyen", "coc", "thanh toan", "pay", "payment", "deposit")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Hãy chuyển đúng số tiền trên QR trong một lần. Các khoản chuyển thiếu không tự cộng dồn. Nếu đã chuyển, không chuyển thêm và hãy liên hệ lễ tân để đối soát.",
+                    "Pay the exact QR amount in a single transfer. Partial transfers are not combined. If you already paid, do not send more and ask reception to reconcile.")));
+        }
+        if (containsAnyWholePhrase(text, "chuyen khoan", "chuyen tien", "chuyen lai", "da chuyen", "qr",
+                "thanh toan", "tien coc", "chuyen thieu", "chuyen trung", "transfer", "payment", "paid", "deposit")) {
+            boolean duplicate = containsAnyWholePhrase(text, "hai lan", "2 lan", "chuyen trung", "trung lap",
+                    "thanh toan trung", "chuyen khoan trung", "trung giao dich", "twice", "duplicate");
+            boolean shortfall = !text.contains("toi thieu") && containsAnyWholePhrase(text,
+                    "chuyen thieu", "khoan thieu", "thieu tien", "toan thieu", "coc thieu", "thieu so tien",
+                    "khong du tien", "underpaid", "short payment", "not enough");
+            boolean unconfirmed = containsAnyWholePhrase(text, "chuyen lai", "tru tien", "chua bao", "chua nhan",
+                    "chua thay", "chua cap nhat", "chua ghi nhan", "chua thanh cong", "chua xac nhan",
+                    "khong thay", "khong thanh cong", "pending", "not received", "again", "not confirmed");
+            if (duplicate || shortfall || unconfirmed) {
+                String summary = duplicate
+                        ? localize(locale, "Nếu đã chuyển hai lần, hãy giữ chứng từ của cả hai giao dịch. Khoản trùng cần được xác minh trước khi xét hoàn tiền.",
+                                "If you paid twice, keep both transfer receipts.")
+                        : shortfall
+                        ? localize(locale, "Nếu chuyển thiếu, hãy giữ chứng từ. Khoản thiếu không tự cộng dồn để xác nhận đơn.",
+                                "For a short payment, keep the receipt. Separate payments do not automatically combine to confirm a booking.")
+                        : localize(locale, "Nếu chưa rõ kết quả, hãy giữ chứng từ chuyển khoản.",
+                                "If the payment status is unclear, keep your receipt.");
+                return Optional.of(answerOnly(summary + localize(locale,
+                        " Không chuyển thêm. Hãy kiểm tra trạng thái trên đơn và liên hệ lễ tân để đối soát. Không gửi mã OTP hoặc mật khẩu.",
+                        " Do not transfer again. Check your booking status and contact reception to reconcile the payment. Never share passwords or one-time codes.")));
+            }
+        }
+
+        if (subject == ChatTopics.HOLD) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Tạo đơn trực tuyến chưa giữ phòng. Khi tạo QR thanh toán cọc hoặc trả trước, hệ thống mới tạm giữ theo hạng và số lượng. Xem hạn giữ trên mã QR. Sau thanh toán, đơn còn chờ nhân viên xác nhận.",
+                    "Creating a booking alone does not hold rooms. The temporary hold starts when you generate the deposit or prepayment QR. Check its expiry. Staff confirmation follows payment.")));
+        }
+        if (subject == ChatTopics.CONFIRMATION) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Ngay cả khi đã thanh toán 100%, đơn vẫn chờ nhân viên xác nhận. Kiểm tra trạng thái đơn, hộp thư và thư rác. Nếu chưa rõ kết quả, giữ chứng từ, không chuyển thêm và liên hệ lễ tân để đối soát.",
+                    "Even a fully paid booking awaits staff confirmation. Check the booking status and your inbox and spam. If unclear, keep your receipt, do not pay again and contact reception.")));
+        }
+        if (containsAnyWholePhrase(text, "tien mat", "pay cash", "pay in cash")
+                && containsAnyWholePhrase(text, "duoc khong", "co duoc", "chap nhan", "can i", "can we")) {
+            return Optional.of(answerOnly(cashPaymentAnswer(locale)));
+        }
+
+        if (subject == ChatTopics.CANCELLATION) {
+            return Optional.of(openMyBookings(locale,
+                    "Nếu đến muộn, hãy báo lễ tân trước giờ nhận để kiểm tra việc giữ phòng. Với đơn chờ xác nhận hoặc đã xác nhận, bạn có thể gửi yêu cầu hủy trong Lịch sử đặt phòng. Khách sạn cần duyệt yêu cầu. Khoản được hoàn tùy trạng thái đơn và số tiền đã ghi nhận. Mình không tự hủy đơn hay hoàn tiền.",
+                    "For a late arrival, contact reception ahead of check-in. For pending confirmation or confirmed bookings, request cancellation in My bookings. The hotel reviews the request. Refunds depend on booking status and payments received."));
+        }
+        if (subject == ChatTopics.DEPOSIT) {
+            return Optional.of(answerOnly(localize(locale, answerOperationalPolicyQuestion("dat coc").orElseThrow(),
+                    "When you book online, you can pay a 50% deposit or pay 100% upfront. Once payment is recorded, your booking awaits confirmation by hotel staff.")));
+        }
+        if (subject == ChatTopics.PARKING || subject == ChatTopics.WIFI) {
+            var answer = "en".equals(locale)
+                    ? answerEnglishPublicFaqQuestion(text)
+                    : answerFacilityQuestion(text.replace("wi-fi", "wifi"), loadFacilities());
+            String details = answer.orElseGet(() -> localize(locale,
+                    "Bạn vui lòng hỏi lễ tân để xác nhận " + (subject == ChatTopics.PARKING ? "chỗ để xe." : "WiFi."),
+                    "Please ask reception to confirm facility availability."));
+            if (containsAnyWholePhrase(text, "mat khau", "password")) {
+                details += localize(locale, " Hãy hỏi lễ tân để nhận mật khẩu WiFi.", " Ask reception for the WiFi password.");
+            }
+            return Optional.of(answerOnly(details));
+        }
+        if (subject == ChatTopics.BREAKFAST) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Chưa có thông tin xác nhận bữa sáng đã bao gồm trong giá phòng. Hãy kiểm tra điều kiện gói hoặc hỏi lễ tân trước khi đặt.",
+                    "I cannot confirm that breakfast is included in the room rate. Check the rate conditions or ask reception before booking.")));
+        }
+        if (containsAnyWholePhrase(text, "xe buyt", "bus schedule", "bus timetable")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Mình chưa có lịch xe buýt được xác nhận. Bạn hãy kiểm tra với đơn vị vận tải hoặc hỏi lễ tân về tuyến cần đi.",
+                    "I have no verified bus timetable. Please check with the operator or ask reception for route information.")));
+        }
+        if (containsAnyWholePhrase(text, "du giuong", "bao nhieu giuong", "enough beds", "how many beds")) {
+            var count = extractGuestCount(text);
+            String group = count.isPresent()
+                    ? localize(locale, " cho " + count.get() + " khách", " for " + count.get() + " guests") : "";
+            return Optional.of(answerOnly(localize(locale,
+                    "Để kiểm tra số giường" + group + ", bạn muốn ở hạng phòng nào? Sức chứa khác số giường. Hãy xác nhận cách kê giường với lễ tân.",
+                    "Which room type do you need" + group + "? Capacity does not specify the number of beds. Confirm bedding with reception.")));
+        }
+        if (subject == ChatTopics.SMOKING || subject == ChatTopics.LONG_STAY) {
+            return Optional.of(answerOnly(subject == ChatTopics.SMOKING
+                    ? localize(locale, "Hãy báo lễ tân về nhu cầu phòng không hút thuốc để kiểm tra khi xếp phòng. Chatbot không đảm bảo trước phòng cụ thể.",
+                            "Ask reception to check your non-smoking room request before assignment. Specific rooms cannot be guaranteed here.")
+                    : localize(locale, "Mình chưa có giá thuê theo tháng được xác nhận. Bạn vui lòng hỏi lễ tân về thời gian ở và báo giá dài hạn.",
+                            "I do not have verified monthly rates. Ask reception about long stays and pricing.")));
+        }
+        if (text.matches(".*\\b(?:phong|room)\\s*#?\\d{3,4}\\b(?![/-]).*")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Bạn có thể đặt theo hạng phòng và số lượng. Lễ tân xếp số phòng cụ thể khi nhận phòng. Bạn muốn đặt hạng nào và trong khoảng thời gian nào?",
+                    "Book a room type and quantity. Reception assigns room numbers at check-in. Which type and dates do you need?")));
+        }
+        if (containsAnyWholePhrase(text, "de quen", "that lac", "mat do", "lost property", "left behind", "lost and found")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Bạn hãy liên hệ lễ tân, mô tả món đồ để quên và thời gian lưu trú để khách sạn kiểm tra giúp bạn.",
+                    "Contact reception with a description of the missing item and your stay dates so staff can check.")));
+        }
+        if (containsAnyWholePhrase(text, "vat nuoi", "thu cung", "pet", "pets")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Mình chưa có thông tin xác nhận về việc mang thú cưng. Bạn vui lòng hỏi lễ tân trước khi đặt phòng.",
+                    "Please ask reception before booking. I do not have a confirmed pet policy.")));
+        }
+        if (containsAnyWholePhrase(text, "vat", "hoa don", "invoice")) {
+            if (containsAnyWholePhrase(text, "don cua toi", "my booking", "my reservation")) {
+                return Optional.of(openMyBookings(locale,
+                        "Mở Lịch sử đặt phòng để xem đơn của bạn. Liên hệ lễ tân hoặc kế toán để xác nhận việc nhận hóa đơn điện tử.",
+                        "Open My bookings to review your booking. Contact reception or accounting about your invoice."));
+            }
+            return Optional.of(answerOnly(localize(locale,
+                    "Bạn vui lòng liên hệ lễ tân hoặc kế toán để xác nhận việc xuất hóa đơn VAT trước khi thanh toán.",
+                    "Please ask reception or accounting to confirm VAT invoice arrangements before payment.")));
+        }
+        if (containsAnyWholePhrase(text, "giay to", "ho chieu", "can cuoc", "cccd", "cmnd", "khach nuoc ngoai",
+                "passport", "identification", "id card", "documents")) {
+            String documents = localize(locale,
+                    "Khi nhận phòng, người lưu trú nên mang giấy tờ tùy thân hợp lệ như căn cước hoặc hộ chiếu. Nếu đặt hộ, hãy xác nhận tên người ở và giấy tờ cần mang với lễ tân.",
+                    "Bring valid identification such as an ID card or passport. Ask reception about specific requirements.");
+            if (ChatStayAdvice.asksAboutTime(text) && ChatTopics.TIMING.matches(text)
+                    || ChatStayAdvice.isRateQuestion(text) && ChatClockTimes.read(text).times().size() == 2) {
+                documents += "\n" + stayInquiry(text, locale, List.of(), null, ChatTopics.TIMING,
+                        ChatStayAdvice.isRateQuestion(text)).orElse("");
+            }
+            return Optional.of(answerOnly(documents));
+        }
+        if (containsAnyWholePhrase(text, "tre em", "tre nho", "em be", "child", "children", "kids")
+                && containsAnyWholePhrase(text, "phu thu", "them tien", "tinh phi", "surcharge", "extra charge")) {
+            return Optional.of(answerOnly(localize(locale,
+                    "Phụ thu trẻ em phụ thuộc vào số khách và hạng phòng. Hãy nhập đúng số người lớn và trẻ em để xem báo giá. "
+                            + "Nếu cần xác nhận chính sách theo độ tuổi, bạn vui lòng hỏi lễ tân.",
+                    "Enter all adults and children to see the quote for your room. Contact reception to confirm any age-specific policies.")));
+        }
+        return Optional.empty();
+    }
+
+    private List<StayRate> mentionedRates(String text, List<StayRate> rates) {
+        return rates.stream().filter(item -> {
+            Set<String> aliases = new HashSet<>();
+            addRoomAlias(aliases, item.name());
+            addRoomAlias(aliases, item.englishName());
+            addRoomAlias(aliases, item.rate().roomTypeCode());
+            return aliases.stream().anyMatch(alias -> containsWholePhrase(text, alias));
+        }).toList();
+    }
+
+    private List<String> recentQuestions(List<ChatTurnRequest> history) {
+        List<String> questions = new ArrayList<>();
+        for (int i = history.size() - 1; i >= 0 && questions.size() < 2; i--) {
+            ChatTurnRequest turn = history.get(i);
+            if ("user".equals(turn.getRole())) questions.add(normalizeForMatching(turn.getContent()));
+        }
+        return questions;
+    }
+
+    private Optional<String> stayInquiry(String text, String locale, List<ChatTurnRequest> history,
+                                         ChatBookingStateRequest draft, ChatTopics subject, boolean asksPrice) {
+        var parsed = ChatClockTimes.read(text);
+        var times = parsed.times();
+        if (subject == ChatTopics.OCCUPANCY && times.size() < 2 && !asksPrice) {
+            return "en".equals(locale) ? answerEnglishPublicFaqQuestion(text) : answerPublicFaqQuestion(text);
+        }
+        var previous = recentQuestions(history);
+        String last = previous.isEmpty() ? "" : previous.get(0);
+        boolean followsTime = !times.isEmpty() && (ChatStayAdvice.isPolicyQuestion(last)
+                || ChatTopics.TIMING.matches(last) || ChatStayAdvice.isRateQuestion(last));
+        boolean policy = ChatStayAdvice.isPolicyQuestion(text) || followsTime
+                || subject == ChatTopics.TIMING && (mentionsCheckinField(text) || mentionsCheckoutField(text)
+                    || containsAnyWholePhrase(text, "nhan", "tra", "luu tru", "phong", "goi nao", "hotel", "stay"));
+        int extension = ChatClockTimes.extensionHours(text);
+        boolean estimate = ChatStayAdvice.asksAboutCost(text)
+                && (!times.isEmpty() || parsed.invalid() || extension > 0)
+                || subject == ChatTopics.OCCUPANCY && times.size() == 2;
+        if (!policy && !estimate) return Optional.empty();
+        if (parsed.invalid() || hasInvalidCalendarDate(text)) {
+            return Optional.of(localize(locale, "Ngày hoặc giờ không hợp lệ. Hãy nhập lại theo dạng 20:30 và 09:30.",
+                    "Invalid date or time. Please enter valid times, for example 20:30 and 09:30."));
+        }
+        // Without a stay window use the published tariff, not an invented check-in.
+        if (times.isEmpty() && extension == 0 && asksPrice && !ChatStayAdvice.asksAboutTime(text)) {
+            if (containsAnyWholePhrase(text, "qua dem", "overnight")
+                    && containsAnyWholePhrase(text, "qua ngay", "ngay dem", "daily")) {
+                var catalog = loadRoomTypes();
+                var named = mentionedRoomTypesInOrder(text, catalog);
+                List<String> prices = (named.isEmpty() ? catalog : named).stream()
+                        .filter(rt -> rt.getOvernightPrice() != null && rt.getDailyPrice() != null)
+                        .map(rt -> roomTypeDisplayName(rt, locale) + " · " + localize(locale, "qua đêm ", "overnight ")
+                                + formatVnd(rt.getOvernightPrice()) + localize(locale, ", ngày đêm ", ", daily ")
+                                + formatVnd(rt.getDailyPrice()) + localize(locale, ", chênh ", ", difference ")
+                                + formatVnd(rt.getDailyPrice().subtract(rt.getOvernightPrice()).abs()))
+                        .toList();
+                if (!prices.isEmpty()) {
+                    return Optional.of(String.join("\n", prices) + localize(locale,
+                            "\nĐây là giá cơ bản mỗi phòng. Bạn chọn hạng nào và dự kiến nhận, trả lúc nào?",
+                            "\nThese are base rates per room. Which room type and stay times do you prefer?"));
+                }
+            }
+            return Optional.empty();
+        }
+        var dates = extractDateTimes(text).stream().map(DateTimeMatch::date).toList();
+        if (parsed.reversed()) {
+            times = List.of(times.get(1), times.get(0));
+            if (dates.size() == 2) dates = List.of(dates.get(1), dates.get(0));
+        }
+        String context = text;
+        if (followsTime && !ChatStayAdvice.hasPackage(text)) {
+            context = ChatStayAdvice.withPackage(text, last);
+            if (context.equals(text) && previous.size() > 1 && ChatTopics.TIMING.matches(last)) {
+                context = ChatStayAdvice.withPackage(text, previous.get(1));
+            }
+        }
+        List<StayRate> rates = loadPublicData(publicDataGateway::getStayRates, "stay rates");
+        var matching = mentionedRates(text, rates);
+        if (followsTime && matching.isEmpty()) {
+            var prior = mentionedRates(last, rates);
+            if (prior.size() == 1) matching = prior;
+        }
+        int rooms = extractRoomQuantity(text).orElse(1);
+        int guests = extractGuestCount(text).orElse(rooms);
+        boolean previewDraft = draft != null && draft.getCheckIn() != null && draft.getCheckOut() != null
+                && draft.getRoomTypes() != null && draft.getRoomTypes().size() == 1 && dates.isEmpty()
+                && ChatStayAdvice.asksAboutCost(text)
+                && (parsed.departureOnly() || times.isEmpty() && extension > 0);
+        if (previewDraft) {
+            var item = draft.getRoomTypes().get(0);
+            var room = loadRoomTypes().stream().filter(rt -> Objects.equals(rt.getId(), item.getRoomTypeId())).findFirst();
+            if (room.isPresent() && matching.isEmpty()) {
+                matching = mentionedRates(normalizeForMatching(room.get().getTypeName()), rates);
+            }
+            rooms = extractRoomQuantity(text).orElse(Optional.ofNullable(item.getQuantity()).orElse(1));
+            guests = extractGuestCount(text).orElse(Optional.ofNullable(draft.getAdults()).orElse(0)
+                    + Optional.ofNullable(draft.getChildren()).orElse(0));
+            LocalDate checkOutDay = ChatClockTimes.saysSameDay(text)
+                    ? draft.getCheckIn().toLocalDate() : draft.getCheckOut().toLocalDate();
+            var end = times.isEmpty() ? draft.getCheckOut().plusHours(extension) : checkOutDay.atTime(times.get(0));
+            dates = List.of(draft.getCheckIn().toLocalDate(), end.toLocalDate());
+            times = List.of(draft.getCheckIn().toLocalTime(), end.toLocalTime());
+        } else if (parsed.departureOnly() && followsTime && !ChatClockTimes.read(last).departureOnly()
+                && ChatClockTimes.read(last).times().size() == 1
+                && containsAnyWholePhrase(last, "nhan", "check in", "check-in", "arrive", "den luc")) {
+            times = List.of(ChatClockTimes.read(last).times().get(0), times.get(0));
+        }
+        if (rooms <= 0 || guests <= 0 || rooms > 99 || guests > 999) {
+            return Optional.of(localize(locale, "Bạn kiểm tra lại số phòng và số khách nhé.",
+                    "Please check the room and guest counts."));
+        }
+        String explanation = new ChatStayAdvice(locale, LocalDate.now(clock)).explain(context,
+                matching.isEmpty() ? rates : matching, times, dates, !matching.isEmpty(), rooms, guests,
+                previewDraft && extension > 0 ? draft.getCheckOut() : null);
+        if (previewDraft) {
+            explanation += localize(locale, " Đây là ước tính. Giờ trong bản nháp vẫn giữ nguyên.",
+                    " This is an estimate. Your draft times are unchanged.");
+        }
+        return Optional.of(explanation);
+    }
+
     private ChatResponse answerOnly(String answer) {
         return ChatResponse.builder()
                 .answer(answer)
@@ -358,6 +747,14 @@ public class ChatBotService {
         );
     }
 
+    private boolean isDraftTimeEdit(String text, boolean hasDraft) {
+        if (!hasDraft || !(mentionsCheckinField(text) || mentionsCheckoutField(text))) return false;
+        var clockTimes = ChatClockTimes.read(text);
+        return containsAnyWholePhrase(text, "doi", "sua", "chinh", "thay", "change", "modify", "replace",
+                "muon tra", "muon nhan", "tra luc", "nhan luc", "tra phong luc", "nhan phong luc", "leave at")
+                && (clockTimes.invalid() || !clockTimes.readings().isEmpty() || !extractDateTimes(text).isEmpty());
+    }
+
     private boolean isBookingContinuationQuestion(
             String question,
             ChatBookingStateRequest state
@@ -367,6 +764,10 @@ public class ChatBotService {
                 || extractRoomQuantity(normalized).isPresent()
                 || extractGuestBreakdown(normalized).hasAnyValue()) {
             return true;
+        }
+        if (asksConversationalRoomDetails(normalized)
+                || containsAnyWholePhrase(normalized, "may gio", "what time", "check-in and check-out times")) {
+            return false;
         }
         if (containsAnyWholePhrase(
                 normalized,
@@ -394,7 +795,8 @@ public class ChatBotService {
 
     private boolean isCompleteNewBookingMessage(String question) {
         String normalized = normalizeForMatching(question);
-        return extractDateTimes(normalized).size() >= 2
+        int dates = extractDateTimes(normalized).size();
+        return (dates >= 2 || dates == 1 && ChatClockTimes.read(normalized).times().size() == 2)
                 && extractRoomQuantity(normalized).isPresent()
                 && extractGuestBreakdown(normalized).hasAnyValue();
     }
@@ -421,7 +823,9 @@ public class ChatBotService {
     private String resolveContextualQuestion(String currentQuestion, List<ChatTurnRequest> history) {
         String normalized = normalizeForMatching(currentQuestion);
         Integer ordinalReference = requestedRoomOrdinal(normalized);
-        boolean previousRoomReference = containsPreviousRoomReference(normalized);
+        boolean rateFollowUp = ChatStayAdvice.isRateQuestion(normalized)
+                && !looksLikeRoomTypeQuestion(normalized) && ChatStayAdvice.isPolicyQuestion(normalized);
+        boolean previousRoomReference = containsPreviousRoomReference(normalized) || rateFollowUp;
         if ((ordinalReference == null && !previousRoomReference) || history == null || history.isEmpty()) {
             return currentQuestion;
         }
@@ -622,14 +1026,8 @@ public class ChatBotService {
 
     private Optional<String> answerEnglishPublicFaqQuestion(String question) {
         String normalized = normalizeForMatching(question);
-        if (normalized.contains("check in") || normalized.contains("check-in")
-                || normalized.contains("check out") || normalized.contains("check-out")) {
-            return Optional.of("Published check-in time is " + publicCheckInTime
-                    + " and check-out time is " + publicCheckOutTime
-                    + ". Contact reception to confirm early check-in or late check-out availability and charges.");
-        }
         if (normalized.contains("deposit")) {
-            return Optional.of("The current booking flow requires at least a 50% deposit to confirm a booking. You can also choose full payment on the booking page.");
+            return Optional.of("When you book online, you can pay a 50% deposit or pay 100% upfront. Once payment is recorded, your booking awaits confirmation by hotel staff.");
         }
         if (normalized.contains("payment") || normalized.contains("cash")
                 || normalized.contains("bank transfer") || normalized.contains("sepay")
@@ -706,7 +1104,7 @@ public class ChatBotService {
                         .map(facility -> "- " + facilityDisplayName(facility, "en") + ": "
                                 + Optional.ofNullable(facility.getDescriptionEn())
                                 .filter(value -> !value.isBlank())
-                                .orElse(Optional.ofNullable(facility.getDescription()).orElse("available")))
+                                .orElse("available. Please confirm fees and details with reception"))
                         .reduce((left, right) -> left + "\n" + right)
                         .orElse(""));
             }
@@ -749,6 +1147,7 @@ public class ChatBotService {
                 || normalized.contains("spa")
                 || normalized.contains("wifi")
                 || normalized.contains("bua sang")
+                || containsAnyWholePhrase(normalized, "dau xe", "do xe", "gui xe", "parking")
                 || normalized.contains("breakfast")
                 || normalized.contains("nha hang")
                 || normalized.contains("restaurant")
@@ -757,18 +1156,10 @@ public class ChatBotService {
     }
 
     private Optional<String> answerOperationalPolicyQuestion(String normalized) {
-        if (normalized.contains("check in") || normalized.contains("nhan phong")
-                || normalized.contains("check out") || normalized.contains("tra phong")) {
-            return Optional.of("Giờ nhận phòng tham khảo là "
-                    + publicCheckInTime
-                    + " và giờ trả phòng tham khảo là "
-                    + publicCheckOutTime
-                    + ". Nếu bạn muốn nhận phòng sớm hoặc trả phòng muộn, vui lòng liên hệ lễ tân để kiểm tra khả năng hỗ trợ và phụ phí.");
-        }
-
         if (normalized.contains("dat coc") || normalized.contains("can coc")
+                || containsAnyWholePhrase(normalized, "tien coc", "muc coc")
                 || normalized.contains("deposit")) {
-            return Optional.of("Theo cấu hình hiện tại, đặt phòng cần thanh toán/đặt cọc tối thiểu 50% giá trị đặt phòng để xác nhận.");
+            return Optional.of("Khi đặt phòng trực tuyến, bạn có thể đặt cọc 50% giá trị đơn hoặc thanh toán trước 100%. Sau khi hệ thống ghi nhận khoản tiền, đơn sẽ chờ nhân viên khách sạn xác nhận.");
         }
 
         if (normalized.contains("huy phong") || normalized.contains("hoan tien")) {
@@ -781,24 +1172,7 @@ public class ChatBotService {
 
         if (normalized.contains("ma dat phong") || normalized.contains("kiem tra thong tin")
                 || normalized.contains("mat ma") || normalized.contains("da dat phong")) {
-            return Optional.of("Để kiểm tra thông tin đặt phòng, bạn vui lòng đăng nhập tài khoản và xem mục đặt phòng của tôi, hoặc liên hệ lễ tân kèm thông tin xác minh. Chatbot public không tra cứu mã đặt phòng hay thông tin cá nhân.");
-        }
-
-        if (normalized.contains("vat") || normalized.contains("hoa don")) {
-            return Optional.of("Hiện hệ thống chatbot chưa có dữ liệu public xác nhận chính sách xuất hóa đơn VAT. Bạn vui lòng liên hệ lễ tân/kế toán khách sạn để được xác nhận trước khi thanh toán.");
-        }
-
-        if (normalized.contains("vat nuoi") || normalized.contains("thu cung")) {
-            return Optional.of("Hiện hệ thống chưa có dữ liệu public về chính sách thú cưng. Bạn vui lòng liên hệ lễ tân để xác nhận trước khi đặt phòng.");
-        }
-
-        if (normalized.contains("tre em")) {
-            return Optional.of("Hiện hệ thống chưa có dữ liệu public về phụ phí trẻ em. Bạn vui lòng nhập đúng số khách khi đặt phòng hoặc liên hệ lễ tân để được xác nhận.");
-        }
-
-        if (normalized.contains("giay to") || normalized.contains("ho chieu") || normalized.contains("can cuoc")
-                || normalized.contains("khach nuoc ngoai")) {
-            return Optional.of("Khi nhận phòng, khách thường cần giấy tờ tùy thân hợp lệ. Khách nước ngoài nên chuẩn bị hộ chiếu/giấy tờ nhập cảnh theo quy định; vui lòng liên hệ lễ tân nếu cần xác nhận chi tiết.");
+            return Optional.of("Để kiểm tra thông tin đặt phòng, bạn vui lòng đăng nhập tài khoản và xem mục đặt phòng của tôi, hoặc liên hệ lễ tân kèm thông tin xác minh. Mình không tra cứu mã đặt phòng hay thông tin cá nhân.");
         }
 
         return Optional.empty();
@@ -811,7 +1185,8 @@ public class ChatBotService {
     ) {
         Optional<RoomTypeResponse> requestedRoomType = findMentionedRoomType(normalized, roomTypes);
 
-        if (requestedRoomType.isPresent() && asksConversationalRoomDetails(normalized)) {
+        if (requestedRoomType.isPresent() && (asksConversationalRoomDetails(normalized)
+                || normalized.contains("co phong") && extractGuestCount(question).isPresent())) {
             return Optional.of(formatConversationalRoomAnswer(
                     question,
                     normalized,
@@ -823,7 +1198,7 @@ public class ChatBotService {
         if (requestedRoomType.isPresent()
                 && (normalized.contains("chi tiet") || normalized.contains("thong tin")
                 || normalized.contains("mo ta") || normalized.contains("gioi thieu")
-                || normalized.contains("hinh anh") || normalized.contains("anh")
+                || containsAnyWholePhrase(normalized, "hinh anh", "anh")
                 || normalized.contains("review") || normalized.contains("danh gia"))) {
             return Optional.of(formatRoomTypeDetail(requestedRoomType.get()));
         }
@@ -856,13 +1231,37 @@ public class ChatBotService {
                             + Optional.ofNullable(rt.getDescription()).orElse(""));
         }
 
-        if ((normalized.contains("gia") || normalized.contains("bao nhieu")) && requestedRoomType.isPresent()) {
+        if ((ChatStayAdvice.isRateQuestion(normalized) || normalized.contains("bao nhieu")) && requestedRoomType.isPresent()) {
             RoomTypeResponse rt = requestedRoomType.get();
-            return Optional.of("Giá tham khảo của "
-                    + roomTypeDisplayName(rt, "vi")
-                    + ": "
-                    + formatRoomRateSummary(rt)
-                    + ". Giá chính xác được tính theo thời gian nhận/trả phòng bạn chọn.");
+            String price = formatRoomRateSummary(rt);
+            String next = "Bạn cho mình giờ đến và đi để kiểm tra gói phù hợp nhé.";
+            if (normalized.contains("qua dem") && rt.getOvernightPrice() != null) {
+                price = "qua đêm " + formatVnd(rt.getOvernightPrice());
+            } else if (containsAnyWholePhrase(normalized, "qua ngay", "ngay dem", "24h") && rt.getDailyPrice() != null) {
+                price = "ngày đêm " + formatVnd(rt.getDailyPrice());
+            } else if (normalized.contains("gio") && rt.getFirstBlockMinutes() != null && rt.getFirstBlockPrice() != null) {
+                price = hourlyRate(rt, "vi");
+                if (rt.getExtraUnitPrice() != null && rt.getExtraUnitMinutes() != null) {
+                    price += ", sau đó " + formatVnd(rt.getExtraUnitPrice()) + "/" + rt.getExtraUnitMinutes() + " phút";
+                }
+                next = "Bạn đến lúc nào? Giá có thể thay đổi nếu rơi vào khung qua đêm hoặc ở thêm giờ.";
+            }
+            int rooms = extractRoomQuantity(question).orElse(1);
+            var guests = extractGuestCount(question);
+            if (guests.isPresent()) {
+                int count = guests.get();
+                int extra = count - rooms * suitableGuestCount(rt);
+                price += " mỗi phòng. Với " + rooms + " phòng và " + count + " khách";
+                if (rt.getMaxGuests() != null && count > rooms * rt.getMaxGuests()) {
+                    price += ", số khách vượt sức chứa tối đa";
+                } else if (extra > 0 && rt.getExtraGuestPrice() != null) {
+                    price += ", có ít nhất " + extra + " suất phụ thu " + formatVnd(rt.getExtraGuestPrice())
+                            + "/khách/mỗi chu kỳ, tùy cách chia phòng";
+                } else {
+                    price += ", vui lòng xác nhận phân bổ khách để kiểm tra phụ thu";
+                }
+            }
+            return Optional.of("Giá tham khảo của " + roomTypeDisplayName(rt, "vi") + " · " + price + ". " + next);
         }
 
         if (requestedRoomType.isPresent()
@@ -930,35 +1329,36 @@ public class ChatBotService {
         }
 
         if (normalized.contains("view bien")) {
-            return Optional.of("Hiện dữ liệu phòng public chưa có loại phòng ghi rõ view biển. Dữ liệu hiện có nhắc tới view thành phố, sân vườn và panoramic; bạn vui lòng liên hệ lễ tân nếu cần phòng view biển.");
+            return Optional.of("Mình chưa có thông tin xác nhận hạng phòng nào nhìn ra biển. Bạn vui lòng hỏi lễ tân trước khi đặt phòng.");
         }
 
         if (normalized.contains("yen tinh") || normalized.contains("thang may")) {
-            return Optional.of("Chatbot public không chọn hoặc tiết lộ phòng vật lý cụ thể gần/xa thang máy. Bạn có thể ghi chú nhu cầu phòng yên tĩnh khi đặt phòng để nhân viên hỗ trợ khi xếp phòng.");
+            return Optional.of("Mình không thể chọn trước số phòng cụ thể. Bạn có thể ghi chú nhu cầu ở gần hoặc xa thang máy để lễ tân hỗ trợ khi xếp phòng.");
         }
 
         if (normalized.contains("ban cong")) {
             return Optional.of(hasRoomDescriptionContaining(roomTypes, "ban cong")
                     ? "Dữ liệu hiện có cho thấy phòng Deluxe có mô tả ban công/view thành phố. Bạn có thể hỏi thêm về Deluxe hoặc kiểm tra còn phòng theo ngày/giờ."
-                    : "Hiện dữ liệu public chưa ghi rõ phòng nào có ban công.");
+                    : "Hiện thông tin công khai chưa ghi rõ phòng nào có ban công.");
         }
 
         if (normalized.contains("bon tam")) {
             return Optional.of(hasFacility(roomTypes, "bon tam")
                     ? "Dữ liệu hiện có cho thấy một số loại phòng có bồn tắm, như Suite và Presidential Suite."
-                    : "Hiện dữ liệu public chưa ghi nhận tiện nghi bồn tắm cho loại phòng nào.");
+                    : "Hiện thông tin công khai chưa ghi nhận tiện nghi bồn tắm cho loại phòng nào.");
         }
 
         if (normalized.contains("khong hut thuoc") || normalized.contains("nguoi khuyet tat")) {
-            return Optional.of("Hiện dữ liệu public chưa có thông tin chắc chắn về phòng không hút thuốc hoặc phòng hỗ trợ người khuyết tật. Bạn vui lòng liên hệ lễ tân để xác nhận trước khi đặt.");
+            return Optional.of("Hiện thông tin công khai chưa có thông tin chắc chắn về phòng không hút thuốc hoặc phòng hỗ trợ người khuyết tật. Bạn vui lòng liên hệ lễ tân để xác nhận trước khi đặt.");
         }
 
         return Optional.empty();
     }
 
     private boolean asksConversationalRoomDetails(String normalized) {
-        return normalized.contains("may nguoi")
-                || normalized.contains("bao nhieu nguoi")
+        return ChatTopics.OCCUPANCY.matches(normalized)
+                || containsAnyWholePhrase(normalized, "may nguoi", "bao nhieu nguoi", "bao nhieu khach",
+                        "may khach", "toi da", "phu thu khach", "maximum occupancy", "capacity", "extra guest")
                 || normalized.contains("suc chua")
                 || normalized.contains("di voi")
                 || normalized.contains("phu hop")
@@ -985,21 +1385,24 @@ public class ChatBotService {
         int capacity = Optional.ofNullable(roomType.getMaxGuests()).orElse(0);
         int includedGuests = suitableGuestCount(roomType);
         Optional<Integer> requestedGuests = extractGuestCount(question);
+        if (requestedGuests.isEmpty() && normalized.contains("khach thu")) {
+            var ordinal = Pattern.compile("\\bkhach thu (\\d{1,2}|" + POSITIVE_NUMBER_WORDS + ")\\b").matcher(normalized);
+            if (ordinal.find()) {
+                requestedGuests = parsePositiveNumberWord(ordinal.group(1)).or(() -> parsePositiveInt(ordinal.group(1)));
+            }
+        }
         boolean asksFacilities = normalized.contains("co gi")
                 || normalized.contains("dang chu y")
                 || normalized.contains("noi bat")
                 || normalized.contains("tien nghi")
                 || normalized.contains("tien ich");
-        boolean asksPrice = normalized.contains("gia") || normalized.contains("bao nhieu");
+        boolean asksPrice = ChatStayAdvice.isRateQuestion(normalized) && !normalized.contains("phu thu khach");
 
-        StringBuilder answer = new StringBuilder("Bạn đang hỏi về ")
-                .append(displayName)
-                .append(". ");
-
+        StringBuilder answer = new StringBuilder(displayName);
         if (capacity > 0) {
-            answer.append(formatGuestCapacity(roomType, "vi")).append(". ");
+            answer.append(" ").append(formatGuestCapacity(roomType, "vi")).append(". ");
         } else {
-            answer.append("Dữ liệu public hiện chưa xác nhận sức chứa tối đa của hạng này. ");
+            answer.append(" chưa có thông tin về sức chứa tối đa. ");
         }
 
         if (asksFacilities) {
@@ -1053,7 +1456,7 @@ public class ChatBotService {
                     .append(" khách; mình cần dữ liệu sức chứa được xác nhận trước khi khuyên một phòng cụ thể. ");
         }
 
-        answer.append("Bạn gửi mình ngày và giờ nhận/trả phòng, mình sẽ kiểm tra số phòng còn trống và giá chính xác.");
+        answer.append("Bạn gửi mình ngày và giờ nhận/trả phòng, mình sẽ kiểm tra số phòng còn trống và giá tham khảo.");
         return answer.toString();
     }
 
@@ -1307,23 +1710,13 @@ public class ChatBotService {
     }
 
     private String formatRoomRateSummary(RoomTypeResponse roomType) {
-        List<String> rates = new ArrayList<>();
-        if (roomType.getOvernightPrice() != null) {
-            rates.add("qua đêm " + formatVnd(roomType.getOvernightPrice()));
-        }
-        if (roomType.getDailyPrice() != null) {
-            rates.add("ngày đêm " + formatVnd(roomType.getDailyPrice()));
-        }
-        if (rates.isEmpty() && roomType.getFirstBlockPrice() != null) {
-            rates.add("gói giờ đầu " + formatVnd(roomType.getFirstBlockPrice()));
-        }
-        return rates.isEmpty() ? "vui lòng chọn thời gian để kiểm tra giá" : String.join("; ", rates);
+        return formatPublishedRates(roomType, "vi");
     }
 
     private Optional<String> answerFacilityQuestion(String normalized, List<FacilityResponse> facilities) {
         if ((normalized.contains("bua sang") || normalized.contains("an sang") || normalized.contains("buffet"))
                 && normalized.contains("mien phi")) {
-            return Optional.of("Hệ thống hiện có dữ liệu về nhà hàng/phục vụ bữa ăn, nhưng chưa có dữ liệu public xác nhận bữa sáng miễn phí. Bạn vui lòng liên hệ lễ tân hoặc kiểm tra điều kiện giá phòng khi đặt.");
+            return Optional.of("Hệ thống hiện có dữ liệu về nhà hàng/phục vụ bữa ăn, nhưng chưa có thông tin công khai xác nhận bữa sáng miễn phí. Bạn vui lòng liên hệ lễ tân hoặc kiểm tra điều kiện giá phòng khi đặt.");
         }
 
         Map<String, String> aliases = Map.ofEntries(
@@ -1340,6 +1733,9 @@ public class ChatBotService {
                 Map.entry("giat ui", "Giặt ủi"),
                 Map.entry("laundry", "Giặt ủi"),
                 Map.entry("dua don san bay", "Đưa đón sân bay"),
+                Map.entry("de xe", "Chỗ đậu xe"),
+                Map.entry("do xe", "Chỗ đậu xe"),
+                Map.entry("gui xe", "Chỗ đậu xe"),
                 Map.entry("dau xe", "Chỗ đậu xe"),
                 Map.entry("parking", "Chỗ đậu xe")
         );
@@ -1353,7 +1749,7 @@ public class ChatBotService {
         if (requestedFacilities.isEmpty()
                 && (normalized.contains("tien nghi") || normalized.contains("tien ich"))) {
             if (facilities.isEmpty()) {
-                return Optional.of("Hiện dữ liệu public chưa có danh sách tiện nghi. Bạn vui lòng thử lại sau hoặc liên hệ lễ tân.");
+                return Optional.of("Hiện khách sạn chưa có danh sách tiện nghi. Bạn vui lòng thử lại sau hoặc liên hệ lễ tân.");
             }
             return Optional.of("Các tiện nghi đang được công khai gồm: " + facilities.stream()
                     .map(FacilityResponse::getFacilityName)
@@ -1383,7 +1779,7 @@ public class ChatBotService {
                         .filter(description -> !description.isBlank())
                         .orElse("đang được khách sạn cung cấp"));
             } else {
-                answers.add("- " + requestedName + ": chưa có dữ liệu public xác nhận");
+                answers.add("- " + requestedName + ": chưa có thông tin xác nhận");
             }
         }
         return Optional.of("Thông tin tiện nghi:\n" + String.join("\n", answers)
@@ -1405,6 +1801,12 @@ public class ChatBotService {
         return aliases.stream().toList();
     }
 
+    private String cashPaymentAnswer(String locale) {
+        return localize(locale,
+                "Bạn có thể thanh toán tiền mặt tại quầy cho phần còn phải trả. Khi đặt trực tuyến, bạn cần đặt cọc 50% hoặc trả trước 100%.",
+                "You can pay the remaining balance in cash at reception. Online bookings require a 50% deposit or 100% prepayment.");
+    }
+
     private Optional<String> answerPaymentQuestion(String normalized) {
         if (!(normalized.contains("thanh toan") || normalized.contains("the tin dung")
                 || normalized.contains("chuyen khoan") || normalized.contains("tien mat")
@@ -1423,7 +1825,7 @@ public class ChatBotService {
         }
 
         if (normalized.contains("tien mat") || normalized.contains("tra tien khi nhan phong")) {
-            return Optional.of("Hệ thống có hỗ trợ thanh toán tiền mặt, thường xử lý tại quầy/lễ tân. Một số đặt phòng online vẫn có thể cần đặt cọc để giữ chỗ.");
+            return Optional.of(cashPaymentAnswer("vi"));
         }
 
         return Optional.of("Khách sạn hiện hỗ trợ thanh toán online qua SePay VietQR và thanh toán tiền mặt tại quầy theo cấu hình hệ thống.");
@@ -1449,9 +1851,9 @@ public class ChatBotService {
             ChatBookingStateRequest existingState,
             String clientKey,
             String locale,
-            boolean explicitBookingIntent
+            ChatIntent inquiryIntent
     ) {
-        if (!explicitBookingIntent
+        if (inquiryIntent != ChatIntent.RESERVATION_CREATE && inquiryIntent != ChatIntent.AVAILABILITY
                 && !isAvailabilityQuestion(bookingQuestion)
                 && !isReservationCreationQuestion(bookingQuestion)
                 && !hasBookingState(existingState)) {
@@ -1482,7 +1884,7 @@ public class ChatBotService {
             ));
         }
 
-        if (checkIn.isBefore(LocalDateTime.now().minusMinutes(5))) {
+        if (checkIn.isBefore(LocalDateTime.now(clock).minusMinutes(5))) {
             return Optional.of(answerOnly(localize(locale,
                     "Thời gian nhận phòng đã ở trong quá khứ. Bạn vui lòng chọn thời gian hiện tại hoặc tương lai.",
                     "The check-in time is in the past. Please choose the current time or a future time.")));
@@ -1511,7 +1913,7 @@ public class ChatBotService {
                     availability,
                     existingState,
                     locale,
-                    explicitBookingIntent
+                    inquiryIntent
             ));
         } catch (Exception e) {
             log.error("Could not check room availability for conversation={}: {}", clientKey, e.getClass().getSimpleName());
@@ -1529,11 +1931,66 @@ public class ChatBotService {
         LocalDateTime checkIn = existingState == null ? null : existingState.getCheckIn();
         LocalDateTime checkOut = existingState == null ? null : existingState.getCheckOut();
         String normalizedCurrent = normalizeForMatching(currentQuestion);
+        if (hasInvalidCalendarDate(normalizedCurrent)) {
+            return new StayWindowResolution(null, null,
+                    "Ngày bạn nhập không hợp lệ. Vui lòng ghi lại đúng ngày/giờ nhận và trả phòng.",
+                    "The date you entered is invalid. Please provide valid check-in and check-out dates and times.");
+        }
         List<DateTimeMatch> currentMatches = extractDateTimes(normalizedCurrent);
 
-        if (currentMatches.size() >= 2) {
-            DateTimeMatch first = currentMatches.get(0);
-            DateTimeMatch second = currentMatches.get(1);
+        var clockTimes = ChatClockTimes.read(normalizedCurrent);
+        List<LocalTime> times = clockTimes.times();
+        if (clockTimes.invalid() || times.size() > 2 || currentMatches.size() > 2
+                || (ChatClockTimes.saysSameDay(normalizedCurrent) && currentMatches.size() == 2
+                        && !currentMatches.get(0).date().equals(currentMatches.get(1).date()))
+                || (times.size() == 2 && isDraftTimeEdit(normalizedCurrent, existingState != null)
+                        && !clockTimes.reversed() && clockTimes.readings().get(0).field() == ChatClockTimes.Field.DEPARTURE)) {
+            return new StayWindowResolution(checkIn, checkOut,
+                    "Giờ không hợp lệ hoặc có nhiều mốc chưa rõ. Hãy nhập giờ nhận và trả theo dạng 20:30 và 09:30.",
+                    "Invalid or ambiguous time. Enter one arrival and departure time, for example 20:30 and 09:30.");
+        }
+        int extension = ChatClockTimes.extensionHours(normalizedCurrent);
+        if (currentMatches.isEmpty() && times.isEmpty() && extension > 0 && checkOut != null) {
+            checkOut = checkOut.plusHours(extension);
+        } else if (currentMatches.size() == 1 && times.size() == 2) {
+            LocalDate date = currentMatches.get(0).date();
+            checkIn = date.atTime(times.get(clockTimes.reversed() ? 1 : 0));
+            checkOut = date.atTime(times.get(clockTimes.reversed() ? 0 : 1));
+            if (ChatClockTimes.rollsOver(normalizedCurrent, checkIn.toLocalTime(), checkOut.toLocalTime())) {
+                checkOut = checkOut.plusDays(1);
+            }
+        } else if (currentMatches.isEmpty() && existingState != null && times.size() == 2) {
+            // A date-only request is kept in context without inventing midnight defaults.
+            var previous = extractDateTimes(normalizeForMatching(existingState.getContext()));
+            LocalDate from = checkIn == null ? null : checkIn.toLocalDate();
+            LocalDate to = checkOut == null ? null : checkOut.toLocalDate();
+            if (previous.size() == 2) {
+                if (from == null) from = previous.get(0).date();
+                if (to == null) to = previous.get(1).date();
+            }
+            if (from == null || to == null) return missingStayTime(checkIn, checkOut);
+            boolean reversed = clockTimes.reversed();
+            if (ChatClockTimes.saysSameDay(normalizedCurrent)) to = from;
+            checkIn = from.atTime(times.get(reversed ? 1 : 0));
+            checkOut = to.atTime(times.get(reversed ? 0 : 1));
+        } else if (currentMatches.isEmpty() && !times.isEmpty() && existingState != null) {
+            boolean changeArrival = mentionsCheckinField(normalizedCurrent)
+                    || clockTimes.readings().get(0).field() == ChatClockTimes.Field.ARRIVAL;
+            boolean changeDeparture = mentionsCheckoutField(normalizedCurrent) || clockTimes.departureOnly();
+            if (changeArrival == changeDeparture) return ambiguousStayField(checkIn, checkOut);
+            if (changeArrival && checkIn != null) {
+                checkIn = checkIn.toLocalDate().atTime(times.get(0));
+            } else if (changeDeparture && checkOut != null) {
+                var day = checkIn != null && ChatClockTimes.saysSameDay(normalizedCurrent)
+                        ? checkIn.toLocalDate() : checkOut.toLocalDate();
+                checkOut = day.atTime(times.get(0));
+            } else {
+                return missingStayTime(checkIn, checkOut);
+            }
+        } else if (currentMatches.size() >= 2) {
+            boolean reversed = clockTimes.reversed() || departureBeforeArrival(normalizedCurrent);
+            DateTimeMatch first = currentMatches.get(reversed ? 1 : 0);
+            DateTimeMatch second = currentMatches.get(reversed ? 0 : 1);
             if (first.time() == null || second.time() == null) {
                 return missingStayTime(checkIn, checkOut);
             }
@@ -1590,8 +2047,8 @@ public class ChatBotService {
             return new StayWindowResolution(
                     checkIn,
                     checkOut,
-                    "Để kiểm tra và chuẩn bị đặt phòng, bạn vui lòng cho tôi đủ ngày/giờ nhận phòng và ngày/giờ trả phòng. Ví dụ: \"Đặt 1 phòng Deluxe từ 15/08 14:00 đến 17/08 12:00 cho 2 người lớn\".",
-                    "Please provide both check-in and check-out dates and times. Example: \"Book 1 Deluxe room from 15/08/2026 2:00 PM to 17/08/2026 12:00 PM for 2 adults\"."
+                    "Bạn cho mình biết ngày/giờ nhận phòng và ngày/giờ trả phòng để mình kiểm tra phòng trống nhé. Ví dụ: “Từ ngày mai 14:00 đến ngày kia 12:00”.",
+                    "What dates and times would you like to check in and check out? I’ll use them to check availability. For example, “From tomorrow 2:00 PM to the day after tomorrow 12:00 PM”."
             );
         }
 
@@ -1616,8 +2073,16 @@ public class ChatBotService {
         );
     }
 
+    private boolean departureBeforeArrival(String text) {
+        var first = Pattern.compile("\\b(nhan phong|gio nhan|ngay nhan|check[ -]?in|tra phong|gio tra|ngay tra|check[ -]?out)\\b")
+                .matcher(text);
+        return first.find() && mentionsCheckoutField(first.group()) && mentionsCheckinField(text);
+    }
+
     private boolean mentionsCheckinField(String normalized) {
+        if (containsAnyWholePhrase(normalized, "nhan luc", "muon nhan", "gio vao")) return true;
         return normalized.contains("check in")
+                || normalized.contains("check-in")
                 || normalized.contains("checkin")
                 || normalized.contains("nhan phong")
                 || normalized.contains("ngay nhan")
@@ -1627,7 +2092,9 @@ public class ChatBotService {
     }
 
     private boolean mentionsCheckoutField(String normalized) {
+        if (containsAnyWholePhrase(normalized, "tra luc", "muon tra", "gio ra", "leave at")) return true;
         return normalized.contains("check out")
+                || normalized.contains("check-out")
                 || normalized.contains("checkout")
                 || normalized.contains("tra phong")
                 || normalized.contains("ngay tra")
@@ -1712,13 +2179,19 @@ public class ChatBotService {
                 .toList();
 
         List<LocalTime> statedTimes = extractStatedTimes(text);
-        if (orderedMatches.size() >= 2 && statedTimes.size() >= 2) {
+        if (orderedMatches.size() >= 2 && statedTimes.size() < orderedMatches.size()) {
+            // A nearby time can otherwise be borrowed by two different dates.
+            // Ask for explicit times rather than inventing the missing value.
+            return orderedMatches.stream()
+                    .map(match -> new DateTimeMatch(match.date(), null, match.position()))
+                    .toList();
+        }
+        if (orderedMatches.size() >= 2 && statedTimes.size() == orderedMatches.size()) {
             List<DateTimeMatch> completed = new ArrayList<>(orderedMatches);
             for (int i = 0; i < completed.size() && i < statedTimes.size(); i++) {
                 DateTimeMatch current = completed.get(i);
-                if (current.time() == null) {
-                    completed.set(i, new DateTimeMatch(current.date(), statedTimes.get(i), current.position()));
-                }
+                // Pair each stated time once, preserving the order of the stay.
+                completed.set(i, new DateTimeMatch(current.date(), statedTimes.get(i), current.position()));
             }
             return completed;
         }
@@ -1727,16 +2200,7 @@ public class ChatBotService {
     }
 
     private List<LocalTime> extractStatedTimes(String text) {
-        List<LocalTime> times = new ArrayList<>();
-        var matcher = TIME_PATTERN.matcher(text);
-        while (matcher.find()) {
-            try {
-                parseTimeMatcher(matcher).ifPresent(times::add);
-            } catch (RuntimeException ignored) {
-                // Bỏ qua giờ không hợp lệ và yêu cầu người dùng nhập lại ở bước sau.
-            }
-        }
-        return times;
+        return ChatClockTimes.read(text).times();
     }
 
     private void parseRelativeDateTime(
@@ -1747,9 +2211,9 @@ public class ChatBotService {
             List<DateTimeMatch> matches
     ) {
         LocalDate date = switch (relativeDateText) {
-            case "ngay mai", "mai", "tomorrow" -> LocalDate.now().plusDays(1);
-            case "ngay kia", "day after tomorrow" -> LocalDate.now().plusDays(2);
-            default -> LocalDate.now();
+            case "ngay mai", "mai", "tomorrow" -> LocalDate.now(clock).plusDays(1);
+            case "ngay kia", "day after tomorrow" -> LocalDate.now(clock).plusDays(2);
+            default -> LocalDate.now(clock);
         };
 
         matches.add(new DateTimeMatch(date, findTimeNearDate(source, start, end).orElse(null), start));
@@ -1765,14 +2229,7 @@ public class ChatBotService {
             List<DateTimeMatch> matches
     ) {
         try {
-            int year = resolveYear(yearText);
-            int month = Integer.parseInt(monthText);
-            int day = Integer.parseInt(dayText);
-            LocalDate date = LocalDate.of(year, month, day);
-
-            if (yearText == null && date.isBefore(LocalDate.now())) {
-                date = date.plusYears(1);
-            }
+            LocalDate date = calendarDate(yearText, monthText, dayText);
 
             matches.add(new DateTimeMatch(date, findTimeNearDate(source, start, end).orElse(null), start));
         } catch (Exception ignored) {
@@ -1780,76 +2237,51 @@ public class ChatBotService {
         }
     }
 
+    private LocalDate calendarDate(String yearText, String monthText, String dayText) {
+        int year = resolveYear(yearText);
+        int month = Integer.parseInt(monthText);
+        int day = Integer.parseInt(dayText);
+        LocalDate date = LocalDate.of(year, month, day);
+        if (yearText == null && date.isBefore(LocalDate.now(clock))) {
+            // LocalDate.plusYears would silently turn 29 February into 28 February.
+            date = LocalDate.of(year + 1, month, day);
+        }
+        return date;
+    }
+
+    private boolean hasInvalidCalendarDate(String text) {
+        try {
+            var iso = ISO_DATE_PATTERN.matcher(text);
+            while (iso.find()) calendarDate(iso.group(1), iso.group(2), iso.group(3));
+            var local = VI_DATE_PATTERN.matcher(text);
+            while (local.find()) calendarDate(local.group(3), local.group(2), local.group(1));
+            var range = VI_DATE_RANGE_WITH_MONTH_PATTERN.matcher(text);
+            while (range.find()) {
+                calendarDate(range.group(4), range.group(3), range.group(1));
+                calendarDate(range.group(4), range.group(3), range.group(2));
+            }
+            return false;
+        } catch (java.time.DateTimeException | NumberFormatException invalidDate) {
+            return true;
+        }
+    }
+
     /**
      * Tìm giờ gần một ngày cụ thể trong câu hỏi. Chỉ lấy giờ hợp lệ 00:00-23:59.
      */
     private Optional<LocalTime> findTimeNearDate(String source, int start, int end) {
-        int windowStart = Math.max(0, start - 18);
-        int windowEnd = Math.min(source.length(), end + 18);
-        String nearbyText = source.substring(windowStart, windowEnd);
-        var matcher = TIME_PATTERN.matcher(nearbyText);
-
-        LocalTime closestTime = null;
-        int closestDistance = Integer.MAX_VALUE;
-
-        while (matcher.find()) {
-            try {
-                Optional<LocalTime> parsedTime = parseTimeMatcher(matcher);
-                if (parsedTime.isEmpty()) {
-                    continue;
-                }
-
-                int absoluteStart = windowStart + matcher.start();
-                int absoluteEnd = windowStart + matcher.end();
-                int distance = absoluteEnd <= start
-                        ? start - absoluteEnd
-                        : absoluteStart - end;
-
-                if (distance < 0) {
-                    distance = 0;
-                }
-
-                if (distance < closestDistance) {
-                    closestDistance = distance;
-                    closestTime = parsedTime.get();
-                }
-            } catch (Exception ignored) {
-                // Ignore malformed time fragments.
-            }
-        }
-
-        return Optional.ofNullable(closestTime);
+        return ChatClockTimes.read(source).readings().stream()
+                .filter(t -> t.end() >= start - 18 && t.start() <= end + 18)
+                .min(Comparator.comparingInt(t -> Math.max(start - t.end(), t.start() - end)))
+                .map(ChatClockTimes.Reading::time);
     }
-
-    private Optional<LocalTime> parseTimeMatcher(java.util.regex.Matcher matcher) {
-        int hour = Integer.parseInt(matcher.group(1));
-        int minute = matcher.group(2) == null || matcher.group(2).isBlank()
-                ? 0
-                : Integer.parseInt(matcher.group(2));
-        String meridiem = matcher.group(3) != null ? matcher.group(3) : matcher.group(4);
-        if (meridiem != null) {
-            if (hour < 1 || hour > 12) {
-                return Optional.empty();
-            }
-            if ("pm".equalsIgnoreCase(meridiem) && hour < 12) {
-                hour += 12;
-            } else if ("am".equalsIgnoreCase(meridiem) && hour == 12) {
-                hour = 0;
-            }
-        }
-        if (hour > 23 || minute > 59) {
-            return Optional.empty();
-        }
-        return Optional.of(LocalTime.of(hour, minute));
-    }
-
     private LocalDateTime toDateTime(DateTimeMatch match) {
         return match.date().atTime(match.time());
     }
 
     private int resolveYear(String yearText) {
         if (yearText == null || yearText.isBlank()) {
-            return LocalDate.now().getYear();
+            return LocalDate.now(clock).getYear();
         }
 
         int year = Integer.parseInt(yearText);
@@ -1876,12 +2308,16 @@ public class ChatBotService {
 
         if (matchingRoomTypes.isEmpty()) {
             return localize(locale,
-                    "Tôi chưa tìm thấy loại phòng bạn nhắc tới trong hệ thống. Bạn có thể hỏi theo tên loại phòng hiện có hoặc hỏi tất cả phòng trống trong khoảng ngày đó.",
-                    "I could not find the room type you mentioned. Try an available room-type name or ask for all availability in that period.");
+                    "Chưa có hạng phòng nào để hiển thị cho khoảng lưu trú này. Bạn có thể chọn thời gian khác hoặc liên hệ lễ tân.",
+                    "There are no room types to show for this stay. You can try different dates or contact reception.");
         }
 
-        StringBuilder answer = new StringBuilder();
-        answer.append(localize(locale, "Kết quả kiểm tra phòng trống từ ", "Availability from "))
+        int availableRooms = matchingRoomTypes.stream().mapToInt(AvailabilityResponse::getAvailableRooms).sum();
+        String summary = availableRooms == 0
+                ? localize(locale, "Không còn phòng trống từ ", "No rooms are available from ")
+                : localize(locale, "Còn " + availableRooms + " phòng trống từ ",
+                        availableRooms + (availableRooms == 1 ? " room is available from " : " rooms are available from "));
+        StringBuilder answer = new StringBuilder(summary)
                 .append(formatDateTime(checkIn))
                 .append(localize(locale, " đến ", " to "))
                 .append(formatDateTime(checkOut))
@@ -1947,13 +2383,12 @@ public class ChatBotService {
             List<AvailabilityResponse> availability,
             ChatBookingStateRequest existingState,
             String locale,
-            boolean explicitBookingIntent
+            ChatIntent inquiryIntent
     ) {
         String answer = formatAvailabilityAnswer(bookingQuestion, checkIn, checkOut, availability, locale);
 
-        if (!explicitBookingIntent
-                && !isReservationCreationQuestion(bookingQuestion)
-                && !hasBookingState(existingState)) {
+        if (inquiryIntent == ChatIntent.AVAILABILITY || (inquiryIntent != ChatIntent.RESERVATION_CREATE
+                && !isReservationCreationQuestion(bookingQuestion) && !hasBookingState(existingState))) {
             return answerOnly(answer);
         }
 
@@ -1977,6 +2412,9 @@ public class ChatBotService {
         }
         List<AvailabilityResponse> explicitlyRequestedRoomTypes = roomSelection.roomTypes();
 
+        if (!explicitlyRequestedRoomTypes.isEmpty() && existingState != null) {
+            answer = formatAvailabilityAnswer("", checkIn, checkOut, explicitlyRequestedRoomTypes, locale);
+        }
         if (explicitlyRequestedRoomTypes.isEmpty()) {
             return continueReservation(
                     answer + localize(locale,
@@ -1986,16 +2424,20 @@ public class ChatBotService {
             );
         }
 
+        GuestBreakdown guests = resolveGuests(currentQuestion, bookingQuestion, existingState);
         List<RoomTypeItemRequest> requestedItems = new ArrayList<>();
         List<String> requestedSummary = new ArrayList<>();
         int totalRoomQuantity = 0;
         int totalGuestCapacity = 0;
         List<String> roomTypesMissingQuantity = new ArrayList<>();
         List<Long> roomTypeIdsMissingQuantity = new ArrayList<>();
+        List<String> shortages = new ArrayList<>();
         Set<Long> pendingQuantityIds = existingState == null
                 || existingState.getPendingRoomTypeIds() == null
                 ? Set.of()
                 : Set.copyOf(existingState.getPendingRoomTypeIds());
+        boolean hasAssignedRooms = !pendingQuantityIds.isEmpty() || (existingState != null
+                && existingState.getRoomTypes() != null && !existingState.getRoomTypes().isEmpty());
 
         if (explicitlyRequestedRoomTypes.size() > 1
                 && currentRoomTypes.isEmpty()
@@ -2026,10 +2468,16 @@ public class ChatBotService {
             if (requestedQuantity.isEmpty()) {
                 requestedQuantity = existingRoomQuantity(existingState, roomType.getRoomTypeId());
             }
-            if (requestedQuantity.isEmpty() && existingState == null) {
-                requestedQuantity = extractQuantityForRoomType(bookingQuestion, roomType);
+            if (requestedQuantity.isEmpty() && !hasAssignedRooms) {
+                String initialRequest = existingState == null ? bookingQuestion : existingState.getContext();
+                requestedQuantity = extractQuantityForRoomType(initialRequest, roomType);
                 if (requestedQuantity.isEmpty() && explicitlyRequestedRoomTypes.size() == 1) {
-                    requestedQuantity = extractRoomQuantity(bookingQuestion);
+                    if (existingState == null) {
+                        requestedQuantity = extractRoomQuantity(bookingQuestion);
+                    } else if (findExplicitRequestedRoomTypes(initialRequest, availability).isEmpty()) {
+                        // Apply an earlier unsplit count only to the first, unambiguous choice.
+                        requestedQuantity = lastUnassignedRoomCount(initialRequest);
+                    }
                 }
             }
             Optional<Integer> previousQuantity = existingRoomQuantity(
@@ -2045,6 +2493,18 @@ public class ChatBotService {
                     requestedQuantity = Optional.of(previousQuantity.get() - requestedQuantity.get());
                 }
             }
+            if (roomType.getAvailableRooms() <= 0 || requestedQuantity.orElse(0) > roomType.getAvailableRooms()) {
+                String name = roomTypeDisplayName(roomType, locale);
+                int left = roomType.getAvailableRooms();
+                shortages.add(left <= 0
+                        ? localize(locale, name + " đã hết phòng.", name + " is sold out.")
+                        : localize(locale, name + " chỉ còn " + left + " phòng, không đủ số lượng "
+                                + requestedQuantity.orElseThrow() + " phòng bạn yêu cầu.",
+                                name + " has only " + left + " rooms available, fewer than the requested "
+                                        + requestedQuantity.orElseThrow() + "."));
+                roomTypeIdsMissingQuantity.add(roomType.getRoomTypeId());
+                continue;
+            }
             if (requestedQuantity.isEmpty()) {
                 roomTypesMissingQuantity.add(roomTypeDisplayName(roomType, locale));
                 roomTypeIdsMissingQuantity.add(roomType.getRoomTypeId());
@@ -2053,15 +2513,6 @@ public class ChatBotService {
             int quantity = requestedQuantity.get();
             if (quantity <= 0) {
                 continue;
-            }
-            if (roomType.getAvailableRooms() < quantity) {
-                return answerOnly(answer + localize(locale,
-                        "\nLoại " + roomTypeDisplayName(roomType, locale)
-                                + " chỉ còn " + roomType.getAvailableRooms()
-                                + " phòng, không đủ số lượng " + quantity + " phòng bạn yêu cầu.",
-                        "\n" + roomTypeDisplayName(roomType, locale)
-                                + " has only " + roomType.getAvailableRooms()
-                                + " rooms available, fewer than the requested " + quantity + "."));
             }
             requestedItems.add(RoomTypeItemRequest.builder()
                     .roomTypeId(roomType.getRoomTypeId())
@@ -2076,16 +2527,24 @@ public class ChatBotService {
             }
         }
 
-        if (!roomTypesMissingQuantity.isEmpty()) {
+        // Invalid quantities must not resurrect older counts on the next turn.
+        // Keep the valid lines and require an explicit replacement for every missing line.
+        if (!shortages.isEmpty()) {
+            answer += "\n" + String.join("\n", shortages) + localize(locale,
+                    " Bạn muốn đổi số lượng, hạng hoặc ngày ở không?",
+                    " Would you like a different quantity, room type or dates?");
+            if (!hasBookingState(existingState)) return answerOnly(answer);
+        }
+        if (!roomTypeIdsMissingQuantity.isEmpty()) {
             String missingNames = String.join(", ", roomTypesMissingQuantity);
-            ChatReservationPayload pending = pendingPayload(
-                    existingState,
-                    bookingQuestion,
-                    checkIn,
-                    checkOut,
-                    requestedItems
-            );
+            ChatReservationPayload pending = pendingPayload(existingState, bookingQuestion, checkIn, checkOut,
+                    requestedItems, guests.adults(), guests.children());
             pending.setPendingRoomTypeIds(List.copyOf(roomTypeIdsMissingQuantity));
+            if (roomTypesMissingQuantity.isEmpty()) return continueReservation(answer, pending);
+            if (pending.getGuestCount() != null) {
+                answer += localize(locale, "\nĐã ghi nhận " + pending.getGuestCount() + " khách.",
+                        "\nNoted " + pending.getGuestCount() + " guests.");
+            }
             return continueReservation(
                     answer + localize(locale,
                             "\nBạn muốn đặt bao nhiêu phòng cho: " + missingNames
@@ -2096,7 +2555,6 @@ public class ChatBotService {
             );
         }
 
-        GuestBreakdown guests = resolveGuests(currentQuestion, bookingQuestion, existingState);
         if (guests.adults() == null) {
             return continueReservation(
                     answer + localize(locale,
@@ -2163,7 +2621,7 @@ public class ChatBotService {
                 + localize(locale, " cho ", " for ")
                 + formatGuestSummary(guests.adults(), children, locale)
                 + localize(locale,
-                        ".\nBạn vui lòng kiểm tra lại loại phòng, số lượng, số khách và thời gian ở trên. Nhắn \"xác nhận\" để mở trang báo giá và hoàn tất thông tin, hoặc nói rõ trường cần đổi, ví dụ \"đổi trả phòng thành 22/08 10:00\". Reservation chỉ được tạo sau khi bạn xem giá chính xác, chọn cọc 50%/trả 100% và xác nhận trên trang đặt phòng.",
+                        ".\nBạn vui lòng kiểm tra lại loại phòng, số lượng, số khách và thời gian ở trên. Nhắn \"xác nhận\" để mở trang báo giá và hoàn tất thông tin, hoặc nói rõ trường cần đổi, ví dụ \"đổi trả phòng thành 22/08 10:00\". Đơn chỉ được tạo sau khi bạn xem giá chính xác, chọn cọc 50%/trả 100% và xác nhận trên trang đặt phòng.",
                         ".\nReview the room types, quantities, guests, and stay time above. Reply \"confirm\" to open the authoritative quote, or state the field to change, for example \"change check-out to 22/08 10:00\". A reservation is created only after you review the exact price, choose a 50% deposit or full payment, and confirm on the booking page.");
 
         return ChatResponse.builder()
@@ -2201,7 +2659,7 @@ public class ChatBotService {
             Integer children
     ) {
         List<RoomTypeItemRequest> effectiveRooms = roomTypes;
-        if ((effectiveRooms == null || effectiveRooms.isEmpty())
+        if (effectiveRooms == null
                 && existingState != null
                 && existingState.getRoomTypes() != null) {
             effectiveRooms = existingState.getRoomTypes();
@@ -2655,32 +3113,22 @@ public class ChatBotService {
                 .toList();
     }
 
+    private Optional<Integer> lastUnassignedRoomCount(String question) {
+        var matcher = UNASSIGNED_ROOM_COUNT.matcher(normalizeForMatching(question));
+        Optional<Integer> count = Optional.empty();
+        while (matcher.find()) {
+            String value = matcher.group(1);
+            count = Character.isDigit(value.charAt(0)) ? parsePositiveInt(value) : parsePositiveNumberWord(value);
+        }
+        return count;
+    }
+
     private Optional<Integer> extractRoomQuantity(String question) {
-        String normalized = normalizeForMatching(question);
-        var matcher = Pattern.compile("(\\d{1,2})\\s*(phong|room)").matcher(normalized);
-        if (matcher.find()) {
-            return parsePositiveInt(matcher.group(1));
-        }
-        matcher = Pattern.compile(
-                "(\\d{1,2})\\s+(?:[\\p{L}-]+\\s+){0,3}(?:phong|room|rooms)\\b"
-        ).matcher(normalized);
-        if (matcher.find()) {
-            return parsePositiveInt(matcher.group(1));
-        }
-
-        Optional<Integer> wordQuantity = wordNumberBeforeUnit(normalized, "phong|room|rooms");
-        if (wordQuantity.isPresent()) {
-            return wordQuantity;
-        }
-        matcher = Pattern.compile(
-                "\\b(" + POSITIVE_NUMBER_WORDS + ")\\s+"
-                        + "(?:[\\p{L}-]+\\s+){0,3}(?:phong|room|rooms)\\b"
-        ).matcher(normalized);
-        if (matcher.find()) {
-            return parsePositiveNumberWord(matcher.group(1));
-        }
-
-        return Optional.empty();
+        var match = ROOM_QUANTITY.matcher(normalizeForMatching(question));
+        if (!match.find()) return Optional.empty();
+        String count = match.group(1);
+        if (count.equals("a") || count.equals("an")) return Optional.of(1);
+        return Character.isDigit(count.charAt(0)) ? parsePositiveInt(count) : parsePositiveNumberWord(count);
     }
 
     private Optional<Integer> extractQuantityForRoomType(String question, AvailabilityResponse roomType) {
@@ -2688,7 +3136,7 @@ public class ChatBotService {
         for (String alias : availabilityAliases(roomType)) {
             String normalizedRoomType = Pattern.quote(alias);
             Pattern quantityBeforeRoomType = Pattern.compile(
-                    "(\\d{1,2})\\s*(?:phong|room)?\\s*(?:loai\\s*)?" + normalizedRoomType
+                    "(?<![\\p{L}\\d:/-])(\\d{1,2})\\s*(?:phong|room)?\\s*(?:loai\\s*)?" + normalizedRoomType
             );
             var matcher = quantityBeforeRoomType.matcher(normalized);
             if (matcher.find()) {
@@ -2874,13 +3322,28 @@ public class ChatBotService {
         return formatPublishedRates(roomType, "vi");
     }
 
+    private String hourlyRate(RoomTypeResponse room, String locale) {
+        int minutes = room.getFirstBlockMinutes();
+        String block = minutes % 60 == 0
+                ? minutes / 60 + localize(locale, " giờ đầu", " hours")
+                : minutes + localize(locale, " phút đầu", " minutes");
+        return localize(locale, block, "first " + block) + " " + formatVnd(room.getFirstBlockPrice());
+    }
+
     private String formatPublishedRates(RoomTypeResponse roomType, String locale) {
-        if (roomType.getOvernightPrice() == null
-                || roomType.getDailyPrice() == null) {
-            return localize(locale, "chưa có bảng giá đang hiệu lực", "no active rate table is published");
+        List<String> rates = new ArrayList<>();
+        Integer minutes = roomType.getFirstBlockMinutes();
+        if (minutes != null && minutes > 0 && roomType.getFirstBlockPrice() != null) {
+            rates.add(hourlyRate(roomType, locale));
         }
-        return localize(locale, "qua đêm ", "overnight ") + formatVnd(roomType.getOvernightPrice())
-                + localize(locale, ", ngày đêm ", ", daily ") + formatVnd(roomType.getDailyPrice());
+        if (roomType.getOvernightPrice() != null) {
+            rates.add(localize(locale, "qua đêm ", "overnight ") + formatVnd(roomType.getOvernightPrice()));
+        }
+        if (roomType.getDailyPrice() != null) {
+            rates.add(localize(locale, "ngày đêm ", "daily ") + formatVnd(roomType.getDailyPrice()));
+        }
+        return rates.isEmpty() ? localize(locale, "chưa có bảng giá đang hiệu lực", "no active rate table is published")
+                : String.join(", ", rates);
     }
 
     private int suitableGuestCount(RoomTypeResponse roomType) {
@@ -2992,7 +3455,11 @@ public class ChatBotService {
     }
 
     private String normalizeForMatching(String text) {
-        return inputPolicy.normalizeForMatching(text);
+        // Preserve the distinction between the preposition “tới” and the evening marker “tối”.
+        if (text == null) return "";
+        String distinct = text.replaceAll("(?iu)\\btới\\b", "đến")
+                .replaceAll("(?iu)(\\d(?:h\\d{0,2}|:\\d{2}| giờ)\\s+)tôi\\b", "$1mình");
+        return inputPolicy.normalizeForMatching(distinct);
     }
 
     private String abbreviate(String value, int maxLength) {
@@ -3006,7 +3473,7 @@ public class ChatBotService {
      * Cache context public để tránh gọi API và gửi prompt lớn cho mỗi câu hỏi FAQ.
      */
     private String getHotelContext() {
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         String currentContext = cachedHotelContext;
 
         if (currentContext != null

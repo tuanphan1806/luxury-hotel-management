@@ -1,6 +1,7 @@
 package com.hotel.backend.scheduled;
 
 import com.hotel.backend.repository.RoomHoldRepository;
+import com.hotel.backend.util.PaymentUtil;
 import com.hotel.backend.service.PaymentSessionExpiryService;
 import com.hotel.backend.service.BusinessMetricService;
 import lombok.RequiredArgsConstructor;
@@ -19,6 +20,7 @@ public class RoomHoldExpiryScheduler {
     private final RoomHoldRepository roomHoldRepository;
     private final PaymentSessionExpiryService paymentSessionExpiryService;
     private final BusinessMetricService businessMetrics;
+    private final MaintenancePollGate pollGate;
 
     /**
      * Chạy mỗi 2 phút, expire hold đã hết hạn
@@ -29,7 +31,9 @@ public class RoomHoldExpiryScheduler {
             fixedDelayString = "${app.maintenance.room-hold-interval-ms:120000}",
             initialDelayString = "${app.maintenance.startup-delay-ms:60000}")
     public void expireHolds() {
-        LocalDateTime now = LocalDateTime.now();
+        var permit = pollGate.begin(MaintenancePollGate.Task.HOLDS);
+        if (permit.isEmpty()) return;
+        LocalDateTime now = PaymentUtil.hotelNow();
         int cancelledReservations = 0;
 
         // Avoid bulk hold-first updates: they can interleave with a successful
@@ -54,5 +58,7 @@ public class RoomHoldExpiryScheduler {
             log.info("Expired {} unpaid deposit aggregates", cancelledReservations);
         }
         businessMetrics.increment("hotel.scheduler.runs", "job", "room_hold_expiry");
+        pollGate.complete(permit.get(), roomHoldRepository.existsByStatus(
+                com.hotel.backend.constant.HoldStatus.ACTIVE));
     }
 }

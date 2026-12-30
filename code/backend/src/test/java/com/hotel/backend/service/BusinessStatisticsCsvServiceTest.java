@@ -85,6 +85,8 @@ class BusinessStatisticsCsvServiceTest {
         assertThat(export.fileName())
                 .isEqualTo("luxury-hotel-bao-cao-thu-chi-2026-07-01_2026-07-31.csv");
         assertThat(csv)
+                .contains("Thu ròng trong khoảng thời gian")
+                .doesNotContain("Doanh thu thực nhận")
                 .contains("TỔNG CỘNG;2026-07-01 - 2026-07-31")
                 .contains("THEO KỲ;2026-07-01 - 2026-07-31")
                 .contains("THEO ĐƠN;RES-1;CHECKED_OUT")

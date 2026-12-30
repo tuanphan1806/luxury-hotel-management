@@ -18,8 +18,10 @@ export function resolveMediaSource(source: MediaSource): MediaSource {
     const localBackend = ["localhost", "127.0.0.1", "::1"].includes(url.hostname)
       && url.port === "8080";
     const composeBackend = url.hostname === "backend" && url.port === "8080";
+    // compose.qa.yml publishes the isolated seed media on the host's port 19080.
+    const isolatedQa = url.origin === "http://localhost:19080" || url.origin === "http://127.0.0.1:19080";
 
-    if (localBackend || composeBackend) {
+    if (localBackend || composeBackend || isolatedQa) {
       return `/backend_proxy${url.pathname}${url.search}`;
     }
   } catch {

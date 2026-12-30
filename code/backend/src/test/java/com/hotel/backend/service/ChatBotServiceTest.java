@@ -1,6 +1,7 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.constant.StayPackage;
+import com.hotel.backend.dto.response.ChatLinkPayload;
 import com.hotel.backend.dto.response.ChatResponse;
 import com.hotel.backend.dto.response.AvailabilityResponse;
 import com.hotel.backend.dto.response.RoomTypeResponse;
@@ -19,14 +20,20 @@ import com.hotel.backend.service.chatbot.ChatbotPublicDataGateway;
 import com.hotel.backend.service.chatbot.GeminiChatClient;
 import com.hotel.backend.service.chatbot.GeminiChatResult;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -47,7 +54,8 @@ class ChatBotServiceTest {
             new ChatResponsePolicy(),
             semanticBookingFallback,
             geminiChatClient,
-            publicDataGateway
+            publicDataGateway,
+            Clock.fixed(Instant.parse("2026-08-01T03:00:00Z"), ZoneOffset.UTC)
     );
 
     @Test
@@ -79,6 +87,93 @@ class ChatBotServiceTest {
     }
 
     @Test
+    void availabilityOnlyChecksInventoryAfterTheGuestProvidesTheStayWindow() {
+        ChatResponse first = service.askWithAction("Còn phòng không?", "chat-availability");
+        assertEquals("CONTINUE_RESERVATION", first.getAction());
+        assertTrue(first.getAnswer().contains("ngày/giờ nhận phòng và ngày/giờ trả phòng"));
+        verifyNoInteractions(publicDataGateway, geminiChatClient);
+
+        LocalDateTime arrival = LocalDateTime.of(2026, 8, 15, 14, 0);
+        LocalDateTime departure = LocalDateTime.of(2026, 8, 17, 12, 0);
+        when(publicDataGateway.getAvailability(arrival, departure)).thenReturn(List.of(
+                AvailabilityResponse.builder().roomTypeId(2L).roomTypeName("Deluxe")
+                        .availableRooms(0).totalRooms(3).build(),
+                AvailabilityResponse.builder().roomTypeId(3L).roomTypeName("Suite")
+                        .availableRooms(2).totalRooms(4).build()));
+        ChatBookingStateRequest state = new ChatBookingStateRequest();
+        state.setContext(((ChatReservationPayload) first.getPayload()).getContext());
+        ChatRequest followUp = new ChatRequest();
+        followUp.setQuestion("Từ 15/08/2026 14:00 đến 17/08/2026 12:00");
+        followUp.setBookingState(state);
+
+        ChatResponse result = service.askWithAction(followUp, "chat-availability");
+        assertNull(result.getAction());
+        assertTrue(result.getAnswer().startsWith("Còn 2 phòng trống từ "));
+        assertTrue(result.getAnswer().contains("Deluxe: còn 0/3 phòng"), result.getAnswer());
+        assertTrue(result.getAnswer().contains("Suite: còn 2/4 phòng"), result.getAnswer());
+        verify(publicDataGateway).getAvailability(arrival, departure);
+        verifyNoInteractions(geminiChatClient);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "vi|Tôi muốn đặt 1 phòng cho 2 người|Phòng Deluxe từ 15/08/2026 14:00 đến 17/08/2026 12:00",
+            "en|I want to book 1 room for 2 guests|Deluxe from 15/08/2026 14:00 to 17/08/2026 12:00"
+    })
+    void bookingShortcutKeepsTheRoomAndGuestCountsWhenTheGuestChoosesATypeLater(
+            String locale, String firstQuestion, String selection) {
+        ChatRequest request = new ChatRequest();
+        request.setLocale(locale);
+        request.setQuestion(firstQuestion);
+        ChatResponse first = service.askWithAction(request, "chat-booking-shortcut");
+        assertEquals("CONTINUE_RESERVATION", first.getAction());
+        ChatBookingStateRequest state = new ChatBookingStateRequest();
+        state.setContext(((ChatReservationPayload) first.getPayload()).getContext());
+        request.setBookingState(state);
+        request.setQuestion(selection);
+        when(publicDataGateway.getAvailability(
+                LocalDateTime.of(2026, 8, 15, 14, 0), LocalDateTime.of(2026, 8, 17, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(3)));
+
+        ChatResponse result = service.askWithAction(request, "chat-booking-shortcut");
+        assertEquals("CREATE_RESERVATION_CONFIRM", result.getAction(), result.getAnswer());
+        ChatReservationPayload payload = (ChatReservationPayload) result.getPayload();
+        assertEquals(2, payload.getGuestCount());
+        assertEquals(1, payload.getRoomTypes().size());
+        assertEquals(1, payload.getRoomTypes().get(0).getQuantity());
+    }
+
+    @Test
+    void oneUnassignedCountIsNotAppliedToEachOfTwoNewRoomTypes() {
+        ChatBookingStateRequest state = new ChatBookingStateRequest();
+        state.setContext("Tôi muốn đặt 2 phòng cho 4 người");
+        ChatRequest request = new ChatRequest();
+        request.setBookingState(state);
+        request.setQuestion("Deluxe và Suite từ 15/08/2026 14:00 đến 17/08/2026 12:00");
+        when(publicDataGateway.getAvailability(
+                LocalDateTime.of(2026, 8, 15, 14, 0), LocalDateTime.of(2026, 8, 17, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(3), suiteAvailability(4)));
+
+        ChatResponse result = service.askWithAction(request, "chat-unsplit-room-count");
+        assertEquals("CONTINUE_RESERVATION", result.getAction(), result.getAnswer());
+        assertEquals(List.of(2L, 4L), ((ChatReservationPayload) result.getPayload()).getPendingRoomTypeIds());
+    }
+
+    @Test
+    void soldOutRoomTypeIsReportedEvenIfAnotherTypeIsAvailable() {
+        when(publicDataGateway.getAvailability(
+                LocalDateTime.of(2026, 8, 15, 14, 0), LocalDateTime.of(2026, 8, 17, 12, 0)))
+                .thenReturn(List.of(AvailabilityResponse.builder().roomTypeId(2L).roomTypeName("Deluxe")
+                        .availableRooms(0).totalRooms(3).build(), suiteAvailability(4)));
+
+        ChatResponse response = service.askWithAction(
+                "Phòng Deluxe còn trống từ 15/08/2026 14:00 đến 17/08/2026 12:00 không?", "chat-sold-out");
+        assertNull(response.getAction());
+        assertTrue(response.getAnswer().startsWith("Không còn phòng trống từ "), response.getAnswer());
+        assertTrue(response.getAnswer().contains("Deluxe: còn 0/3 phòng"));
+    }
+
+    @Test
     void bookingCancellationIsNeverMisclassifiedAsCreation() {
         ChatResponse response = service.askWithAction("Tôi muốn hủy đặt phòng", "chat-test-cancel");
 
@@ -92,6 +187,19 @@ class ChatBotServiceTest {
 
         assertEquals("OPEN_MY_BOOKINGS", response.getAction());
         assertTrue(response.getAnswer().contains("không đọc"));
+    }
+
+    @Test
+    void askingForMyBookingsDuringABookingInquiryReturnsOnlyTheHistoryLink() {
+        ChatRequest request = new ChatRequest();
+        request.setQuestion("Tôi muốn xem các đơn đặt phòng của tôi");
+        request.setBookingContext("Tôi muốn đặt phòng cho 2 người");
+
+        ChatResponse response = service.askWithAction(request, "chat-history-during-booking");
+
+        assertEquals("OPEN_MY_BOOKINGS", response.getAction());
+        assertEquals(new ChatLinkPayload("/my-bookings"), response.getPayload());
+        verifyNoInteractions(publicDataGateway, geminiChatClient);
     }
 
     @Test
@@ -947,6 +1055,106 @@ class ChatBotServiceTest {
                 .totalRooms(3)
                 .maxGuestsPerRoom(maxGuests)
                 .build();
+    }
+
+    @Test
+    void isoDatesAreNotParsedAgainAsDayMonthFragments() {
+        when(publicDataGateway.getAvailability(LocalDateTime.of(2026, 8, 9, 14, 0),
+                LocalDateTime.of(2026, 8, 10, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(2)));
+        ChatResponse response = service.askWithAction(
+                "Book 1 Deluxe room from 2026-08-09 14:00 to 2026-08-10 12:00 for 2 adults", "iso");
+        assertEquals("CREATE_RESERVATION_CONFIRM", response.getAction());
+        ChatReservationPayload payload = (ChatReservationPayload) response.getPayload();
+        assertEquals(LocalDateTime.of(2026, 8, 9, 14, 0), payload.getCheckIn());
+        assertEquals(LocalDateTime.of(2026, 8, 10, 12, 0), payload.getCheckOut());
+    }
+
+    @Test
+    void oneTimeMustNotBeBorrowedForBothStayDates() {
+        ChatResponse response = service.askWithAction(
+                "Book 1 Deluxe room from 15/08/2026 to 17/08/2026 12:00 for 2 adults", "missing-time");
+        assertEquals("CONTINUE_RESERVATION", response.getAction());
+        assertTrue(response.getAnswer().contains("thiếu giờ"));
+        verifyNoInteractions(publicDataGateway, geminiChatClient);
+    }
+
+    @Test
+    void explicitPastCheckInIsRejectedWithoutQueryingAvailabilityOrGemini() {
+        ChatResponse response = service.askWithAction(
+                "Book 1 Deluxe room from 15/07/2026 14:00 to 17/07/2026 12:00 for 2 adults", "past");
+        assertEquals(null, response.getAction());
+        assertTrue(response.getAnswer().contains("quá khứ"));
+        verifyNoInteractions(publicDataGateway, geminiChatClient);
+    }
+
+    @Test
+    void relativeDatesUseHotelDayEvenWhenUtcIsStillThePreviousDay() {
+        ChatBotService hotelService = serviceAt("2026-08-01T18:00:00Z"); // 02/08, 01:00 at hotel
+        when(publicDataGateway.getAvailability(LocalDateTime.of(2026, 8, 2, 14, 0),
+                LocalDateTime.of(2026, 8, 3, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(2)));
+        ChatResponse response = hotelService.askWithAction(
+                "Book 1 Deluxe room from today 14:00 to tomorrow 12:00 for 2 adults", "hotel-day");
+        assertEquals("CREATE_RESERVATION_CONFIRM", response.getAction());
+        verify(publicDataGateway).getAvailability(LocalDateTime.of(2026, 8, 2, 14, 0),
+                LocalDateTime.of(2026, 8, 3, 12, 0));
+    }
+
+    @Test
+    void yearlessDatesUseHotelYearAtNewYearBoundary() {
+        ChatBotService hotelService = serviceAt("2026-12-31T18:00:00Z"); // 01/01/2027 at hotel
+        when(publicDataGateway.getAvailability(LocalDateTime.of(2027, 1, 2, 14, 0),
+                LocalDateTime.of(2027, 1, 3, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(2)));
+        ChatResponse response = hotelService.askWithAction(
+                "Book 1 Deluxe room from 02/01 14:00 to 03/01 12:00 for 2 adults", "hotel-year");
+        assertEquals("CREATE_RESERVATION_CONFIRM", response.getAction());
+        verify(publicDataGateway).getAvailability(LocalDateTime.of(2027, 1, 2, 14, 0),
+                LocalDateTime.of(2027, 1, 3, 12, 0));
+    }
+
+    @Test
+    void hyphenatedCheckoutCorrectionKeepsCheckInUnchanged() {
+        when(publicDataGateway.getAvailability(LocalDateTime.of(2026, 8, 20, 14, 0),
+                LocalDateTime.of(2026, 8, 22, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(2)));
+        ChatRequest request = new ChatRequest();
+        request.setQuestion("Change check-out to 22/08/2026 12:00");
+        request.setBookingState(pendingDeluxeBooking());
+        ChatResponse response = service.askWithAction(request, "hyphen");
+        assertEquals("CREATE_RESERVATION_CONFIRM", response.getAction());
+        assertEquals(LocalDateTime.of(2026, 8, 22, 12, 0),
+                ((ChatReservationPayload) response.getPayload()).getCheckOut());
+    }
+
+    private ChatBotService serviceAt(String instant) {
+        return new ChatBotService(inputPolicy, new ChatIntentClassifier(inputPolicy),
+                new ChatPrivacyRedactor(), new ChatResponsePolicy(), semanticBookingFallback,
+                geminiChatClient, publicDataGateway, Clock.fixed(Instant.parse(instant), ZoneOffset.UTC));
+    }
+
+    @Test
+    void timesBeforeDatesArePairedOnceInStayOrder() {
+        when(publicDataGateway.getAvailability(LocalDateTime.of(2026, 8, 15, 14, 0),
+                LocalDateTime.of(2026, 8, 17, 12, 0)))
+                .thenReturn(List.of(deluxeAvailability(2)));
+        ChatResponse response = service.askWithAction(
+                "Đặt 1 phòng Deluxe từ 14:00 ngày 15/08/2026 đến 12:00 ngày 17/08/2026 cho 2 người lớn", "time-before-date");
+        assertEquals("CREATE_RESERVATION_CONFIRM", response.getAction());
+        verify(publicDataGateway).getAvailability(LocalDateTime.of(2026, 8, 15, 14, 0),
+                LocalDateTime.of(2026, 8, 17, 12, 0));
+    }
+
+    @Test
+    void invalidDateCorrectionNeverReconfirmsThePreviousStay() {
+        ChatRequest request = new ChatRequest();
+        request.setQuestion("Change check-out to 31/02/2027 12:00");
+        request.setBookingState(pendingDeluxeBooking());
+        ChatResponse response = service.askWithAction(request, "invalid-correction");
+        assertEquals("CONTINUE_RESERVATION", response.getAction());
+        assertTrue(response.getAnswer().contains("không hợp lệ"));
+        verifyNoInteractions(publicDataGateway, geminiChatClient);
     }
 
     private AvailabilityResponse suiteAvailability(int maxGuests) {

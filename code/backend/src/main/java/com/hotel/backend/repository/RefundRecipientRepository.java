@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Optional;
 
 public interface RefundRecipientRepository extends JpaRepository<RefundRecipient, String> {
+    List<RefundRecipient> findByReservationIdOrderByProvidedAtDescIdDesc(long reservationId);
+    Optional<RefundRecipient> findByIdAndReservationId(String id, long reservationId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT r FROM RefundRecipient r WHERE r.reservation.id = :reservationId AND r.status IN :statuses")
@@ -36,5 +38,6 @@ public interface RefundRecipientRepository extends JpaRepository<RefundRecipient
             @Param("reservationIds") Collection<Long> reservationIds,
             @Param("statuses") Collection<RefundRecipientStatus> statuses);
 
-    Optional<RefundRecipient> findByPaymentRefundId(String paymentRefundId);
+    @Query("SELECT r.recipient FROM PaymentRefund r WHERE r.id = :paymentRefundId")
+    Optional<RefundRecipient> findByPaymentRefundId(@Param("paymentRefundId") String paymentRefundId);
 }

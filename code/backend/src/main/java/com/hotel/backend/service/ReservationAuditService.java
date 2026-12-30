@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.hotel.backend.constant.AuditNotificationStatus;
 import com.hotel.backend.constant.AuditScope;
+import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.ReservationAuditAction;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.constant.UserType;
@@ -52,8 +53,14 @@ public class ReservationAuditService {
 
     private final ReservationAuditLogRepository repository;
     private final AuditNotificationOutboxRepository outboxRepository;
+    private final com.hotel.backend.scheduled.MaintenancePollGate pollGate;
     private final UserRepository userRepository;
     private final ObjectMapper objectMapper;
+    private final com.hotel.backend.repository.MediaAssetRepository mediaAssets;
+
+    private ReservationAuditLogResponse response(ReservationAuditLog log) {
+        return ReservationAuditLogResponse.from(log, url -> mediaAssets.findReceiptIdByUrl(url).orElse(null));
+    }
 
     @Value("${app.audit-alert.recipients:}")
     private String configuredAlertRecipients;
@@ -156,7 +163,7 @@ public class ReservationAuditService {
         }
 
         Actor actor = actorOverride != null ? actorOverride : currentActor();
-        Instant occurredAt = Instant.now();
+        Instant occurredAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         ReservationAuditLog audit = ReservationAuditLog.builder()
                 .reservationId(reservation != null ? reservation.getId() : null)
                 .reservationCode(reservation != null ? reservation.getReservationCode() : null)
@@ -189,6 +196,20 @@ public class ReservationAuditService {
         return audit;
     }
 
+    public void recordDeskTransition(Reservation booking, ReservationAuditAction action, ReservationStatus before,
+                                    long netPaid, String message) {
+        record(booking, "RESERVATION", booking.getId().toString(), action, message, Map.of("status", before.name()),
+                Map.of("status", booking.getStatus().name()), Map.of("reservationVersion", booking.getVersion(),
+                        "netPaid", netPaid), null, null);
+    }
+
+    public void recordCorrection(Reservation booking, ReservationAuditLog original, ReservationStatus before,
+                                 String message, String reason) {
+        record(booking, "RESERVATION", booking.getId().toString(), ReservationAuditAction.RESERVATION_CORRECTED,
+                message, Map.of("status", before.name()), Map.of("status", booking.getStatus().name()),
+                Map.of("sourceAuditId", original.getId(), "reason", reason), null, "RESERVATION_CORRECTION:" + original.getId());
+    }
+
     private void enqueueAlert(ReservationAuditLog audit) {
         ObjectNode payload = objectMapper.createObjectNode();
         payload.put("auditId", audit.getId());
@@ -217,6 +238,7 @@ public class ReservationAuditService {
                     .createdAtUtc(now)
                     .updatedAtUtc(now)
                     .build());
+            pollGate.wakeAfterCommit();
         }
     }
 
@@ -246,7 +268,7 @@ public class ReservationAuditService {
     public List<ReservationAuditLogResponse> getByReservation(Long reservationId) {
         return repository.findByReservationIdOrderByOccurredAtUtcDescIdDesc(reservationId).stream()
                 .filter(log -> log.getAction() == null || !HIDDEN_AUDIT_ACTIONS.contains(log.getAction()))
-                .map(ReservationAuditLogResponse::from)
+                .map(this::response)
                 .toList();
     }
 
@@ -325,7 +347,7 @@ public class ReservationAuditService {
                 Math.max(0, page),
                 Math.min(Math.max(1, size), 100),
                 Sort.by(Sort.Order.desc("occurredAtUtc"), Sort.Order.desc("id")));
-        return repository.findAll(specification, pageable).map(ReservationAuditLogResponse::from);
+        return repository.findAll(specification, pageable).map(this::response);
     }
 
     @Transactional(readOnly = true)

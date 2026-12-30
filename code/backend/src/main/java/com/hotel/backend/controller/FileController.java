@@ -39,7 +39,8 @@ public class FileController {
     private final MediaAssetService mediaAssetService;
     private final PaymentRefundService paymentRefundService;
 
-    @Operation(summary = "Upload media", description = "Upload validated images; REFUND_PROOFS also accepts PDF")
+    @org.springframework.transaction.annotation.Transactional(rollbackFor = Exception.class)
+    @Operation(summary = "Upload media", description = "Upload validated images, including refund receipts")
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasRole('ADMIN')"
             + " or (hasRole('STAFF') and #folder == T(com.hotel.backend.constant.UploadFolder).REFUND_PROOFS)"
@@ -48,12 +49,23 @@ public class FileController {
             @RequestParam("file") MultipartFile file,
             @RequestParam("folder") UploadFolder folder,
             @RequestParam(value = "refundId", required = false) String refundId,
+            @RequestParam(value = "previousProofAssetId", required = false) Long previousProofAssetId,
+            @RequestParam(value = "changeReason", required = false) String changeReason,
             Authentication authentication) throws IOException {
 
         if (folder == UploadFolder.REFUND_PROOFS
                 && (refundId == null || refundId.isBlank())) {
             throw new ValidationException(
                     "refundId không được để trống khi tải minh chứng hoàn tiền");
+        }
+
+        User currentUser = authentication != null
+                && authentication.getPrincipal() instanceof User user ? user : null;
+        if (folder == UploadFolder.REFUND_PROOFS) {
+            paymentRefundService.checkProofUploadAllowed(refundId.trim(), previousProofAssetId, changeReason, currentUser);
+            if ("application/pdf".equalsIgnoreCase(file.getContentType())) {
+                throw new ValidationException("Minh chứng hoàn tiền phải là ảnh JPEG, PNG hoặc WebP");
+            }
         }
 
         String principal = authentication == null ? "anonymous" : authentication.getName();
@@ -82,18 +94,16 @@ public class FileController {
             throw exception;
         }
 
-        if (folder == UploadFolder.REFUND_PROOFS) {
-            User currentUser = authentication != null
-                    && authentication.getPrincipal() instanceof User user ? user : null;
-            paymentRefundService.attachManualTransferProof(
-                    refundId.trim(), asset.getId(), currentUser);
-        }
-
         Map<String, Object> result = new LinkedHashMap<>();
+        if (folder == UploadFolder.REFUND_PROOFS) {
+            var refund = paymentRefundService.attachManualTransferProof(
+                    refundId.trim(), asset.getId(), previousProofAssetId, changeReason, currentUser);
+            result.put("refundVersion", refund.getRefundVersion());
+        }
         result.put("status", 200);
         result.put("assetId", asset.getId());
-        result.put("url", image.url());
-        result.put("objectKey", image.objectKey());
+        result.put("url", folder == UploadFolder.REFUND_PROOFS ? asset.receiptPath() : image.url());
+        if (folder != UploadFolder.REFUND_PROOFS) result.put("objectKey", image.objectKey());
         result.put("contentType", image.contentType());
         result.put("size", image.size());
         result.put("width", image.width());

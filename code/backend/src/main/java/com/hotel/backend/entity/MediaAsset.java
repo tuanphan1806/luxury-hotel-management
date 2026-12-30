@@ -70,6 +70,10 @@ public class MediaAsset extends AbstractEntity<Long> {
     @Column(name = "deleted_at")
     private LocalDateTime deletedAt;
 
+    public String receiptPath() {
+        return "/api/refund-proofs/" + getId();
+    }
+
     @Version
     @Builder.Default
     @Column(nullable = false)

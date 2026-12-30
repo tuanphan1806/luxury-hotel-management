@@ -29,6 +29,7 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -180,6 +181,32 @@ class CheckoutReconciliationRequestServiceTest {
     }
 
     @Test
+    void linkedReceiptMustResolveTheWholeDiscrepancyBeforeApproval() {
+        User admin = admin();
+        CheckoutReconciliationResolutionRequest resolution = new CheckoutReconciliationResolutionRequest();
+        resolution.setApprove(true);
+        resolution.setCorrectionType(CheckoutCorrectionType.LINK_EXISTING_PAYMENT);
+        resolution.setPaymentProviderEventId("provider-event-41");
+        resolution.setPaymentTransactionId("payment-41");
+        resolution.setReasonCode("PROVIDER_EVENT_RECOVERED");
+        resolution.setNote("Receipt matches the original QR, but the final balance has changed.");
+        when(requestRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(pending));
+        when(reservationRepository.findByIdForUpdate(42L)).thenReturn(Optional.of(reservation));
+        when(reservationService.getCheckoutReconciliation(42L, admin))
+                .thenReturn(mismatch(70_000L, 0L), mismatch(70_000L, 41_000L));
+
+        assertThatThrownBy(() -> service.resolve(11L, resolution, admin))
+                .isInstanceOfSatisfying(AppException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INVALID_REQUEST))
+                .hasMessageContaining("chưa giải quyết hết sai lệch");
+
+        verify(sePayService).linkCheckoutPayment(eq("provider-event-41"), any(), eq(admin), eq(42L));
+        verify(requestRepository, never()).save(any());
+        assertThat(pending.getStatus()).isEqualTo(CheckoutReconciliationRequestStatus.PENDING);
+        assertThat(pending.getCorrectionDetailJson()).isNull();
+    }
+
+    @Test
     void adminCannotUseExceptionQueueToRewriteFees() {
         User admin = admin();
         CheckoutReconciliationResolutionRequest resolution = new CheckoutReconciliationResolutionRequest();
@@ -203,13 +230,42 @@ class CheckoutReconciliationRequestServiceTest {
     }
 
     @Test
+    void refreshLocksOncePerReservationBeforeReadingTheFinalPage() {
+        var page = org.springframework.data.domain.PageRequest.of(0, 20);
+        var status = CheckoutReconciliationRequestStatus.PENDING;
+        when(requestRepository.findPendingReservationIds(any())).thenReturn(List.of(42L, 42L));
+        when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of());
+        when(requestRepository.findByStatusOrderByCreatedAtUtcAsc(status, page))
+                .thenReturn(org.springframework.data.domain.Page.empty());
+        service.list(status, page, admin());
+        var order = org.mockito.Mockito.inOrder(requestRepository);
+        order.verify(requestRepository).findPendingReservationIds(any());
+        order.verify(requestRepository).findPendingByReservationIdForUpdate(42L);
+        order.verify(requestRepository).findByStatusOrderByCreatedAtUtcAsc(status, page);
+    }
+
+    @Test
+    void refreshDoesNotDependOnFormerStaffKeepingTheirOldPermissions() {
+        requester.setType(UserType.CUSTOMER);
+        var page = org.springframework.data.domain.PageRequest.of(0, 20);
+        var status = CheckoutReconciliationRequestStatus.PENDING;
+        when(requestRepository.findPendingReservationIds(any())).thenReturn(List.of(42L));
+        when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of(pending));
+        when(requestRepository.findByStatusOrderByCreatedAtUtcAsc(status, page))
+                .thenReturn(org.springframework.data.domain.Page.empty());
+        when(reservationService.reconciliationForAutoClose(42L)).thenReturn(mismatch(500_000L, 400_000L));
+        service.list(status, page, admin());
+        verify(reservationService, never()).getCheckoutReconciliation(42L, requester);
+    }
+
+    @Test
     void automaticResolutionIsNoOpWhenThereIsNoPendingRequest() {
         when(requestRepository.findPendingByReservationIdForUpdate(42L)).thenReturn(List.of());
 
         int resolved = service.resolvePendingAutomatically(42L, "PAYMENT_SUCCEEDED");
 
         assertThat(resolved).isZero();
-        verify(reservationService, never()).getCheckoutReconciliation(any(), any());
+        verify(reservationService, never()).reconciliationForAutoClose(any());
     }
 
     @Test
@@ -224,11 +280,12 @@ class CheckoutReconciliationRequestServiceTest {
                 .build();
         when(requestRepository.findPendingByReservationIdForUpdate(42L))
                 .thenReturn(List.of(pending));
-        when(reservationService.getCheckoutReconciliation(42L, requester))
+        when(reservationService.reconciliationForAutoClose(42L))
                 .thenReturn(matched);
 
         int resolved = service.resolvePendingAutomatically(42L, "CASH_PAYMENT_SUCCEEDED");
 
+        verify(auditService).recordSystem(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         assertThat(resolved).isEqualTo(1);
         assertThat(pending.getStatus())
                 .isEqualTo(CheckoutReconciliationRequestStatus.RESOLVED_AUTOMATICALLY);
@@ -249,7 +306,7 @@ class CheckoutReconciliationRequestServiceTest {
         CheckoutReconciliationResponse mismatch = mismatch(500_000L, 400_000L);
         when(requestRepository.findPendingByReservationIdForUpdate(42L))
                 .thenReturn(List.of(pending));
-        when(reservationService.getCheckoutReconciliation(42L, requester))
+        when(reservationService.reconciliationForAutoClose(42L))
                 .thenReturn(mismatch);
 
         int resolved = service.resolvePendingAutomatically(42L, "CASH_PAYMENT_SUCCEEDED");

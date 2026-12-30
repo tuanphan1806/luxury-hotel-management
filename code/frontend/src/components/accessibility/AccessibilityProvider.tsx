@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
 const ACCESSIBILITY_STORAGE_KEY = "hotel_accessibility_preferences";
@@ -61,7 +62,7 @@ export function AccessibilityProvider({ children }: Readonly<{ children: React.R
   const [isReady, setIsReady] = useState(false);
 
   useEffect(() => {
-    const stored = parsePreferences(localStorage.getItem(ACCESSIBILITY_STORAGE_KEY));
+    const stored = parsePreferences(browserLocal.getItem(ACCESSIBILITY_STORAGE_KEY));
     setPreferences(stored);
     applyPreferences(stored);
     setIsReady(true);
@@ -79,14 +80,14 @@ export function AccessibilityProvider({ children }: Readonly<{ children: React.R
   const updatePreferences = useCallback((next: Partial<AccessibilityPreferences>) => {
     setPreferences((current) => {
       const updated = { ...current, ...next };
-      localStorage.setItem(ACCESSIBILITY_STORAGE_KEY, JSON.stringify(updated));
+      browserLocal.setItem(ACCESSIBILITY_STORAGE_KEY, JSON.stringify(updated));
       applyPreferences(updated);
       return updated;
     });
   }, []);
 
   const resetPreferences = useCallback(() => {
-    localStorage.setItem(ACCESSIBILITY_STORAGE_KEY, JSON.stringify(defaultPreferences));
+    browserLocal.setItem(ACCESSIBILITY_STORAGE_KEY, JSON.stringify(defaultPreferences));
     setPreferences(defaultPreferences);
     applyPreferences(defaultPreferences);
   }, []);

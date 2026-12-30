@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import {
   accountLabel,
@@ -55,6 +56,7 @@ function MetricCard({ label, value, hint, tone = "navy" }: {
 }
 
 export default function BusinessDayPanel({ embedded = false }: { embedded?: boolean }) {
+  const { localize } = useLanguage();
   const [businessDate, setBusinessDate] = useState(() => defaultBusinessDate());
   const [preview, setPreview] = useState<BusinessDayClose | null>(null);
   const [history, setHistory] = useState<PageResult<BusinessDayClose>>(emptyPage());
@@ -185,7 +187,7 @@ export default function BusinessDayPanel({ embedded = false }: { embedded?: bool
       {
         label: "Chốt ca tiền mặt",
         detail: progress.shiftsReady
-          ? `Đã tổng hợp chênh lệch ${formatVnd(preview.cashVarianceAmount)}`
+          ? localize("Đã kết thúc ca theo sổ. Tiền thực tế được kiểm đếm ngoài phần mềm.", "Shifts closed on the ledger. Cash is counted outside the system.")
           : `Còn ${preview.openShiftCount} ca chưa đóng`,
         complete: progress.shiftsReady,
         href: "/dashboard/statistics?tab=cashier",
@@ -201,7 +203,7 @@ export default function BusinessDayPanel({ embedded = false }: { embedded?: bool
         ready: progress.closeReady,
       },
     ];
-  }, [preview]);
+  }, [localize, preview]);
 
   const openCloseDialog = () => {
     if (!preview?.closeAllowed || preview.closed) return;
@@ -280,7 +282,7 @@ export default function BusinessDayPanel({ embedded = false }: { embedded?: bool
           <dl className="mt-4 grid gap-3 text-sm">
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/8 pb-3"><dt className="text-[#66727C]">{preview.closed ? "Nghĩa vụ hoàn tại lúc khóa" : "Nghĩa vụ hoàn đang mở hiện tại"}</dt><dd className="font-bold text-[#0F2A43]">{formatVnd(preview.pendingRefundPayableAmount)}</dd></div>
             <div className="flex items-center justify-between gap-4 border-b border-[#0F2A43]/8 pb-3"><dt className="text-[#66727C]">Tiền chưa xác định</dt><dd className={`font-bold ${preview.unreconciledFundsBalance ? "text-rose-700" : "text-emerald-700"}`}>{formatVnd(preview.unreconciledFundsBalance)}</dd></div>
-            <div className="flex items-center justify-between gap-4"><dt className="text-[#66727C]">Chênh lệch tiền mặt</dt><dd className={`font-bold ${preview.cashVarianceAmount ? "text-rose-700" : "text-[#0F2A43]"}`}>{formatVnd(preview.cashVarianceAmount)}</dd></div>
+            <div className="flex items-center justify-between gap-4"><dt className="text-[#66727C]">{localize("Tổng chênh lệch đã ghi sổ (không xác nhận kiểm đếm)", "Recorded variance (does not confirm a cash count)")}</dt><dd className={`font-bold ${preview.cashVarianceAmount ? "text-rose-700" : "text-[#0F2A43]"}`}>{formatVnd(preview.cashVarianceAmount)}</dd></div>
           </dl>
         </article>
       </section>

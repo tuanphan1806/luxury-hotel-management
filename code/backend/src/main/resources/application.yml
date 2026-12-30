@@ -60,6 +60,8 @@ spring:
 management:
     endpoint:
         health:
+            probes:
+                enabled: true
             # Keep credentials and dependency details out of the public probe.
             show-details: never
     endpoints:
@@ -174,10 +176,15 @@ app:
             api-key: ${CLOUDINARY_API_KEY:}
             api-secret: ${CLOUDINARY_API_SECRET:}
             folder: ${CLOUDINARY_FOLDER:hotel-media}
-    # Dùng chung SendGrid với kênh xác thực; tránh lưu hai bộ credential trùng nhau.
+    email:
+        provider: ${EMAIL_PROVIDER:sendgrid}
+        brevo-api-key: ${BREVO_API_KEY:}
+        brevo-webhook-secret: ${BREVO_WEBHOOK_SECRET:}
+        from-email: ${EMAIL_FROM_EMAIL:${spring.sendgrid.from-email:}}
+    # Both delivery channels use the selected provider and verified sender.
     transactional-email:
         api-key: ${spring.sendgrid.api-key:}
-        from-email: ${spring.sendgrid.from-email:}
+        from-email: ${app.email.from-email:}
         templates:
             password-reset: ${PASSWORD_RESET_SENDGRID_TEMPLATE_ID:}
             booking-confirmation: ${BOOKING_CONFIRMATION_SENDGRID_TEMPLATE_ID:}
@@ -187,7 +194,7 @@ app:
         recipients: ${AUDIT_ALERT_RECIPIENTS:}
         batch-size: ${AUDIT_ALERT_BATCH_SIZE:25}
         delivery-interval-ms: ${AUDIT_ALERT_DELIVERY_INTERVAL_MS:30000}
-        processing-timeout-minutes: ${AUDIT_ALERT_PROCESSING_TIMEOUT_MINUTES:10}
+        processing-timeout-minutes: ${AUDIT_ALERT_PROCESSING_TIMEOUT_MINUTES:2}
     monitoring:
         refund-pending-threshold-minutes: ${MONITORING_REFUND_PENDING_THRESHOLD_MINUTES:60}
         reconciliation-stale-threshold-minutes: ${MONITORING_RECONCILIATION_STALE_THRESHOLD_MINUTES:15}

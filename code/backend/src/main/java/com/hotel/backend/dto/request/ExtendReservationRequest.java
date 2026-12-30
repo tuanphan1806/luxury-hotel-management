@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
 
+import com.hotel.backend.dto.response.ExtensionPreview;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
@@ -14,4 +15,8 @@ public class ExtendReservationRequest {
 
     @Size(max = 500, message = "Ghi chú gia hạn không được quá 500 ký tự")
     private String reason;
+
+    // Older integrations submit the absolute checkout without a preview.
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private ExtensionPreview expectedPreview;
 }

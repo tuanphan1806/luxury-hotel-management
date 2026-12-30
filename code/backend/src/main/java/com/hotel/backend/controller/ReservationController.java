@@ -1,5 +1,8 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.response.DepositRecovery;
+import com.hotel.backend.entity.User;
+import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
@@ -133,6 +136,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     @Operation(summary = "Create atomic walk-in reservation",
             description = "Atomically creates the stay, assigns physical rooms and guests, and checks in. CASH is atomic; optional SEPAY failure leaves the stay checked in without duplicating it on retry.")
+    @PostMapping("/walk-in/v2/quote")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<com.hotel.backend.service.ReservationCreationUseCases.WalkInQuote> quoteWalkIn(
+            @Valid @RequestBody CreateWalkInCheckedInRequest request,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        return ApiResponse.success(reservationService.quoteWalkIn(request, currentUser));
+    }
+
     @PostMapping("/walk-in/v2")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     @ResponseStatus(HttpStatus.CREATED)
@@ -234,6 +245,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     // ── Customer/Staff: xem chi tiết đặt phòng ───────────────────────────────
     @Operation(summary = "Get detail Reservation", description = "API retrieve reservation detail by id")
+    @GetMapping(value = "/{id}", params = "depositRecovery")
+    public ApiResponse<DepositRecovery> depositRecovery(
+            @PathVariable Long id,
+            @RequestHeader(value = "X-Guest-Token", required = false) String guestToken,
+            @AuthenticationPrincipal User currentUser) {
+        return ApiResponse.success(reservationService.depositRecovery(id, currentUser, guestToken));
+    }
+
     @GetMapping("/{id}")
     // @PreAuthorize("hasAuthority('reservation:read')")
     public ApiResponse<ReservationResponse> getReservation(
@@ -506,6 +525,13 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
                 reservationId -> reservationService.getReservation(
                         Long.valueOf(reservationId), currentUser, null));
         return ApiResponse.success("Check-out thành công", response);
+    }
+
+    @PostMapping("/{id}/extend/preview")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ExtensionPreview> previewExtension(
+            @PathVariable Long id, @Valid @RequestBody ExtendReservationRequest request) {
+        return ApiResponse.success(reservationService.previewExtension(id, request));
     }
 
     @Operation(
