@@ -71,6 +71,14 @@ public class LocalUploadStorage implements UploadStorage {
         }
     }
 
+    @Override
+    public byte[] readLegacyReceipt(String objectKey) throws IOException {
+        Path target = resolveInsideRoot(objectKey).toRealPath();
+        Path receipts = storageRoot.resolve("refund_proofs").toRealPath();
+        if (!receipts.startsWith(storageRoot.toRealPath()) || !target.startsWith(receipts)) throw new IOException("Invalid receipt reference");
+        return Files.readAllBytes(target);
+    }
+
     private Path resolveInsideRoot(String objectKey) {
         if (objectKey == null || objectKey.isBlank() || objectKey.startsWith("/") || objectKey.startsWith("\\")) {
             throw new IllegalArgumentException("Invalid upload object key");

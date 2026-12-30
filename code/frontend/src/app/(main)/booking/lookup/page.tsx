@@ -2,15 +2,18 @@
 
 import React, { Suspense, useEffect, useMemo, useState } from "react";
 import axios from "axios";
+import { bookingMessage, receiptMessage } from "@/lib/booking-messages";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { publicApiClient } from "@/lib/api";
-import { saveGuestReservationToken } from "@/lib/guest-reservation-token";
+import { getGuestReservationToken, saveGuestReservationToken } from "@/lib/guest-reservation-token";
 import RefundRecipientForm, {
+  savedRecipientFields,
   type RefundDestinationStatus,
   type RefundRoute,
 } from "@/components/refunds/RefundRecipientForm";
-import RefundProgressCard, { type CustomerRefund } from "@/components/refunds/RefundProgressCard";
+import RefundProgressCard, { focusRefundDetails, type CustomerRefund } from "@/components/refunds/RefundProgressCard";
 import { clearIdempotencyKey, getOrCreateIdempotencyKey } from "@/lib/idempotency";
 import BankAccountFields from "@/components/forms/BankAccountFields";
 import ViewportModal from "@/components/UI/ViewportModal";
@@ -31,9 +34,13 @@ type Reservation = {
   checkIn: string;
   checkOut: string;
   totalAmount: number;
+  paidAmount?: number;
+  paymentPlan?: string;
+  requiredInitialPayment?: number;
   guestCount?: number;
   status: "PAYMENT_PENDING" | "DRAFT" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
   cancellationReason?: string;
+  rejectedByStaff?: boolean;
   refundableAmount?: number;
   refundRoute?: RefundRoute;
   refundDestinationStatus?: RefundDestinationStatus;
@@ -43,17 +50,6 @@ type Reservation = {
 };
 
 const formatVND = (value?: number) => Number(value || 0).toLocaleString("vi-VN") + " đ";
-
-const reservationStatusLabel: Record<Reservation["status"], string> = {
-  PAYMENT_PENDING: "Chờ thanh toán",
-  DRAFT: "Chờ khách sạn xác nhận",
-  CONFIRMED: "Đã xác nhận",
-  CANCELLATION_PENDING: "Đang chờ duyệt hủy",
-  CANCELLED: "Đã hủy",
-  CHECKED_IN: "Đã nhận phòng",
-  CHECKED_OUT: "Đã trả phòng",
-  NO_SHOW: "Không đến",
-};
 
 const getApiErrorMessage = (error: unknown, fallback: string) =>
   axios.isAxiosError<{ message?: string }>(error)
@@ -73,11 +69,55 @@ const formatDateTime = (value?: string) => {
 };
 
 function GuestBookingLookupContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const legacyToken = searchParams.get("token") || "";
-  const [token, setToken] = useState("");
-  const [tokenResolved, setTokenResolved] = useState(false);
+  const legacyToken = searchParams?.get("token") || "";
+  const [token, setToken] = useState<string | null>(null);
+  useEffect(() => {
+    function readLink(navigated = false) {
+      const url = new URL(window.location.href);
+      const supplied = new URLSearchParams(url.hash.slice(1)).get("token") || url.searchParams.get("token");
+      if (supplied) {
+        setToken(supplied);
+        // Scrub the address on the same history entry without discarding the router's state.
+        const entry = { ...window.history.state };
+        delete entry.guestLookupReservationId;
+        entry.guestRefundFocus = new URLSearchParams(url.hash.slice(1)).get("refund") === "1";
+        window.history.replaceState(entry, "", url.pathname);
+        return;
+      }
+      // Only this tab can restore a previously verified booking on reload.
+      const id = window.history.state?.guestLookupReservationId;
+      let restored = "";
+      if (Number.isSafeInteger(id) && id > 0) {
+        try { restored = getGuestReservationToken(id) || ""; } catch { /* Storage is optional. */ }
+      }
+      // Removing a legacy query parameter also triggers a Next.js navigation update.
+      setToken((current) => restored || (navigated ? "" : current ?? ""));
+    }
+    readLink();
+    const onNavigation = (event: Event) => {
+      // A fragment navigation may fire popstate first. Ignore its delayed hashchange
+      // after the token has already been consumed and removed from the address.
+      if (event instanceof HashChangeEvent && event.newURL !== window.location.href) return;
+      readLink(true);
+    };
+    window.addEventListener("hashchange", onNavigation);
+    window.addEventListener("popstate", onNavigation);
+    return () => {
+      window.removeEventListener("hashchange", onNavigation);
+      window.removeEventListener("popstate", onNavigation);
+    };
+  }, [legacyToken]);
+
+  // All drafts and in-flight callbacks belong to this link only.
+  return <GuestBookingDetails key={token} token={token} />;
+}
+
+function GuestBookingDetails({ token }: { token: string | null }) {
+  const { localeTag, localize } = useLanguage();
+  const container = React.useRef<HTMLDivElement>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [canRetry, setCanRetry] = useState(false);
   const [reservation, setReservation] = useState<Reservation | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
@@ -90,54 +130,86 @@ function GuestBookingLookupContent() {
   const [cancelError, setCancelError] = useState("");
   const [isCancelConfirmationOpen, setIsCancelConfirmationOpen] = useState(false);
 
+  const saveAccount: React.ComponentProps<typeof RefundRecipientForm>["onSaved"] = recipient =>
+    setReservation(current => current && current.id === reservation?.id
+      ? { ...current, ...savedRecipientFields(current.refunds, recipient) } : current);
+
   const canCancel = useMemo(
     () => reservation?.status === "DRAFT" || reservation?.status === "CONFIRMED",
     [reservation?.status]
   );
 
   useEffect(() => {
-    // Link mới dùng URL fragment để secret không bao giờ được gửi tới web server.
-    // Query token vẫn được đọc để các email cũ tiếp tục hoạt động.
-    const fragmentToken = new URLSearchParams(window.location.hash.slice(1)).get("token") || "";
-    setToken(fragmentToken || legacyToken);
-    window.history.replaceState(null, "", window.location.pathname);
-    setTokenResolved(true);
-  }, [legacyToken]);
-
-  useEffect(() => {
+    if (token === null) return;
+    if (!token) {
+      setReservation(null);
+      setIsLoading(false);
+      setCanRetry(false);
+      setError(localize("Hãy dùng liên kết tra cứu trong email đặt phòng.", "Use the lookup link in your booking email."));
+      return;
+    }
+    const controller = new AbortController();
+    setIsLoading(true);
+    setError("");
+    setCanRetry(false);
+    setReservation(null);
     const loadReservation = async () => {
-      if (!tokenResolved) return;
-      if (!token) {
-        router.replace("/my-bookings");
-        return;
-      }
-
       try {
         const response = await publicApiClient.post("/api/reservations/lookup", null, {
           headers: { "X-Guest-Token": token },
+          signal: controller.signal,
         });
-        const nextReservation = response.data?.data;
+        if (controller.signal.aborted) return;
+        let nextReservation = response.data?.data;
         if (!nextReservation?.id) {
           throw new Error("Không tìm thấy đặt phòng.");
         }
-        saveGuestReservationToken(nextReservation.id, token);
+        try {
+          // Lookup identifies the booking. Its detail endpoint additionally supplies net paid.
+          if (nextReservation.paidAmount == null) {
+            const detail = await publicApiClient.get(`/api/reservations/${nextReservation.id}`, {
+              headers: { "X-Guest-Token": token }, signal: controller.signal,
+            });
+            const latest = detail.data?.data;
+            if (latest?.id === nextReservation.id && latest.status) nextReservation = latest;
+          }
+        } catch { /* Keep the verified lookup, without inferring a payment. */ }
+        if (controller.signal.aborted) return;
+        try {
+          saveGuestReservationToken(nextReservation.id, token);
+          window.history.replaceState({ ...window.history.state, guestLookupReservationId: nextReservation.id }, "");
+        } catch { /* The open link still works when browser storage is unavailable. */ }
         setReservation(nextReservation);
       } catch (error: unknown) {
+        if (controller.signal.aborted) return;
+        const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+        setCanRetry(status === undefined || status === 408 || status === 429 || status >= 500);
         setError(getApiErrorMessage(error, "Không thể tải thông tin đặt phòng từ link này."));
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     };
 
-    loadReservation();
-  }, [router, token, tokenResolved]);
+    void loadReservation();
+    return () => controller.abort();
+  }, [token, attempt, localize]);
+
+  useEffect(() => {
+    if (!reservation || !window.history.state?.guestRefundFocus) return;
+    const frame = requestAnimationFrame(() => {
+      focusRefundDetails(container.current);
+      window.history.replaceState({ ...window.history.state, guestRefundFocus: false }, "");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reservation]);
 
   const handleCancel = async () => {
     if (!reservation || !token || !canCancel) return;
-    if (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
+    const hasBank = Boolean(bankCode || accountNumber || accountHolderName);
+    if (hasBank && (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
       || bankName.trim().length < 2
       || !/^\d{6,24}$/.test(accountNumber)
-      || accountHolderName.trim().length < 2) {
+      || accountHolderName.trim().length < 2)) {
       setCancelError("Vui lòng nhập đầy đủ và đúng thông tin tài khoản nhận hoàn tiền.");
       return;
     }
@@ -149,12 +221,12 @@ function GuestBookingLookupContent() {
         `/api/reservations/cancel/${reservation.id}`,
         {
           cancellationReason: cancelReason,
-          refundRecipient: {
+          refundRecipient: hasBank ? {
             bankCode: bankCode.trim().toUpperCase(),
             bankName: bankName.trim(),
             accountNumber,
             accountHolderName: accountHolderName.trim().toLocaleUpperCase("vi-VN"),
-          },
+          } : undefined,
         },
         {
           headers: {
@@ -165,6 +237,7 @@ function GuestBookingLookupContent() {
       );
       clearIdempotencyKey(operationScope);
       const cancelledReservation = response.data?.data;
+      if (cancelledReservation && cancelledReservation.id !== reservation.id) throw new Error("Booking mismatch");
       setReservation(cancelledReservation || { ...reservation, status: "CANCELLATION_PENDING", cancellationReason: cancelReason });
       setIsCancelConfirmationOpen(false);
     } catch (error: unknown) {
@@ -175,10 +248,11 @@ function GuestBookingLookupContent() {
   };
 
   const requestCancelConfirmation = () => {
-    if (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
+    const hasBank = Boolean(bankCode || accountNumber || accountHolderName);
+    if (hasBank && (!/^[A-Z0-9]{2,20}$/.test(bankCode.trim().toUpperCase())
       || bankName.trim().length < 2
       || !/^\d{6,24}$/.test(accountNumber)
-      || accountHolderName.trim().length < 2) {
+      || accountHolderName.trim().length < 2)) {
       setCancelError("Vui lòng nhập đầy đủ và đúng thông tin tài khoản nhận hoàn tiền.");
       return;
     }
@@ -188,10 +262,10 @@ function GuestBookingLookupContent() {
 
   return (
     <div className="min-h-screen bg-[#F1F0EA] px-4 py-28 sm:px-6">
-      <div className="mx-auto max-w-4xl space-y-6">
+      <div ref={container} className="mx-auto max-w-4xl space-y-6">
         <div className="space-y-3">
-          <p className="text-xs font-bold uppercase tracking-[0.24em] text-[#80632F]">Guest booking</p>
-          <h1 className="font-serif text-4xl font-bold text-primary-navy">Tra cứu đặt phòng</h1>
+          <p className="text-xs font-bold uppercase tracking-[0.24em] text-[#80632F]">{localize("Khách đặt không đăng nhập", "Guest booking")}</p>
+          <h1 className="font-serif text-4xl font-bold text-primary-navy">{localize("Tra cứu đặt phòng", "Booking lookup")}</h1>
         </div>
 
         {isLoading ? (
@@ -201,24 +275,26 @@ function GuestBookingLookupContent() {
         ) : error ? (
           <div className="space-y-4 border border-rose-200 bg-white p-8 shadow-sm">
             <p className="text-sm font-semibold text-rose-700">{error}</p>
-            <Link href="/rooms" className="inline-flex bg-primary-navy px-5 py-3 text-xs font-bold uppercase tracking-widest text-white">
-              Đặt phòng mới
-            </Link>
+            {canRetry && (
+              <button type="button" onClick={() => setAttempt((value) => value + 1)} className="rounded-lg bg-primary-navy px-5 py-3 text-sm font-bold text-white">{localize("Thử lại", "Retry")}</button>
+            )}
+            <Link href="/support" className="block w-fit py-2 text-sm font-bold text-primary-navy underline">{localize("Liên hệ lễ tân", "Contact reception")}</Link>
           </div>
-        ) : reservation ? (
+        ) : reservation && token ? (
           <div className="space-y-6">
             <div className="border border-[#0F2A43]/10 bg-white shadow-sm">
               <div className="flex flex-col gap-4 border-b border-[#0F2A43]/10 bg-[#101417] p-6 text-white sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <p className="text-xs font-bold uppercase tracking-[0.22em] text-[#C8A35B]">Booking code</p>
-                  <h2 className="mt-2 font-serif text-3xl font-bold">{reservation.reservationCode}</h2>
+                  <p className="text-xs font-bold uppercase tracking-[0.22em] text-[#C8A35B]">{localize("Mã đặt phòng", "Booking code")}</p>
+                  <h2 className="mt-2 break-all font-serif text-3xl font-bold">{reservation.reservationCode}</h2>
                 </div>
                 <span className="w-fit border border-white/20 px-3 py-1 text-xs font-bold uppercase tracking-widest">
-                  {reservationStatusLabel[reservation.status]}
+                  {bookingMessage(reservation, localize)}
                 </span>
               </div>
 
-              <div className="grid gap-5 p-6 text-sm sm:grid-cols-2">
+              <p className="px-6 pt-4 text-sm font-bold text-[#0F2A43]">{receiptMessage(reservation, localize, localeTag)}</p>
+            <div className="grid gap-5 p-6 text-sm sm:grid-cols-2">
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-[#66727C]">Khách hàng</p>
                   <p className="mt-1 font-semibold text-[#0F2A43]">{reservation.customerName || "-"}</p>
@@ -260,7 +336,7 @@ function GuestBookingLookupContent() {
               <p className="rounded-lg border border-violet-200 bg-violet-50 p-4 text-sm font-medium text-violet-800">Yêu cầu hủy đang chờ khách sạn duyệt.</p>
             ) : reservation.status === "CANCELLED" ? (
               <div className="border border-rose-200 bg-rose-50 p-5 text-sm font-semibold text-rose-800">
-                Đặt phòng đã hủy. {reservation.cancellationReason || ""}
+                {reservation.rejectedByStaff ? "Khách sạn đã từ chối đặt phòng." : "Đặt phòng đã hủy."} {reservation.cancellationReason || ""}
               </div>
             ) : canCancel ? (
               <div className="space-y-4 border border-[#0F2A43]/10 bg-white p-6 shadow-sm">
@@ -275,9 +351,10 @@ function GuestBookingLookupContent() {
                   />
                 </label>
                 <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4" aria-labelledby="guest-cancel-refund-title">
-                  <h3 id="guest-cancel-refund-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">Tài khoản nhận hoàn tiền *</h3>
+                  <h3 id="guest-cancel-refund-title" className="text-xs font-bold uppercase tracking-wider text-amber-950">Tài khoản nhận hoàn tiền (có thể bổ sung sau)</h3>
                   <p className="mb-3 mt-1 text-xs leading-5 text-amber-900">Thông tin được dùng nếu khách sạn duyệt hoàn qua QR. Không cung cấp OTP, PIN hoặc mật khẩu.</p>
                   <BankAccountFields
+                    required={false}
                     disabled={isCancelling}
                     bankCode={bankCode}
                     bankName={bankName}
@@ -309,7 +386,7 @@ function GuestBookingLookupContent() {
               </div>
             )}
 
-            <RefundProgressCard refunds={reservation.refunds} />
+            <RefundProgressCard reservationId={reservation.id} refunds={reservation.refunds} guestToken={token} onSaved={saveAccount} />
 
             {reservation.refundRoute === "MIXED" && (
               <div className="rounded-xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-900">
@@ -318,18 +395,14 @@ function GuestBookingLookupContent() {
               </div>
             )}
 
-            {(reservation.refundRoute === "MANUAL_BANK_TRANSFER" || reservation.refundRoute === "MIXED") && (
+            {!reservation.refunds?.length && (reservation.refundRoute === "MANUAL_BANK_TRANSFER" || reservation.refundRoute === "MIXED") && (
               <RefundRecipientForm
                 reservationId={reservation.id}
                 route={reservation.refundRoute}
                 status={reservation.refundDestinationStatus}
                 bankSummary={reservation.refundBankSummary}
                 guestToken={token}
-                onSaved={(recipient) => setReservation((current) => current ? {
-                  ...current,
-                  refundDestinationStatus: recipient.refundDestinationStatus || "SUBMITTED",
-                  refundBankSummary: recipient.refundBankSummary,
-                } : current)}
+                onSaved={saveAccount}
               />
             )}
 

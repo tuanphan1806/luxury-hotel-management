@@ -24,7 +24,7 @@ class FileStorageServiceTest {
 
     private final CapturingStorage storage = new CapturingStorage();
     private final FileStorageService service = new FileStorageService(
-            storage,
+            storage, org.mockito.Mockito.mock(com.hotel.backend.repository.RefundProofContentRepository.class),
             5 * 1024 * 1024,
             6000,
             6000,
@@ -110,7 +110,7 @@ class FileStorageServiceTest {
     @Test
     void rejectsDecodedImageAbovePixelPolicy() throws IOException {
         byte[] png = createImage("png", 20, 20);
-        FileStorageService strict = new FileStorageService(storage, 5 * 1024 * 1024, 100, 100, 300);
+        FileStorageService strict = new FileStorageService(storage, org.mockito.Mockito.mock(com.hotel.backend.repository.RefundProofContentRepository.class), 5 * 1024 * 1024, 100, 100, 300);
 
         ValidationException error = assertThrows(ValidationException.class, () -> strict.store(
                 new MockMultipartFile("file", "large-pixels.png", "image/png", png),
@@ -120,19 +120,12 @@ class FileStorageServiceTest {
     }
 
     @Test
-    void storesValidatedPdfForRefundProofWithoutImageDimensions() throws IOException {
-        byte[] pdf = "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
-                .getBytes(StandardCharsets.US_ASCII);
-
-        FileStorageService.StoredImage result = service.store(
-                new MockMultipartFile("file", "refund-proof.pdf", "application/pdf", pdf),
-                UploadFolder.REFUND_PROOFS);
-
-        assertEquals("application/pdf", result.contentType());
-        assertTrue(result.objectKey().matches("refund_proofs/[0-9a-f-]{36}\\.pdf"));
-        assertNull(result.width());
-        assertNull(result.height());
-        assertArrayEquals(pdf, storage.content);
+    void refundProofRequiresAnImageEvenForAGenericFileContentType() {
+        byte[] pdf = "%PDF-1.7\n%%EOF\n".getBytes(StandardCharsets.US_ASCII);
+        assertThrows(ValidationException.class, () -> service.store(
+                new MockMultipartFile("file", "receipt", "application/octet-stream", pdf),
+                UploadFolder.REFUND_PROOFS));
+        assertNull(storage.content);
     }
 
     @Test
@@ -143,7 +136,7 @@ class FileStorageServiceTest {
                 new MockMultipartFile("file", "avatar.pdf", "application/pdf", pdf),
                 UploadFolder.AVATAR));
 
-        assertTrue(error.getMessage().contains("minh chứng hoàn tiền"));
+        assertTrue(error.getMessage().contains("ảnh"));
         assertNull(storage.content);
     }
 

@@ -335,6 +335,15 @@ public class ReservationAddOnService {
             Reservation reservation,
             LocalDateTime newCheckOut,
             int newMultiplier) {
+        return priceExtension(reservation, newCheckOut, newMultiplier, true);
+    }
+
+    public ExtensionAdjustment previewExtension(Reservation reservation, LocalDateTime checkOut, int cycles) {
+        return priceExtension(reservation, checkOut, cycles, false);
+    }
+
+    private ExtensionAdjustment priceExtension(Reservation reservation, LocalDateTime newCheckOut,
+                                                int newMultiplier, boolean apply) {
         if (newMultiplier < 1) {
             throw new AppException(
                     ErrorCode.INVALID_REQUEST,
@@ -364,14 +373,15 @@ public class ReservationAddOnService {
                     .setScale(2);
             BigDecimal delta = newTotal.subtract(oldTotal);
 
-            order.setPricingMultiplier(newMultiplier);
-            order.setBillableQuantity(newBillableQuantity);
-            order.setTotalPrice(newTotal);
-            orderRepository.save(order);
             if (order.getStatus() == ReservationServiceStatus.CONFIRMED) {
                 additionalCharge = additionalCharge.add(delta);
             }
             updatedOrders++;
+            if (!apply) continue;
+            order.setPricingMultiplier(newMultiplier);
+            order.setBillableQuantity(newBillableQuantity);
+            order.setTotalPrice(newTotal);
+            orderRepository.save(order);
 
             auditService.record(
                     reservation,
@@ -558,6 +568,9 @@ public class ReservationAddOnService {
     }
 
     private void validateCanRequestInStay(Reservation reservation, User currentUser) {
+        if (reservation.getActualCheckOut() != null) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Các căn đã trả hết. Chỉ còn đối soát dịch vụ đã yêu cầu.");
+        }
         boolean operator = isOperator(currentUser);
         boolean allowed = operator
                 ? List.of(ReservationStatus.CONFIRMED, ReservationStatus.CHECKED_IN)
@@ -647,10 +660,11 @@ public class ReservationAddOnService {
     }
 
     private int requireGuestCount(Reservation reservation) {
-        if (reservation.getGuestCount() == null || reservation.getGuestCount() < 1) {
-            throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn chưa có số khách hợp lệ");
+        int count = reservation.inHouseGuestCount(reservation.getRoomTypes());
+        if (count < 1) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn không còn khách để thêm dịch vụ.");
         }
-        return reservation.getGuestCount();
+        return count;
     }
 
     private void requireOperator(User user) {

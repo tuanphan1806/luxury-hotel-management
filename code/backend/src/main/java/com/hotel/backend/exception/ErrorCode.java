@@ -15,6 +15,7 @@ public enum ErrorCode {
 
     // ── Reservation ──────────────────────────────────────────
     RESERVATION_NOT_FOUND(5001, "Không tìm thấy đặt phòng", HttpStatus.NOT_FOUND),
+    RESERVATION_CORRECTION_CONFLICT(5024, "Không thể sửa thao tác đặt phòng này", HttpStatus.CONFLICT),
     RESERVATION_CODE_DUPLICATE(5002, "Mã đặt phòng đã tồn tại", HttpStatus.CONFLICT),
     RESERVATION_INVALID_DATE(5003, "Thời gian check-out phải sau thời gian check-in", HttpStatus.BAD_REQUEST),
     RESERVATION_CHECKIN_PAST(5004, "Thời gian check-in phải sau thời điểm hiện tại", HttpStatus.BAD_REQUEST),
@@ -77,6 +78,9 @@ public enum ErrorCode {
     PRICING_QUOTE_MISMATCH(5084, "Báo giá không khớp với thông tin đặt phòng", HttpStatus.CONFLICT),
 
     // ── Cashier shifts / cash ledger ─────────────────────────
+    FINAL_QR_EXPIRED(5085, "Mã QR đã hết hạn hoặc đã hủy. Hãy tải lại đơn trước khi tạo mã mới.", HttpStatus.CONFLICT),
+    DESK_OPERATOR_CHANGED(5086, "Tài khoản đã đổi. Hãy tải lại trang và kiểm tra lịch sử trước khi tiếp tục.", HttpStatus.CONFLICT),
+    CASHIER_SHIFT_CHANGED(5087, "Ca thu ngân đã thay đổi. Hãy kiểm tra lại ca và số tiền trước khi xác nhận.", HttpStatus.CONFLICT),
     CASHIER_SHIFT_REQUIRED(5090, "Cần mở ca thu ngân trước khi thao tác tiền mặt", HttpStatus.CONFLICT),
     CASHIER_SHIFT_ALREADY_OPEN(5091, "Bạn đang có một ca thu ngân chưa đóng", HttpStatus.CONFLICT),
     CASHIER_SHIFT_NOT_FOUND(5092, "Không tìm thấy ca thu ngân", HttpStatus.NOT_FOUND),

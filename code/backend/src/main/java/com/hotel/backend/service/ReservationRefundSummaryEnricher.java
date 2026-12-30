@@ -91,9 +91,10 @@ public class ReservationRefundSummaryEnricher {
                         Comparator.nullsLast(Comparator.reverseOrder())))
                 .map(ReservationRefundResponse::from)
                 .toList());
-        boolean hasManualBank = refundRows.stream().anyMatch(
+        var activeRows = refundRows.stream().filter(r -> r.getStatus() != RefundStatus.CANCELLED).toList();
+        boolean hasManualBank = activeRows.stream().anyMatch(
                 refund -> refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER);
-        boolean hasCash = refundRows.stream().anyMatch(
+        boolean hasCash = activeRows.stream().anyMatch(
                 refund -> refund.getChannel() == RefundChannel.CASH_AT_COUNTER);
         response.setRefundRoute(hasManualBank && hasCash
                 ? RefundRoute.MIXED
@@ -103,12 +104,13 @@ public class ReservationRefundSummaryEnricher {
                 ? RefundRoute.CASH_AT_COUNTER
                 : RefundRoute.NONE);
 
-        PaymentRefund manualSummary = refundRows.stream()
+        PaymentRefund manualSummary = activeRows.stream()
                 .filter(refund -> refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER
+                        && (refund.getRecipient() != null || !refund.isRecipientLocked())
                         && List.of(RefundStatus.AWAITING_CUSTOMER_INFO,
                         RefundStatus.READY_FOR_MANUAL_TRANSFER).contains(refund.getStatus()))
                 .findFirst()
-                .orElseGet(() -> refundRows.stream()
+                .orElseGet(() -> activeRows.stream()
                         .filter(refund -> refund.getChannel() == RefundChannel.MANUAL_BANK_TRANSFER)
                         .max(Comparator.comparing(PaymentRefund::getUpdatedAt,
                                 Comparator.nullsLast(Comparator.naturalOrder())))
@@ -118,11 +120,13 @@ public class ReservationRefundSummaryEnricher {
             return response;
         }
         RefundRecipient recipient = manualSummary.getRecipient();
-        response.setRefundDestinationStatus(recipient == null
-                ? RefundDestinationStatus.REQUIRED
-                : recipient.getStatus() == RefundRecipientStatus.VERIFIED
-                ? RefundDestinationStatus.VERIFIED
-                : RefundDestinationStatus.SUBMITTED);
+        if (recipient == null) {
+            response.setRefundDestinationStatus(manualSummary.isRecipientLocked()
+                    ? RefundDestinationStatus.NOT_REQUIRED : RefundDestinationStatus.REQUIRED);
+        } else {
+            response.setRefundDestinationStatus(recipient.getStatus() == RefundRecipientStatus.VERIFIED
+                    ? RefundDestinationStatus.VERIFIED : RefundDestinationStatus.SUBMITTED);
+        }
         response.setRefundBankSummary(recipient != null
                 ? recipient.getBankName() + " ****" + recipient.getAccountNumberLast4()
                 : null);

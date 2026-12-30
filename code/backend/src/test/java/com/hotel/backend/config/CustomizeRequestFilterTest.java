@@ -4,13 +4,12 @@ import com.hotel.backend.repository.InvalidatedTokenRepository;
 import com.hotel.backend.repository.UserTokenRepository;
 import com.hotel.backend.service.JwtService;
 import com.hotel.backend.service.UserServiceDetail;
-import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 class CustomizeRequestFilterTest {
 
@@ -32,6 +31,15 @@ class CustomizeRequestFilterTest {
     }
 
     @Test
+    void shouldSkipJwtFilterOnlyForPublicRoomTypeReads() {
+        assertThat(shouldNotFilter("GET", "/api/room-types")).isTrue();
+        assertThat(shouldNotFilter("GET", "/api/room-types/")).isTrue();
+        assertThat(shouldNotFilter("GET", "/api/room-types/42")).isTrue();
+        assertThat(shouldNotFilter("GET", "/api/room-types/admin")).isFalse();
+        assertThat(shouldNotFilter("PUT", "/api/room-types/42")).isFalse();
+    }
+
+    @Test
     void shouldSkipJwtFilterOnlyForPublicAddOnCatalogReads() {
         assertThat(shouldNotFilter("GET", "/api/add-on-services")).isTrue();
         assertThat(shouldNotFilter("GET", "/api/add-on-services/")).isTrue();
@@ -48,9 +56,6 @@ class CustomizeRequestFilterTest {
     }
 
     private boolean shouldNotFilter(String method, String uri) {
-        HttpServletRequest request = mock(HttpServletRequest.class);
-        when(request.getMethod()).thenReturn(method);
-        when(request.getRequestURI()).thenReturn(uri);
-        return filter.shouldNotFilter(request);
+        return filter.shouldNotFilter(new MockHttpServletRequest(method, uri));
     }
 }

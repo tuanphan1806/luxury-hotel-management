@@ -26,6 +26,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -50,11 +51,75 @@ class AuthorizationMatrixIntegrationTest {
     private String staffToken;
     private String customerToken;
 
+    @Test
+    void oldCancellationFormCanNoLongerLinkBookings() throws Exception {
+        String path = "/api/reservation-operations/1/replacement";
+        String body = """
+                {"cancellationId":1,"code":"RES-TEST","consent":"Khách đồng ý"}
+                """;
+        for (String token : List.of(staffToken, adminToken)) {
+            mockMvc.perform(post(path).header("Authorization", bearer(token))
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isGone())
+                    .andExpect(jsonPath("$.message").isNotEmpty());
+        }
+        mockMvc.perform(post(path).header("Authorization", bearer(customerToken)))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void onlyAdminCanRevealRefundAccountsOrAskForACorrection() throws Exception {
+        String base = "/api/reservation-operations/1";
+        for (String path : List.of("/refunds/test/recipient-account", "/recipient-history", "/recipient-history/test")) {
+            mockMvc.perform(get(base + path)).andExpect(status().isUnauthorized());
+            for (String token : List.of(staffToken, customerToken)) {
+                mockMvc.perform(get(base + path).header("Authorization", bearer(token))).andExpect(status().isForbidden());
+            }
+        }
+        mockMvc.perform(get(base + "/recipient-history").header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk()).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
+        for (String token : List.of(staffToken, customerToken)) {
+            mockMvc.perform(post(base + "/refunds/test/recipient-correction").header("Authorization", bearer(token))
+                    .contentType(MediaType.APPLICATION_JSON).content("{\"version\":1,\"confirmedUnpaid\":true}"))
+                    .andExpect(status().isForbidden());
+        }
+    }
+
     @BeforeEach
     void createUsers() {
         adminToken = tokenFor(createUser(UserType.ADMIN), UserType.ADMIN);
         staffToken = tokenFor(createUser(UserType.STAFF), UserType.STAFF);
         customerToken = tokenFor(createUser(UserType.CUSTOMER), UserType.CUSTOMER);
+    }
+
+    @Test
+    void onlyAdminCanPauseOrResumeRefundContact() throws Exception {
+        String path = "/api/reservation-operations/1/refunds/test/recipient-contact";
+        for (boolean paused : List.of(true, false)) {
+            String body = "{\"version\":0,\"paused\":" + paused + ",\"reason\":\"Khách chưa phản hồi\"}";
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+            for (String token : List.of(staffToken, customerToken)) {
+                mockMvc.perform(post(path).header("Authorization", bearer(token))
+                        .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+            }
+        }
+    }
+
+    @Test
+    void fullRoomTypeCatalogRequiresAnAuthenticatedAdmin() throws Exception {
+        String catalog = "/api/room-types/admin";
+        mockMvc.perform(get(catalog).header("Authorization", bearer(adminToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray());
+        for (String token : List.of(staffToken, customerToken)) {
+            mockMvc.perform(get(catalog).header("Authorization", bearer(token)))
+                    .andExpect(status().isForbidden());
+        }
+        mockMvc.perform(get(catalog)).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/room-types"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray());
     }
 
     /** STAFF chỉ xem cấu hình phòng, không được xóa phòng thuộc management. */

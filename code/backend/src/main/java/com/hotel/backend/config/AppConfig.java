@@ -12,18 +12,13 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
-import com.hotel.backend.service.EmailDeliveryGateway;
-import com.hotel.backend.service.SendGridEmailDeliveryGateway;
 import com.hotel.backend.service.UserServiceDetail;
-import com.sendgrid.SendGrid;
 
 import lombok.RequiredArgsConstructor;
 
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import static org.springframework.security.config.http.SessionCreationPolicy.STATELESS;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.annotation.Order;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -68,21 +63,26 @@ public SecurityFilterChain securityFilterChain(
        
             .requestMatchers(HttpMethod.POST, "/auth/logout").authenticated()
             .requestMatchers("/auth/**").permitAll()
-            .requestMatchers("/actuator/health", "/actuator/info", "/v3/**", "/swagger-ui*/*swagger-initializer*", "/swagger-ui*/**", "/favicon.ico").permitAll()
+            .requestMatchers("/actuator/health", "/actuator/health/readiness", "/actuator/info", "/v3/**", "/swagger-ui*/*swagger-initializer*", "/swagger-ui*/**", "/favicon.ico").permitAll()
             .requestMatchers("/actuator/**").hasRole("ADMIN")
+            .requestMatchers("/uploads/refund_proofs/**").denyAll()
+            .requestMatchers(HttpMethod.GET, "/api/refund-proofs/{id}").permitAll()
             .requestMatchers(HttpMethod.GET, "/uploads/**").permitAll()
             .requestMatchers(HttpMethod.GET, "/facilities/**", "/room_types/**", "/galeries/**",
                     "/avatar/**", "/add_on_services/**").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/chat").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/contact-messages").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/payments/sepay/webhook").permitAll()
+            .requestMatchers(HttpMethod.POST, "/api/email/brevo/webhook").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/payments/result/*").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/payments/result/*/abandon").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/payments/cash").hasAnyRole("ADMIN", "STAFF")
             .requestMatchers(HttpMethod.POST, "/api/payments/refund").hasAnyRole("ADMIN", "STAFF")
+            .requestMatchers(HttpMethod.GET, "/api/payments/refunds/{id}/recipient").permitAll()
+            .requestMatchers(HttpMethod.PUT, "/api/payments/refunds/{id}/recipient").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/payments/**").authenticated()
             .requestMatchers(HttpMethod.POST, "/api/payments/create").permitAll()
-            .requestMatchers(HttpMethod.GET, "/api/room-types/**").permitAll()
+            .requestMatchers(CustomizeRequestFilter.PUBLIC_ROOM_TYPE_READS).permitAll()
             .requestMatchers(HttpMethod.GET, "/api/facilities/**").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/galleries/**").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/add-on-services/**").permitAll()
@@ -93,6 +93,8 @@ public SecurityFilterChain securityFilterChain(
             .requestMatchers(HttpMethod.GET, "/api/reviews/room-type/**").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/rooms/available").permitAll()
             .requestMatchers(HttpMethod.GET, "/api/reservations/availability").permitAll()
+            .requestMatchers(HttpMethod.GET, "/api/booking-notices/{id}").permitAll()
+            .requestMatchers(HttpMethod.PUT, "/api/booking-notices/{id}").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/reservations/lookup").permitAll()
             .requestMatchers(HttpMethod.POST, "/api/pricing/quote").permitAll()
             // Đặt rule /my trước /{id}; nếu không "my" có thể bị xem như
@@ -132,38 +134,6 @@ public SecurityFilterChain securityFilterChain(
         return new ProviderManager(authProvider);
     }
 
-
-    @Value("${spring.sendgrid.api-key:}")
-    private String verificationSendgridApiKey;
-
-    @Value("${app.transactional-email.api-key:}")
-    private String transactionalSendgridApiKey;
-
-    @Bean
-    @Qualifier("verificationSendGrid")
-    public SendGrid verificationSendGrid() {
-        return new SendGrid(verificationSendgridApiKey);
-    }
-
-    @Bean
-    @Qualifier("transactionalSendGrid")
-    public SendGrid transactionalSendGrid() {
-        return new SendGrid(transactionalSendgridApiKey);
-    }
-
-    @Bean
-    @Qualifier("verificationEmailDeliveryGateway")
-    public EmailDeliveryGateway verificationEmailDeliveryGateway(
-            @Qualifier("verificationSendGrid") SendGrid sendGrid) {
-        return new SendGridEmailDeliveryGateway(sendGrid);
-    }
-
-    @Bean
-    @Qualifier("transactionalEmailDeliveryGateway")
-    public EmailDeliveryGateway transactionalEmailDeliveryGateway(
-            @Qualifier("transactionalSendGrid") SendGrid sendGrid) {
-        return new SendGridEmailDeliveryGateway(sendGrid);
-    }
 
     @Bean
     public PasswordEncoder passwordEncoder() {

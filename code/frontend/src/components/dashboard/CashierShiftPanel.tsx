@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import {
   type CashierShift,
@@ -64,28 +65,35 @@ function SummaryCard({
     gold: "text-[#8E6B2E]",
   }[tone];
   return (
-    <div className="bg-white px-4 py-4 sm:px-5">
+    <div className="min-w-0 bg-white px-4 py-4 sm:px-5">
       <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#7A858E]">
         {label}
       </p>
-      <p className={`mt-2 font-serif text-xl font-bold ${color}`}>{value}</p>
+      <p className={`mt-2 break-words font-serif text-xl font-bold ${color}`}>{value}</p>
     </div>
   );
 }
 
 function ShiftSummary({ shift }: { shift: CashierShift }) {
+  const { localize } = useLanguage();
   return (
     <div className="grid gap-px bg-[#0F2A43]/8 sm:grid-cols-2 xl:grid-cols-5">
-      <SummaryCard label="Thu bằng tiền mặt" value={formatVnd(shift.cashIncomeAmount)} tone="green" />
-      <SummaryCard label="Thu qua chuyển khoản" value={formatVnd(shift.transferIncomeAmount)} tone="green" />
-      <SummaryCard label="Hoàn bằng tiền mặt" value={formatVnd(shift.cashRefundAmount)} tone="red" />
-      <SummaryCard label="Hoàn qua chuyển khoản" value={formatVnd(shift.transferRefundAmount)} tone="red" />
-      <SummaryCard label="Doanh thu thực nhận" value={formatVnd(shift.netAmount)} tone="gold" />
+      <SummaryCard label={localize("Thu bằng tiền mặt", "Cash received")} value={formatVnd(shift.cashIncomeAmount)} tone="green" />
+      <SummaryCard label={localize("Thu qua chuyển khoản", "Bank transfers received")} value={formatVnd(shift.transferIncomeAmount)} tone="green" />
+      <SummaryCard label={localize("Hoàn bằng tiền mặt", "Cash refunds")} value={formatVnd(shift.cashRefundAmount)} tone="red" />
+      <SummaryCard label={localize("Hoàn qua chuyển khoản", "Bank refunds")} value={formatVnd(shift.transferRefundAmount)} tone="red" />
+      <SummaryCard label={localize("Thu ròng", "Net receipts")} value={formatVnd(shift.netAmount)}
+        tone={shift.netAmount < 0 ? "red" : "gold"} />
+      <p className="col-span-full bg-white px-4 py-2 text-xs leading-5 text-[#52616E]">
+        {localize("Tiền mặt theo ca, chuyển khoản theo khung giờ. Không cộng các ca trùng giờ.",
+          "Cash belongs to this shift. Transfers cover the time window. Do not add overlapping shifts.")}
+      </p>
     </div>
   );
 }
 
 function MovementRow({ movement }: { movement: CashMovement }) {
+  const { localize } = useLanguage();
   const incoming = movement.direction === "IN";
   return (
     <article className="grid gap-3 border-t border-[#0F2A43]/8 px-4 py-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-center sm:px-5">
@@ -98,10 +106,10 @@ function MovementRow({ movement }: { movement: CashMovement }) {
                 : "bg-rose-50 text-rose-700"
             }`}
           >
-            {incoming ? "Thu tiền" : "Hoàn tiền"}
+            {movement.movementType === "CASH_IN" ? localize("Cấp quỹ", "Cash in") : movement.movementType === "CASH_OUT" ? localize("Chi quỹ", "Cash out") : incoming ? "Thu tiền" : "Hoàn tiền"}
           </span>
           <p className="font-bold text-[#0F2A43]">
-            {movementLabel(movement.movementType)}
+            {movementLabel(movement.movementType, localize)}
           </p>
         </div>
         {movement.reservationCode && (
@@ -116,6 +124,7 @@ function MovementRow({ movement }: { movement: CashMovement }) {
       <div className="text-xs leading-5 text-[#66727C]">
         <p>{dateTime(movement.occurredAtUtc)}</p>
         <p>{movement.createdByName}</p>
+        {movement.movementType === "CASH_IN" && <p className="break-words">{movement.reason}</p>}
       </div>
       <p
         className={`text-right font-serif text-lg font-bold ${
@@ -292,11 +301,7 @@ export default function CashierShiftPanel({
   };
 
   const visibleCashMovements = (shift: CashierShift) =>
-    shift.movements.filter(
-      (movement) =>
-        movement.movementType === "CASH_PAYMENT"
-        || movement.movementType === "CASH_REFUND",
-    );
+    shift.movements;
 
   return (
     <section
@@ -659,6 +664,12 @@ export default function CashierShiftPanel({
             </div>
             <div className="lux-scrollbar min-h-0 overflow-y-auto">
               <ShiftSummary shift={selected} />
+              {adminView && selected.status === "OPEN" && (
+                <DrawerFunding key={selected.id} shift={selected} refresh={async () => {
+                  await viewShift(selected);
+                  await reload();
+                }} />
+              )}
               <div className="px-5 py-4">
                 <h3 className="font-serif text-xl font-bold text-[#0F2A43]">
                   Giao dịch tiền mặt
@@ -682,4 +693,41 @@ export default function CashierShiftPanel({
       </ViewportModal>
     </section>
   );
+}
+
+function DrawerFunding({shift, refresh}: {shift: CashierShift; refresh: () => Promise<void>}) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const field = "min-h-11 w-full rounded-lg border border-[#D8DDE1] px-3 text-sm";
+  return <details className="border-t px-5 py-3 text-sm">
+    <summary className="cursor-pointer py-2 font-bold">Bổ sung quỹ từ két ngoài quầy</summary>
+    <form className="grid gap-3" onSubmit={async event => {
+      event.preventDefault();
+      if (busy) return;
+      const form = event.currentTarget;
+      const data = new FormData(form);
+      const fundingReference = String(data.get("reference")).trim();
+      const scope = "fund:" + shift.id + ":" + fundingReference;
+      setBusy(true);
+      setMessage("");
+      try {
+        await apiClient.post(`/api/accounting/cashier-shifts/${shift.id}/cash-in`,
+          {amount: Number(data.get("amount")), reason: data.get("reason"), fundingReference, externalHandoverConfirmed: true},
+          {headers: {"Idempotency-Key": getOrCreateIdempotencyKey(scope)}});
+        clearIdempotencyKey(scope);
+        form.reset();
+        setMessage("Đã ghi nhận cấp quỹ. Kiểm tra số dư trước khi giao tiền.");
+        await refresh();
+      } catch (e) {
+        setMessage(getApiErrorMessage(e, "Kiểm tra chứng từ và sổ quỹ trước khi tiếp tục."));
+      } finally { setBusy(false); }
+    }}>
+      <label>Số tiền cấp (₫)<input required name="amount" className={field} type="number" min="1" step="1" /></label>
+      <label>Mã chứng từ cấp quỹ<input required name="reference" className={field} maxLength={80} /></label>
+      <label>Lý do<input required name="reason" className={field} minLength={5} maxLength={300} /></label>
+      <label><input required type="checkbox" /> Đã đối chiếu chứng từ và giao tiền từ két ngoài quầy cho {shift.openedByName} · {shift.shiftCode}</label>
+      {message && <p role="status">{message}</p>}
+      <button disabled={busy} className="min-h-11 rounded-lg bg-[#0F2A43] px-4 text-white">Xác nhận cấp quỹ</button>
+    </form>
+  </details>;
 }

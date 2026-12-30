@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  confirmsWorkShiftClose,
   formatShiftTime,
   groupWorkSchedulesByDate,
   isCheckInAvailable,
@@ -43,6 +44,18 @@ const schedule: WorkSchedule = {
 };
 
 describe("work schedule helpers", () => {
+  it("confirms an interrupted checkout only for the same assignment, session and drawer", () => {
+    const target = { ...schedule, sessionId: 12, cashierShiftId: 14 };
+    const closed = { ...target, sessionStatus: "CLOSED" as const };
+    expect(confirmsWorkShiftClose(target, closed)).toBe(true);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionStatus: "AUTO_CLOSED" })).toBe(true);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionStatus: "ACTIVE" })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, id: 2 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionId: 9 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, cashierShiftId: 10 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, null)).toBe(false);
+  });
+
   it("keeps shift template wall-clock times timezone-free", () => {
     expect(formatShiftTime("06:00:00")).toBe("06:00");
     expect(formatShiftTime("22:00:00")).toBe("22:00");

@@ -46,6 +46,20 @@ feature/*, fix/*, refactor/*, test/*, docs/*, chore/*
 
 For a hotfix, branch from `main`, demo and verify the fix, merge it into both `main` and `develop`, deploy `main`, and then delete the hotfix branch.
 
+## Dependency updates
+
+Dependabot opens pull requests against the default branch. The branch check accepts
+this path only for pull requests opened by GitHub's Dependabot bot from this
+repository under `dependabot/maven/code/backend/` or
+`dependabot/npm_and_yarn/code/frontend/`. A contributor using the same prefix
+must use the normal promotion flow. All tests, code scanning and branch
+protections still apply. There is no automatic merge.
+
+Review Spring Boot and springdoc together, and keep Tailwind and its PostCSS plugin
+aligned. Version updates for these pairs are grouped. Check compatibility even
+when only one library has a new release. Preserve security overrides and any
+manual fixes when regenerating the lockfile.
+
 ## Commit and pull-request policy
 
 - Use Conventional Commit subjects such as `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, or `chore:`.

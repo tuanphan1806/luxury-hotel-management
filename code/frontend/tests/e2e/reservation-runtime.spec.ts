@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
+import { requireIsolation } from '../qa/require-isolation';
+import { qaData } from "../qa/room-folio-stay";
+import { orderedQaRooms } from "../qa/fixture-rooms";
+import { createShiftStaff, openStaffShift } from '../qa/staff-shift';
 
 const QA_API = process.env.E2E_QA_API || "http://localhost:18080";
 const DEMO_PASSWORD = "123456";
@@ -11,6 +15,7 @@ type ApiEnvelope<T> = {
 
 type Room = {
   id: number;
+  roomTypeId: number;
   roomName: string;
   status: string;
   cleaningStatus: string;
@@ -42,6 +47,7 @@ type Reconciliation = {
   requiredAmount: number;
   acceptedAmount: number;
   outstandingAmount: number;
+  paymentRevision: string;
   status: "MATCHED" | "MISMATCH";
   blockingReasons: string[];
 };
@@ -64,9 +70,9 @@ function localDateTimeHoursFromNow(hours: number) {
   return parts.replace(" ", "T");
 }
 
-async function login(request: APIRequestContext, username: string) {
+async function login(request: APIRequestContext, username: string, password = DEMO_PASSWORD) {
   const response = await request.post(qaUrl("/auth/login"), {
-    data: { username, password: DEMO_PASSWORD },
+    data: { username, password },
   });
   expect(response.status()).toBe(200);
   const payload = await response.json() as { accessToken?: string };
@@ -75,6 +81,7 @@ async function login(request: APIRequestContext, username: string) {
 }
 
 test.describe("isolated runtime reservation and cash settlement", () => {
+  test.beforeAll(requireIsolation);
   test.describe.configure({ mode: "serial" });
 
   test.beforeEach(({}, testInfo) => {
@@ -82,10 +89,13 @@ test.describe("isolated runtime reservation and cash settlement", () => {
   });
 
   test("walk-in is atomic, fees replace instead of accumulate, payment and checkout are idempotent", async ({ request }) => {
-    const staffToken = await login(request, "staff1");
     const adminToken = await login(request, "admin");
+    const cashier = await createShiftStaff(request, adminToken);
+    const staffToken = await login(request, cashier.username, cashier.password);
     const staffHeaders = { Authorization: `Bearer ${staffToken}` };
     const adminHeaders = { Authorization: `Bearer ${adminToken}` };
+    const closeStaffShift = await openStaffShift(request, adminToken, staffToken);
+    try {
 
     const roomsResponse = await request.get(
       qaUrl("/api/rooms/search?status=AVAILABLE&cleaningStatus=CLEAN"),
@@ -94,7 +104,7 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     expect(roomsResponse.status()).toBe(200);
     const availableRooms = await roomsResponse.json() as Room[];
     expect(availableRooms.length).toBeGreaterThan(0);
-    const room = availableRooms[0];
+    const room = orderedQaRooms(availableRooms)[0];
 
     const suffix = randomUUID().slice(0, 8);
     const createKey = randomUUID();
@@ -197,6 +207,8 @@ test.describe("isolated runtime reservation and cash settlement", () => {
 
     const paymentKey = randomUUID();
     const paymentPayload = {
+      expectedAmount: before.outstandingAmount,
+      paymentRevision: before.paymentRevision,
       bookingId: reservationId,
       provider: "CASH",
       purpose: "FINAL_PAYMENT",
@@ -289,5 +301,65 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     const releasedRoom = await roomAfterCheckout.json() as Room;
     expect(releasedRoom.status).toBe("AVAILABLE");
     expect(releasedRoom.cleaningStatus).toBe("DIRTY");
+
+    const nextCustomer = {
+      fullName: `Khách tiếp theo QA ${suffix}`,
+      phone: `08${Date.now().toString().slice(-8)}`,
+      email: `qa-next-${suffix}@example.com`,
+      idCardNumber: `QB${Date.now().toString().slice(-10)}`,
+    };
+    const nextArrival = {
+      ...createPayload, customer: nextCustomer, checkOut: localDateTimeHoursFromNow(1),
+      rooms: [{ roomId: room.id, guests: [{ ...createPayload.rooms[0].guests[0], ...nextCustomer }] }],
+      paymentOption: "CASH",
+    };
+    const handOver = () => request.post(qaUrl("/api/reservations/walk-in/v2"), {
+      headers: { ...staffHeaders, "Idempotency-Key": randomUUID() },
+      data: nextArrival,
+    });
+    const setCleaning = async (cleaningStatus: string) => {
+      const { version } = await qaData<{version:number}>(await request.get(qaUrl(`/api/rooms/${room.id}`), {headers:staffHeaders}));
+      const response = await request.patch(qaUrl(`/api/rooms/${room.id}/cleaning-status`), {
+        headers: { ...staffHeaders, "Idempotency-Key": randomUUID() }, params: { cleaningStatus, expectedVersion: version },
+      });
+      expect(response.status()).toBe(200);
+    };
+    const arrival = localDateTimeHoursFromNow(1 / 60);
+    const publicCount = async (checkIn: string, checkOut: string) => {
+      const response = await request.get(qaUrl("/api/reservations/availability"), { params: { checkIn, checkOut } });
+      expect(response.status()).toBe(200);
+      const rows = (await response.json() as ApiEnvelope<{ roomTypeId: number; availableRooms: number }[]>).data;
+      return rows.find(row => row.roomTypeId === room.roomTypeId)!.availableRooms;
+    };
+    const end = localDateTimeHoursFromNow(2);
+    const futureStart = localDateTimeHoursFromNow(48);
+    const futureEnd = localDateTimeHoursFromNow(50);
+    const dirtyCount = await publicCount(arrival, end);
+    const futureCount = await publicCount(futureStart, futureEnd);
+    expect((await handOver()).status()).toBe(409);
+    await setCleaning("IN_PROGRESS");
+    expect((await handOver()).status()).toBe(409);
+    expect(await publicCount(arrival, end)).toBe(dirtyCount);
+    await setCleaning("CLEAN");
+    // A reservation is for a time slot. Handing over this exact room, above, requires it to be clean.
+    expect(await publicCount(arrival, end)).toBe(dirtyCount);
+    expect(await publicCount(futureStart, futureEnd)).toBe(futureCount);
+    const reviewed = await qaData<{ total: number; shiftId: number; operatorId: number }>(
+      await request.post(qaUrl("/api/reservations/walk-in/v2/quote"), { headers: staffHeaders, data: nextArrival }));
+    Object.assign(nextArrival, { paymentAmount: reviewed.total, expectedTotal: reviewed.total,
+      expectedShiftId: reviewed.shiftId, expectedOperatorId: reviewed.operatorId });
+    const nextStay = await handOver();
+    expect(nextStay.status(), await nextStay.text()).toBe(201);
+    const nextId = (await nextStay.json() as ApiEnvelope<WalkInResponse>).data.reservation.id;
+    expect(nextId).not.toBe(reservationId);
+    expect((await handOver()).status()).toBe(409);
+    const leave = await request.patch(qaUrl(`/api/reservations/check-out/${nextId}`), {
+      headers: { ...staffHeaders, "Idempotency-Key": randomUUID() },
+    });
+    expect(leave.status(), await leave.text()).toBe(200);
+    await setCleaning("CLEAN");
+    } finally {
+      await closeStaffShift();
+    }
   });
 });

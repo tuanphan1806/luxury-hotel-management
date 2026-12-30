@@ -134,6 +134,119 @@ class PricingV2LifecycleServiceTest {
     }
 
     @Test
+    void leavingDuringTheThirdCycleOnlyChangesTheAllowanceForLaterCycles() {
+        var rate = commitment.getRateProfile();
+        rate.setIncludedGuests(2);
+        rate.getRoomType().setMaxGuests(3);
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                rate, commitment.getStayPolicyVersion(), reservation.getCheckOut(), money("340000"),
+                money("0"), money("0"), 2, 4, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        var at = reservation.getCheckIn().plusHours(50);
+        var together = service.project(reservation, at).lines().get(0);
+        assertEquals(3, together.breakdown().packageCycles());
+        assertEquals(money("0"), together.finalExtraGuestCharge());
+        for (int firstToLeave : List.of(1, 3)) {
+            reservationLine.getRooms().clear();
+            reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_OUT)
+                    .departure(RoomDeparture.builder().departedAt(at).guestCount(firstToLeave).billedExtraGuests(0)
+                            .roomCharge(money("100000")).extraCharge(money("0")).build()).build());
+            assertEquals(together.finalExtraGuestCharge(), service.project(reservation, at.plusSeconds(1)).extraGuestCharge());
+            assertEquals(money(firstToLeave == 1 ? "50000" : "0"),
+                    service.project(reservation, at.plusHours(24)).extraGuestCharge());
+        }
+    }
+
+    @Test
+    void handedOverGuestsAreStillIncludedInTheLiveHeadcount() {
+        var rate = commitment.getRateProfile();
+        rate.setIncludedGuests(2);
+        rate.getRoomType().setMaxGuests(3);
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                rate, commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 3, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_IN)
+                .settlementTerms(new StayTerms(Map.of(), List.of(), 0, "2026-08-01T23:30", null, List.of(),
+                        new StayTerms.Price(170000, 0, 0, 2, 0, 1))).build());
+        var line = service.applyGuestDistributionCorrection(reservation, reservation.getCheckOut(),
+                Map.of(reservationLine.getId(), 4)).lines().get(0);
+        assertEquals(4, line.lineGuestCount());
+        assertEquals(money("0"), line.finalExtraGuestCharge());
+    }
+
+    @Test
+    void handoverLocksOnlyOneRoomEvenWithoutADepartureSnapshot() {
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 2, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservation.setTotalAmount(money("340000"));
+
+        var leftAt = LocalDateTime.of(2026, 8, 1, 22, 30);
+        assertEquals(money("140000"), service.project(reservation, leftAt).actualRoomCharge());
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_IN)
+                .settlementTerms(new StayTerms(Map.of(), List.of(), 0, leftAt.toString(), null, List.of(),
+                        new StayTerms.Price(70000, 0, 0, 1, 0, 1))).build());
+        assertEquals(money("240000"), service.project(reservation, reservation.getCheckOut()).projectedTotalAmount());
+        assertEquals(money("260000"), service.project(reservation, reservation.getCheckOut().plusHours(1)).projectedTotalAmount());
+    }
+
+    @Test
+    void releasedRoomCannotLendItsIncludedGuestAllowanceToARemainingRoom() {
+        var rate = commitment.getRateProfile();
+        rate.setIncludedGuests(2);
+        rate.getRoomType().setMaxGuests(3);
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                rate, commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 3, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_OUT)
+                .departure(RoomDeparture.builder().guestCount(1).billedExtraGuests(0)
+                        .roomCharge(money("70000")).extraCharge(money("0")).build()).build());
+        var projection = service.applyGuestDistributionCorrection(reservation, reservation.getCheckIn().plusHours(27),
+                Map.of(reservationLine.getId(), 3));
+        var line = projection.lines().get(0);
+        assertEquals(1, line.breakdown().extraGuestCount());
+        assertEquals(2, line.breakdown().packageCycles());
+        assertEquals(money("100000"), line.finalExtraGuestCharge());
+    }
+
+    @Test
+    void oneEarlyDepartureStaysAtItsActualRateWhileOtherRoomStaysOvernightOrLate() {
+        reservationLine.setQuantity(2);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("340000"), money("0"), money("0"), 2, 2, StayPackage.OVERNIGHT, money("340000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        reservation.setTotalAmount(money("340000"));
+
+        var leftAt = LocalDateTime.of(2026, 8, 1, 22, 30);
+        assertEquals(money("140000"), service.project(reservation, leftAt).actualRoomCharge());
+        // The release transaction applies the authoritative group projection at the instant of departure.
+        var latest = snapshot(2, RateSnapshotStage.ADJUSTMENT, PricingTransitionReason.ACTUAL_CHECKOUT,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), leftAt,
+                money("140000"), money("0"), money("-200000"), 2, 2);
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment, latest));
+        reservation.setTotalAmount(money("140000"));
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_OUT)
+                .departure(RoomDeparture.builder().departedAt(leftAt).guestCount(1).billedExtraGuests(0)
+                        .roomCharge(money("70000")).extraCharge(money("0")).build()).build());
+        assertEquals(money("240000"), service.project(reservation, reservation.getCheckOut()).projectedTotalAmount());
+        assertEquals(money("260000"), service.project(reservation, reservation.getCheckOut().plusHours(1)).projectedTotalAmount());
+    }
+
+    @Test
     void overnightCheckoutBeforeRefundLockRepricesActualUsageAndPersistsAdjustment() {
         LocalDateTime actualCheckout =
                 LocalDateTime.of(2026, 8, 1, 22, 30);
@@ -189,6 +302,32 @@ class PricingV2LifecycleServiceTest {
         assertEquals(money("40000"),
                 projection.earlyCheckoutAdjustment());
         assertEquals(StayPackage.HOURLY, projection.displayPackage());
+    }
+
+    @Test
+    void earlyArrivalEstimateDoesNotDiscountAnUnchangedTwoHourPackage() {
+        LocalDateTime arrival = LocalDateTime.of(2026, 11, 28, 15, 41);
+        LocalDateTime bookedStart = arrival.plusMinutes(23);
+        LocalDateTime bookedEnd = bookedStart.plusHours(2);
+        configureCommitment(bookedStart, bookedEnd, StayPackage.HOURLY, "70000");
+        reservation.setActualCheckIn(arrival);
+
+        // Staying until the booked end would cross into a third billable hour.
+        ReservationRateSnapshot checkIn = snapshot(
+                2, RateSnapshotStage.CHECK_IN, PricingTransitionReason.HOURLY_WINDOW,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), bookedEnd,
+                money("90000"), money("0"), money("20000"),
+                1, 1, StayPackage.HOURLY, money("70000"));
+        reservation.setTotalAmount(money("90000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(
+                reservationLine.getId())).thenReturn(List.of(commitment, checkIn));
+
+        var preview = service.project(reservation, arrival.plusMinutes(1));
+        assertEquals(money("70000"), preview.plannedRoomCharge());
+        assertEquals(money("70000"), preview.actualRoomCharge());
+        assertEquals(money("70000"), preview.projectedTotalAmount());
+        assertEquals(money("-20000"), preview.deltaAmount());
+        assertEquals(money("0"), preview.earlyCheckoutAdjustment());
     }
 
     @Test
@@ -376,7 +515,7 @@ class PricingV2LifecycleServiceTest {
         assertEquals(money("20000"), projection.deltaAmount());
         assertEquals(StayPackage.OVERNIGHT, projection.displayPackage());
         assertEquals(
-                LocalDateTime.of(2026, 8, 2, 11, 30),
+                LocalDateTime.of(2026, 8, 2, 11, 0),
                 projection.inventoryProtectedUntil());
         assertEquals(
                 LocalDateTime.of(2026, 8, 1, 23, 0),
@@ -386,6 +525,25 @@ class PricingV2LifecycleServiceTest {
                 LocalDateTime.of(2026, 8, 2, 10, 0),
                 projection.lines().get(0).breakdown()
                         .packageIncludedCheckout());
+    }
+
+    @Test
+    void extraGuestOnReleasedRoomStopsAccruingWhileAnotherExtraGuestStays() {
+        reservationLine.setQuantity(3);
+        commitment = snapshot(1, RateSnapshotStage.COMMITMENT, PricingTransitionReason.INITIAL_QUOTE,
+                commitment.getRateProfile(), commitment.getStayPolicyVersion(), reservation.getCheckOut(),
+                money("510000"), money("0"), money("0"), 3, 5, StayPackage.OVERNIGHT, money("510000"));
+        when(snapshotRepository.findByReservationRoomTypeIdOrderBySnapshotSequenceAsc(reservationLine.getId()))
+                .thenReturn(List.of(commitment));
+        var later = reservation.getCheckOut().plusDays(1);
+        var entire = service.project(reservation, later);
+        assertTrue(entire.extraGuestCharge().signum() > 0);
+        reservationLine.getRooms().add(ReservationRoom.builder().status(AssignStatus.CHECKED_OUT)
+                .departure(RoomDeparture.builder().guestCount(2).billedExtraGuests(1)
+                        .roomCharge(money("170000")).extraCharge(money("50000")).build()).build());
+        var mixed = service.project(reservation, later);
+        assertEquals(entire.extraGuestCharge().divide(BigDecimal.valueOf(2)).add(money("50000")), mixed.extraGuestCharge());
+        assertEquals(entire.actualRoomCharge().divide(BigDecimal.valueOf(3)).multiply(BigDecimal.valueOf(2)).add(money("170000")), mixed.actualRoomCharge());
     }
 
     @Test
@@ -527,8 +685,8 @@ class PricingV2LifecycleServiceTest {
                 .appliedPackage(stayPackage)
                 .maxPackageReached(stayPackage)
                 .transitionReason(reason)
-                .includedGuests(1)
-                .maxGuestsSnapshot(2)
+                .includedGuests(rate.getIncludedGuests())
+                .maxGuestsSnapshot(rate.getRoomType().getMaxGuests())
                 .lineGuestCount(lineGuestCount)
                 .roomQuantity(roomQuantity)
                 .extraGuestCount(0)

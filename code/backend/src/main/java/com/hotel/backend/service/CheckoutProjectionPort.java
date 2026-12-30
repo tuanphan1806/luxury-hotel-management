@@ -13,6 +13,9 @@ public interface CheckoutProjectionPort {
             Long reservationId,
             User currentUser);
 
+    /** Only for the system closing a locked pending request, never an HTTP projection. */
+    CheckoutReconciliationResponse reconciliationForAutoClose(Long reservationId);
+
     long getProjectedCheckoutTotal(Long reservationId);
 
     ReservationInvoiceResponse getInvoice(Long reservationId, User currentUser);

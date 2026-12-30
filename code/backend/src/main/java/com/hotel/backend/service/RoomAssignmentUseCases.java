@@ -10,11 +10,23 @@ public interface RoomAssignmentUseCases {
 
     List<RoomResponse> getAvailableRoomsForReservation(Long reservationId, Long roomTypeId);
 
-    RoomResponse updateStatus(Long id, RoomStatus status);
+    default RoomResponse updateStatus(Long id, RoomStatus status) {
+        return updateStatus(id, status, null);
+    }
 
-    RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus);
+    RoomResponse updateStatus(Long id, RoomStatus status, Long expectedVersion);
 
-    RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId);
+    default RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus) {
+        return updateCleaningStatus(id, cleaningStatus, null);
+    }
+
+    RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus, Long expectedVersion);
+
+    default RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId) {
+        return transferCheckedInRoom(sourceRoomId, targetRoomId, null, null);
+    }
+
+    RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId, Long expectedVersion, Long targetVersion);
 
     Long getActiveReservationId(Long roomId);
 }

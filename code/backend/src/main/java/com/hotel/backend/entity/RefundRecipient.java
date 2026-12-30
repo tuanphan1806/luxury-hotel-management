@@ -39,9 +39,9 @@ public class RefundRecipient {
     @JoinColumn(name = "reservation_id")
     private Reservation reservation;
 
-    /** Canonical direct owner. Null only for legacy/pre-submitted recipients. */
-    @OneToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "payment_refund_id", unique = true)
+    /** Refund that received this snapshot, including superseded versions. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "payment_refund_id")
     private PaymentRefund paymentRefund;
 
     @Enumerated(EnumType.STRING)
