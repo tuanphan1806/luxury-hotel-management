@@ -7,7 +7,7 @@ Stack miễn phí được chọn cho bản đồ án/demo/UAT:
 - Frontend Next.js: Vercel Hobby, root `code/frontend`.
 - Backend Spring Boot: Render Free, Docker, region Singapore.
 - Database: Neon PostgreSQL Free.
-- Ảnh: Cloudinary Free hiện có.
+- Ảnh danh mục dùng Cloudinary. Biên lai hoàn tiền mới nằm trong PostgreSQL từ V45.
 
 Đây không phải kiến trúc production có SLA. Vercel Hobby chỉ dành cho mục đích
 cá nhân/phi thương mại. Render Free sleep sau thời gian không có request, lần gọi
@@ -128,11 +128,38 @@ HOTEL_NAME=Luxury Hotel
 Lần deploy đầu có thể dùng URL project Vercel vừa được đề xuất. Sau khi Render
 có URL thật, thay ba biến backend và redeploy frontend.
 
-Không đưa database password, JWT key, SendGrid, SePay hoặc Cloudinary API secret
-vào Vercel. Cloudinary URL công khai được dùng trong ảnh là an toàn; API secret
-chỉ ở backend.
+Giữ thông tin đăng nhập database và khóa JWT, SendGrid, SePay, Cloudinary trong
+secret manager của backend. Chỉ dùng URL công khai cho ảnh được phép công bố, như ảnh phòng.
 
 ## 4. Tạo backend Render Free
+
+### Giảm compute Neon khi demo không có người dùng
+
+- Dùng `/actuator/health/readiness` làm **Health Check Path** trên Render. Probe này
+  kiểm tra trạng thái ứng dụng, không mượn kết nối PostgreSQL. `/actuator/health`
+  vẫn kiểm tra database khi cần chẩn đoán; không dùng endpoint tổng hợp để ping giữ ấm.
+- Giữ `DB_POOL_MIN_IDLE=0`, `DB_KEEPALIVE_TIME_MS=0` và
+  `SPRING_DATASOURCE_HIKARI_IDLE_TIMEOUT=60000`. Không bật monitor giữ backend thức.
+- Profile `prod` bật `MAINTENANCE_IDLE_POLLING_ENABLED=true`. Các job email,
+  giữ phòng và hết hạn thanh toán chỉ nghỉ sau khi database xác nhận không còn
+  công việc tương ứng. Email retry trong tương lai và trạng thái PROCESSING vẫn
+  giữ nhịp xử lý bình thường, kể cả khi không có HTTP request.
+- Request nghiệp vụ kết thúc hoặc email được enqueue sau commit sẽ đánh thức
+  việc quét ở lần chạy scheduler tiếp theo. Không cache trạng thái rỗng khi truy
+  vấn thất bại; restart luôn kiểm tra lại. Quét dự phòng theo cửa sổ 15 phút dùng
+  chung để phát hiện thay đổi ngoài process. Thay đổi trực tiếp bằng SQL hoặc từ
+  instance khác có thể được phát hiện ở cửa sổ kế tiếp cộng nhịp scheduler.
+- `MAINTENANCE_IDLE_POLL_INTERVAL_MS` mặc định 900000, giới hạn 600000–900000.
+  Có thể rollback riêng tối ưu bằng `MAINTENANCE_IDLE_POLLING_ENABLED=false`.
+  Không tắt toàn bộ scheduler, không thay deadline thanh toán hay cửa sổ retry.
+- Blueprint chỉ có tác dụng nếu đã được đồng bộ: kiểm tra lại Health Check Path
+  trong Render sau release. Khi rollback code cũ chưa public readiness, đồng thời
+  đổi health path về `/actuator/health`.
+- Kiểm chứng sau deploy: readiness 200, API dữ liệu hoạt động; đóng màn hình
+  dashboard tự làm mới, không gọi API trong một khoảng idle, kiểm tra compute Neon
+  có chuyển Idle. Sau đó truy cập lại và xác nhận dữ liệu phục hồi. Công việc chờ,
+  dashboard đang mở và các job định kỳ vẫn tiêu thụ compute hợp lệ; đây không phải
+  cam kết không bao giờ vượt quota Free.
 
 Repository có `render.yaml` tại root. Trong Render:
 
@@ -264,9 +291,15 @@ CLOUDINARY_FOLDER=hotel-media
 SEED_MEDIA_BASE_URL=https://res.cloudinary.com/<cloud-name>/image/upload/hotel-media/static
 ```
 
-Không cần chuyển ảnh và không cần upload lại ảnh cũ.
+Ảnh danh mục tiếp tục dùng URL hiện có. Với biên lai, kiểm kê cả ảnh cũ trong
+lịch sử đính chính, xác minh bản sao riêng và thu hồi truy cập tại kho/CDN theo
+[quy trình triển khai hoàn tiền](REFUND_RELEASE.md).
 
 ### Email/audit
+
+Brevo HTTPS is also supported through `EMAIL_PROVIDER=brevo`; follow
+[the Brevo activation and rollback runbook](BREVO_EMAIL.md). The variables below
+are for the default SendGrid provider. Provider keys belong only on Render.
 
 ```dotenv
 VERIFICATION_SENDGRID_API_KEY=<sendgrid-key>
@@ -285,8 +318,8 @@ Sau khi deploy, kiểm tra:
 https://<render-service>.onrender.com/actuator/health
 ```
 
-Phải trả HTTP 200 và trạng thái `UP`. Trong log, Flyway phải hoàn tất tới version
-`28` trước khi Hibernate validate thành công. Trước lần rollout V26–V28, tạo
+Phải trả HTTP 200 và trạng thái `UP`. Bản có luồng hoàn tiền này yêu cầu
+Flyway đến V45 và Hibernate validate thành công. Trước lần rollout V26–V28, tạo
 snapshot/branch Neon và kiểm tra `flyway_schema_history`. Nếu một môi trường từng
 chạy bản V26 thử nghiệm có checksum khác, dừng deploy: đối chiếu table, constraint,
 index, trigger và function với database sạch trước; không chạy repair vô điều kiện.
@@ -359,8 +392,8 @@ webhook phản hồi ổn định theo thời gian thực, free backend không �
 - Cloudinary Free: 25 credits/tháng dùng chung cho storage, bandwidth và
   transformations.
 
-Không dùng ping giả để lách cơ chế sleep. Không lưu refund proof hoặc ảnh upload
-trên filesystem Render; project đã cấu hình Cloudinary cho mục đích này.
+Filesystem Render là tạm thời. Dùng kho ảnh cấu hình cho ảnh danh mục và dự trù
+dung lượng PostgreSQL, bản sao lưu cho biên lai hiện tại cùng các bản đính chính.
 
 Theo dõi hằng ngày:
 

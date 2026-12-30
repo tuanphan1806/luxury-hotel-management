@@ -1,0 +1,39 @@
+.action {
+  background-color: var(--action-bg);
+  color: var(--action-text);
+  border-color: var(--action-border);
+  transform: none;
+}
+
+@media (hover: hover) {
+  .action:enabled:hover {
+    background-color: color-mix(in srgb, var(--action-bg) 93%, var(--action-text));
+    border-color: color-mix(in srgb, var(--action-text) 28%, var(--action-border));
+  }
+}
+
+.action:enabled:active {
+  background-color: color-mix(in srgb, var(--action-bg) 88%, var(--action-text));
+}
+
+.navy   { --action-bg: #0f2a43; --action-text: #fff;    --action-border: #0f2a43; }
+.green  { --action-bg: #047857; --action-text: #fff;    --action-border: #047857; }
+.sky    { --action-bg: #cfe8fc; --action-text: #15476d; --action-border: #97c9ee; }
+.amber  { --action-bg: #ffedc6; --action-text: #814500; --action-border: #efc06a; }
+.rose   { --action-bg: #ffe1e6; --action-text: #a8163b; --action-border: #f1adbc; }
+.slate  { --action-bg: #e5edf3; --action-text: #304a60; --action-border: #b2c6d7; }
+.purple { --action-bg: #e5dafa; --action-text: #342556; --action-border: #beafe0; }
+.mint   { --action-bg: #b4ead9; --action-text: #0c4c43; --action-border: #86cbb6; }
+.sand   { --action-bg: #f8e8cd; --action-text: #473820; --action-border: #e4c897; }
+.azure  { --action-bg: #badff9; --action-text: #113958; --action-border: #88bde0; }
+
+:global(.hotel-dark-mode) .navy   { --action-bg: #236b93; --action-text: #fff;    --action-border: #7ebde4; }
+:global(.hotel-dark-mode) .green  { --action-bg: #066449; --action-text: #fff;    --action-border: #74cfb2; }
+:global(.hotel-dark-mode) .sky    { --action-bg: #203d59; --action-text: #c5e3ff; --action-border: #497399; }
+:global(.hotel-dark-mode) .amber  { --action-bg: #48341b; --action-text: #ffdfa6; --action-border: #996d31; }
+:global(.hotel-dark-mode) .rose   { --action-bg: #4b2332; --action-text: #ffbfce; --action-border: #975264; }
+:global(.hotel-dark-mode) .slate  { --action-bg: #27394c; --action-text: #d2e1ef; --action-border: #58748e; }
+:global(.hotel-dark-mode) .purple { --action-bg: #382e59; --action-text: #ded0fa; --action-border: #715f9b; }
+:global(.hotel-dark-mode) .mint   { --action-bg: #153f39; --action-text: #b6f2e1; --action-border: #458573; }
+:global(.hotel-dark-mode) .sand   { --action-bg: #473a2c; --action-text: #f9dcb0; --action-border: #957546; }
+:global(.hotel-dark-mode) .azure  { --action-bg: #1f4263; --action-text: #c1e6ff; --action-border: #497598; }

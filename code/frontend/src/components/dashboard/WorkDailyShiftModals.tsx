@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
+import { TimePickerInput } from "@/components/forms/DateTimeField";
 import { apiClient, getApiErrorMessage } from "@/lib/api";
 import {
   clearIdempotencyKey,
@@ -9,20 +10,26 @@ import {
 } from "@/lib/idempotency";
 import {
   formatShiftTime,
-  shiftWorkDate,
   unwrapWorkScheduleApiData,
+  workDateRangeForMonth,
+  workWeekRangesForMonth,
+  workShiftColorForStartTime,
+  workShiftPeriodFromStartTime,
   type WorkDailyShiftBulkCreateResult,
   type WorkDailyShiftBulkPreview,
   type WorkDailyShiftBulkRequest,
   type WorkDailyShiftForm,
+  type WorkShiftMonthCalendar,
   type WorkShiftCalendarSlot,
   type WorkShiftTemplate,
 } from "@/lib/work-schedules";
 
 export type WorkDailyShiftAction =
-  | { kind: "create"; date: string }
+  | { kind: "create"; date: string; usedTemplateIds?: number[] }
   | { kind: "edit"; date: string; slot: WorkShiftCalendarSlot }
   | { kind: "cancel"; date: string; slot: WorkShiftCalendarSlot }
+  | { kind: "restore"; date: string; slot: WorkShiftCalendarSlot }
+  | { kind: "delete"; date: string; slot: WorkShiftCalendarSlot }
   | { kind: "bulk" }
   | null;
 
@@ -34,7 +41,10 @@ interface WorkDailyShiftModalsProps {
 }
 
 type Weekday = WorkDailyShiftBulkRequest["weekdays"][number];
-type BulkPreset = "DAY" | "WEEK" | "MONTH" | "CUSTOM";
+type BulkPreset = "DAY" | "WEEK" | "MONTH";
+type AssignmentMode =
+  | WorkDailyShiftForm["assignmentPolicy"]
+  | "REGISTRATION_CLOSED";
 
 const HOTEL_TIME_ZONE = "Asia/Ho_Chi_Minh";
 const inputClass =
@@ -59,31 +69,111 @@ const dateKey = () =>
     day: "2-digit",
   }).format(new Date());
 
-const weekdayForDate = (date: string): Weekday => {
-  const index = new Date(`${date}T12:00:00+07:00`).getUTCDay();
+const futureRangeStart = (value: string) =>
+  value < dateKey() ? dateKey() : value;
+
+const formatWorkDate = (value: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "Chưa chọn";
+  return new Intl.DateTimeFormat("vi-VN", {
+    timeZone: HOTEL_TIME_ZONE,
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(new Date(`${value}T12:00:00+07:00`));
+};
+
+const weekRangeForDate = (date: string) => {
+  const ranges = workWeekRangesForMonth(date.slice(0, 7));
+  return ranges.find((range) => range.from <= date && range.to >= date) || ranges[0];
+};
+
+const assignmentOptions: Array<{
+  value: AssignmentMode;
+  title: string;
+  description: string;
+  badge: string;
+}> = [
+  {
+    value: "MANUAL_APPROVAL",
+    title: "Đăng ký cần duyệt",
+    description: "Lễ tân gửi yêu cầu, quản lý kiểm tra rồi duyệt phân công.",
+    badge: "Phổ biến",
+  },
+  {
+    value: "AUTO_ASSIGN",
+    title: "Tự nhận khi còn chỗ",
+    description: "Lễ tân được xếp ca ngay nếu vẫn còn đủ vị trí.",
+    badge: "Tự động",
+  },
+  {
+    value: "ADMIN_ONLY",
+    title: "Quản lý phân công",
+    description: "Không mở đăng ký, chỉ quản lý chọn nhân viên cho ca.",
+    badge: "Kiểm soát",
+  },
+  {
+    value: "REGISTRATION_CLOSED",
+    title: "Tạm đóng đăng ký",
+    description: "Giữ ca trên lịch nhưng tạm thời không nhận yêu cầu mới.",
+    badge: "Tạm dừng",
+  },
+];
+
+function assignmentModeFor(
+  policy: WorkDailyShiftForm["assignmentPolicy"],
+  registrationOpen: boolean,
+): AssignmentMode {
+  if (!registrationOpen && policy !== "ADMIN_ONLY") {
+    return "REGISTRATION_CLOSED";
+  }
+  return policy;
+}
+
+function AssignmentModePicker({
+  value,
+  onChange,
+}: {
+  value: AssignmentMode;
+  onChange: (
+    policy: WorkDailyShiftForm["assignmentPolicy"],
+    registrationOpen: boolean,
+  ) => void;
+}) {
   return (
-    [
-      "SUNDAY",
-      "MONDAY",
-      "TUESDAY",
-      "WEDNESDAY",
-      "THURSDAY",
-      "FRIDAY",
-      "SATURDAY",
-    ] as Weekday[]
-  )[index];
-};
-
-const endOfMonth = (date: string) => {
-  const [year, month] = date.split("-").map(Number);
-  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
-};
-
-const endOfWeek = (date: string) => {
-  const day = new Date(`${date}T12:00:00+07:00`).getUTCDay();
-  const mondayOffset = (day + 6) % 7;
-  return shiftWorkDate(date, 6 - mondayOffset);
-};
+    <div role="radiogroup" aria-label="Cách nhận ca" className="grid gap-2 sm:grid-cols-2">
+      {assignmentOptions.map((option) => {
+        const selected = value === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            onClick={() => {
+              if (option.value === "REGISTRATION_CLOSED") {
+                onChange("MANUAL_APPROVAL", false);
+              } else {
+                onChange(option.value, option.value !== "ADMIN_ONLY");
+              }
+            }}
+            className={`min-h-[92px] cursor-pointer rounded-xl border p-3 text-left transition duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B8944F] ${selected ? "border-[#B8944F] bg-[#FFF8E8] shadow-[0_8px_24px_rgba(15,42,67,0.08)]" : "border-[#D8E0E8] bg-white hover:-translate-y-0.5 hover:border-[#0F2A43]/35 hover:shadow-sm"}`}
+          >
+            <span className="flex items-start justify-between gap-3">
+              <span className="text-sm font-black text-[#0F2A43]">{option.title}</span>
+              <span className={`shrink-0 rounded-full px-2 py-1 text-[9px] font-black uppercase tracking-[0.08em] ${selected ? "bg-[#0F2A43] text-white" : "bg-[#EEF2F3] text-[#66727C]"}`}>
+                {option.badge}
+              </span>
+            </span>
+            <span className="mt-2 block text-xs leading-5 text-[#66727C]">
+              {option.description}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function formFromTemplate(
   template: WorkShiftTemplate,
@@ -100,7 +190,7 @@ function formFromTemplate(
     assignmentPolicy: "MANUAL_APPROVAL",
     checkInEarlyMinutes: template.checkInEarlyMinutes,
     lateToleranceMinutes: template.lateToleranceMinutes,
-    color: template.color,
+    color: workShiftColorForStartTime(formatShiftTime(template.startTime)),
     note: "",
   };
 }
@@ -115,17 +205,39 @@ export default function WorkDailyShiftModals({
     () => templates.filter((item) => item.active),
     [templates],
   );
+  const [createUsedTemplateIds, setCreateUsedTemplateIds] = useState<number[]>([]);
+  const [checkingCreateDate, setCheckingCreateDate] = useState(false);
+  const availableCreateTemplates = useMemo(() => {
+    if (action?.kind !== "create") return activeTemplates;
+    const used = new Set(createUsedTemplateIds);
+    return activeTemplates.filter((template) => !used.has(template.id));
+  }, [action, activeTemplates, createUsedTemplateIds]);
   const [form, setForm] = useState<WorkDailyShiftForm | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [bulkPreset, setBulkPreset] = useState<BulkPreset>("WEEK");
-  const [bulkFrom, setBulkFrom] = useState(dateKey);
-  const [bulkTo, setBulkTo] = useState(() => endOfWeek(dateKey()));
-  const [bulkWeekdays, setBulkWeekdays] = useState<Weekday[]>(
-    weekdays.map((item) => item.value),
+  const [bulkFrom, setBulkFrom] = useState(() => {
+    const range = weekRangeForDate(dateKey());
+    return range?.from || dateKey();
+  });
+  const [bulkTo, setBulkTo] = useState(() => {
+    const range = weekRangeForDate(dateKey());
+    return range?.to || dateKey();
+  });
+  const [bulkWeekMonthValue, setBulkWeekMonthValue] = useState(() =>
+    dateKey().slice(0, 7),
+  );
+  const [bulkWeekValue, setBulkWeekValue] = useState(
+    () => weekRangeForDate(dateKey())?.value || "",
+  );
+  const [bulkMonthValue, setBulkMonthValue] = useState(() =>
+    dateKey().slice(0, 7),
   );
   const [bulkTemplateIds, setBulkTemplateIds] = useState<number[]>([]);
+  const [bulkWeekdays, setBulkWeekdays] = useState<Weekday[]>(() =>
+    weekdays.map((item) => item.value),
+  );
   const [bulkStaffCounts, setBulkStaffCounts] = useState<
     Record<number, number>
   >({});
@@ -135,15 +247,29 @@ export default function WorkDailyShiftModals({
   const [preview, setPreview] = useState<WorkDailyShiftBulkPreview | null>(
     null,
   );
+  const bulkWeekOptions = useMemo(
+    () => workWeekRangesForMonth(bulkWeekMonthValue),
+    [bulkWeekMonthValue],
+  );
 
   useEffect(() => {
     setError("");
     setCancelReason("");
     setPreview(null);
+    setCheckingCreateDate(false);
     if (!action) return;
     if (action.kind === "create") {
-      const template = activeTemplates[0];
-      setForm(template ? formFromTemplate(template, action.date) : null);
+      const used = action.usedTemplateIds || [];
+      setCreateUsedTemplateIds(used);
+      const template = activeTemplates.find((item) => !used.includes(item.id));
+      const fallback = activeTemplates[0];
+      setForm(
+        template
+          ? formFromTemplate(template, action.date)
+          : fallback
+            ? { ...formFromTemplate(fallback, action.date), shiftTemplateId: 0 }
+            : null,
+      );
       return;
     }
     if (action.kind === "edit") {
@@ -165,11 +291,22 @@ export default function WorkDailyShiftModals({
     }
     if (action.kind === "bulk") {
       const today = dateKey();
+      const weekRange = weekRangeForDate(today);
       setBulkPreset("WEEK");
-      setBulkFrom(today);
-      setBulkTo(endOfWeek(today));
+      setBulkWeekMonthValue(today.slice(0, 7));
+      setBulkWeekValue(weekRange?.value || "");
+      setBulkMonthValue(today.slice(0, 7));
       setBulkWeekdays(weekdays.map((item) => item.value));
-      setBulkTemplateIds(activeTemplates[0] ? [activeTemplates[0].id] : []);
+      setBulkFrom(futureRangeStart(weekRange?.from || today));
+      setBulkTo(weekRange?.to || today);
+      const commonTemplateIds = activeTemplates
+        .filter((template) => ["SANG", "CHIEU"].includes(template.code))
+        .map((template) => template.id);
+      setBulkTemplateIds(
+        commonTemplateIds.length > 0
+          ? commonTemplateIds
+          : activeTemplates.slice(0, 2).map((template) => template.id),
+      );
       setBulkStaffCounts(
         Object.fromEntries(activeTemplates.map((item) => [item.id, 1])),
       );
@@ -178,8 +315,58 @@ export default function WorkDailyShiftModals({
     }
   }, [action, activeTemplates, templates]);
 
+  useEffect(() => {
+    if (action?.kind !== "create" || !form?.workDate) return;
+    const selectedDate = form.workDate;
+    let cancelled = false;
+    setCheckingCreateDate(true);
+    void apiClient
+      .get(`/api/work-schedules/calendar?month=${selectedDate.slice(0, 7)}`)
+      .then((response) => {
+        if (cancelled) return;
+        const calendar = unwrapWorkScheduleApiData<WorkShiftMonthCalendar>(response);
+        const used = calendar.days
+          .find((day) => day.date === selectedDate)
+          ?.slots.map((slot) => slot.shiftTemplateId) || [];
+        setCreateUsedTemplateIds(used);
+        setForm((current) => {
+          if (!current || current.workDate !== selectedDate) return current;
+          if (current.shiftTemplateId && !used.includes(current.shiftTemplateId)) {
+            return current;
+          }
+          const nextTemplate = activeTemplates.find(
+            (template) => !used.includes(template.id),
+          );
+          if (!nextTemplate) return { ...current, shiftTemplateId: 0 };
+          return {
+            ...formFromTemplate(nextTemplate, selectedDate),
+            requiredStaff: current.requiredStaff,
+            registrationOpen: current.registrationOpen,
+            assignmentPolicy: current.assignmentPolicy,
+            note: current.note,
+          };
+        });
+      })
+      .catch((cause) => {
+        if (!cancelled) {
+          setError(
+            getApiErrorMessage(
+              cause,
+              "Không thể kiểm tra các mẫu ca đã dùng trong ngày",
+            ),
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingCreateDate(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [action?.kind, activeTemplates, form?.workDate]);
+
   const selectTemplate = (templateId: number) => {
-    const template = activeTemplates.find((item) => item.id === templateId);
+    const template = availableCreateTemplates.find((item) => item.id === templateId);
     if (!template || !form) return;
     setForm({
       ...formFromTemplate(template, form.workDate),
@@ -204,7 +391,11 @@ export default function WorkDailyShiftModals({
     }
     setSubmitting(true);
     setError("");
-    const payload = { ...form, note: form.note.trim() || null };
+    const payload = {
+      ...form,
+      color: workShiftColorForStartTime(form.startTime),
+      note: form.note.trim() || null,
+    };
     const scope = `work-daily-shift:${action.kind}:${action.kind === "edit" ? action.slot.dailyShiftId : "new"}:${JSON.stringify(payload)}`;
     try {
       const config = {
@@ -262,19 +453,65 @@ export default function WorkDailyShiftModals({
     }
   };
 
-  const applyBulkPreset = (preset: Exclude<BulkPreset, "CUSTOM">) => {
+  const restoreShift = async () => {
+    if (!action || action.kind !== "restore") return;
+    setSubmitting(true);
+    setError("");
+    const scope = `work-daily-shift:restore:${action.slot.dailyShiftId}`;
+    try {
+      await apiClient.post(
+        `/api/work-schedules/daily-shifts/${action.slot.dailyShiftId}/restore`,
+        {},
+        { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } },
+      );
+      clearIdempotencyKey(scope);
+      await onChanged("Đã khôi phục ca; hãy phân công lại nhân viên nếu cần");
+      onClose();
+    } catch (cause) {
+      setError(getApiErrorMessage(cause, "Không thể khôi phục ca làm việc"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const deleteShift = async () => {
+    if (!action || action.kind !== "delete") return;
+    setSubmitting(true);
+    setError("");
+    const scope = `work-daily-shift:delete:${action.slot.dailyShiftId}`;
+    try {
+      await apiClient.delete(
+        `/api/work-schedules/daily-shifts/${action.slot.dailyShiftId}`,
+        { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } },
+      );
+      clearIdempotencyKey(scope);
+      await onChanged("Đã xóa ca trống khỏi lịch");
+      onClose();
+    } catch (cause) {
+      setError(getApiErrorMessage(cause, "Không thể xóa ca làm việc"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const applyBulkPreset = (preset: BulkPreset) => {
     const today = dateKey();
     setBulkPreset(preset);
-    setBulkFrom(today);
     if (preset === "DAY") {
+      setBulkFrom(today);
       setBulkTo(today);
-      setBulkWeekdays([weekdayForDate(today)]);
     } else if (preset === "WEEK") {
-      setBulkTo(endOfWeek(today));
-      setBulkWeekdays(weekdays.map((item) => item.value));
+      const range = weekRangeForDate(today);
+      setBulkWeekMonthValue(today.slice(0, 7));
+      setBulkWeekValue(range?.value || "");
+      setBulkFrom(futureRangeStart(range?.from || today));
+      setBulkTo(range?.to || today);
     } else {
-      setBulkTo(endOfMonth(today));
-      setBulkWeekdays(weekdays.map((item) => item.value));
+      const monthValue = today.slice(0, 7);
+      const range = workDateRangeForMonth(monthValue);
+      setBulkMonthValue(monthValue);
+      setBulkFrom(futureRangeStart(range?.from || today));
+      setBulkTo(range?.to || today);
     }
     setPreview(null);
   };
@@ -282,7 +519,10 @@ export default function WorkDailyShiftModals({
   const bulkRequest = (): WorkDailyShiftBulkRequest => ({
     from: bulkFrom,
     to: bulkTo,
-    weekdays: bulkWeekdays,
+    weekdays:
+      bulkPreset === "DAY"
+        ? weekdays.map((item) => item.value)
+        : bulkWeekdays,
     shifts: bulkTemplateIds.map((id) => {
       const template = activeTemplates.find((item) => item.id === id)!;
       return {
@@ -296,7 +536,7 @@ export default function WorkDailyShiftModals({
         assignmentPolicy: bulkAssignmentPolicy,
         checkInEarlyMinutes: template.checkInEarlyMinutes,
         lateToleranceMinutes: template.lateToleranceMinutes,
-        color: template.color,
+        color: workShiftColorForStartTime(formatShiftTime(template.startTime)),
         note: null,
       };
     }),
@@ -304,11 +544,17 @@ export default function WorkDailyShiftModals({
 
   const previewBulk = async () => {
     if (
+      !bulkFrom ||
+      !bulkTo ||
       bulkFrom > bulkTo ||
-      bulkWeekdays.length === 0 ||
+      (bulkPreset === "WEEK" &&
+        !bulkWeekOptions.some((option) => option.value === bulkWeekValue)) ||
+      (bulkPreset === "MONTH" &&
+        !workDateRangeForMonth(bulkMonthValue)) ||
+      (bulkPreset !== "DAY" && bulkWeekdays.length === 0) ||
       bulkTemplateIds.length === 0
     ) {
-      setError("Chọn khoảng ngày, ít nhất một thứ và ít nhất một mẫu ca.");
+      setError("Chọn khoảng ngày, ngày áp dụng và ít nhất một mẫu ca hợp lệ.");
       return;
     }
     setSubmitting(true);
@@ -358,6 +604,8 @@ export default function WorkDailyShiftModals({
     action && (action.kind === "create" || action.kind === "edit"),
   );
   const cancelOpen = Boolean(action?.kind === "cancel");
+  const restoreOpen = Boolean(action?.kind === "restore");
+  const deleteOpen = Boolean(action?.kind === "delete");
   const bulkOpen = Boolean(action?.kind === "bulk");
 
   return (
@@ -387,7 +635,7 @@ export default function WorkDailyShiftModals({
                   : "Mở ca làm việc"}
               </h2>
               <p className="mt-1 text-xs text-white/65">
-                Chỉ ca được mở ở đây mới xuất hiện cho ADMIN và STAFF.
+                Chọn mẫu để lấy giờ và quy tắc mặc định; thay đổi tại đây chỉ áp dụng cho ngày đã chọn.
               </p>
             </header>
             <div className="lux-scrollbar grid min-h-0 flex-1 gap-4 overflow-y-auto p-5 sm:grid-cols-2">
@@ -396,19 +644,31 @@ export default function WorkDailyShiftModals({
                 <select
                   data-modal-autofocus
                   value={form.shiftTemplateId}
-                  disabled={action.kind === "edit"}
+                  disabled={action.kind === "edit" || checkingCreateDate}
                   onChange={(event) =>
                     selectTemplate(Number(event.target.value))
                   }
                   className={inputClass}
                 >
-                  {activeTemplates.map((template) => (
+                  {action.kind === "create" && availableCreateTemplates.length === 0 ? (
+                    <option value={0}>Ngày này đã dùng tất cả mẫu ca</option>
+                  ) : null}
+                  {availableCreateTemplates.map((template) => (
                     <option key={template.id} value={template.id}>
                       {template.name} · {formatShiftTime(template.startTime)}–
                       {formatShiftTime(template.endTime)}
                     </option>
                   ))}
                 </select>
+                {action.kind === "create" ? (
+                  <span className="mt-1.5 block text-[11px] leading-4 text-[#66727C]">
+                    {checkingCreateDate
+                      ? "Đang kiểm tra các ca đã có trong ngày..."
+                      : availableCreateTemplates.length === 0
+                        ? "Chọn ngày khác, chỉnh ca đã có hoặc tạo thêm mẫu ca mới."
+                        : `${availableCreateTemplates.length} mẫu ca còn có thể dùng trong ngày này.`}
+                  </span>
+                ) : null}
               </label>
               <label>
                 <span className={labelClass}>Ngày làm việc *</span>
@@ -434,28 +694,32 @@ export default function WorkDailyShiftModals({
                   className={inputClass}
                 />
               </label>
-              <label>
+              <div>
                 <span className={labelClass}>Bắt đầu *</span>
-                <input
-                  type="time"
+                <TimePickerInput
+                  label="Giờ bắt đầu ca"
                   value={form.startTime}
-                  onChange={(event) =>
-                    setForm({ ...form, startTime: event.target.value })
+                  onValueChange={(value) =>
+                    setForm({
+                      ...form,
+                      startTime: value,
+                      color: workShiftColorForStartTime(value),
+                    })
                   }
                   className={inputClass}
                 />
-              </label>
-              <label>
+              </div>
+              <div>
                 <span className={labelClass}>Kết thúc *</span>
-                <input
-                  type="time"
+                <TimePickerInput
+                  label="Giờ kết thúc ca"
                   value={form.endTime}
-                  onChange={(event) =>
-                    setForm({ ...form, endTime: event.target.value })
+                  onValueChange={(value) =>
+                    setForm({ ...form, endTime: value })
                   }
                   className={inputClass}
                 />
-              </label>
+              </div>
               <label>
                 <span className={labelClass}>Số nhân viên cần *</span>
                 <input
@@ -472,44 +736,29 @@ export default function WorkDailyShiftModals({
                   className={inputClass}
                 />
               </label>
-              <label>
-                <span className={labelClass}>Màu nhận diện</span>
-                <input
-                  type="color"
-                  value={form.color}
-                  onChange={(event) =>
-                    setForm({ ...form, color: event.target.value })
-                  }
-                  className={`${inputClass} p-1`}
-                />
-              </label>
-              <label>
+              <div className="rounded-xl border border-[#0F2A43]/10 bg-[#F8F5EE] px-4 py-3">
+                <span className={labelClass}>Màu nhận diện tự động</span>
+                <span className="flex items-center gap-2 text-sm font-bold text-[#0F2A43]">
+                  <i className="h-4 w-4 rounded-full" style={{ backgroundColor: workShiftColorForStartTime(form.startTime) }} />
+                  {{ MORNING: "Ca sáng", AFTERNOON: "Ca chiều", NIGHT: "Ca tối" }[workShiftPeriodFromStartTime(form.startTime)]}
+                </span>
+              </div>
+              <div className="sm:col-span-2">
                 <span className={labelClass}>Cách nhận ca *</span>
-                <select
-                  value={form.assignmentPolicy}
-                  onChange={(event) => {
-                    const assignmentPolicy = event.target
-                      .value as WorkDailyShiftForm["assignmentPolicy"];
+                <AssignmentModePicker
+                  value={assignmentModeFor(
+                    form.assignmentPolicy,
+                    form.registrationOpen,
+                  )}
+                  onChange={(assignmentPolicy, registrationOpen) =>
                     setForm({
                       ...form,
                       assignmentPolicy,
-                      registrationOpen:
-                        assignmentPolicy === "ADMIN_ONLY"
-                          ? false
-                          : form.registrationOpen,
-                    });
-                  }}
-                  className={inputClass}
-                >
-                  <option value="MANUAL_APPROVAL">
-                    STAFF đăng ký, ADMIN duyệt
-                  </option>
-                  <option value="AUTO_ASSIGN">
-                    STAFF đăng ký và nhận ca ngay
-                  </option>
-                  <option value="ADMIN_ONLY">Chỉ ADMIN phân công</option>
-                </select>
-              </label>
+                      registrationOpen,
+                    })
+                  }
+                />
+              </div>
               <label>
                 <span className={labelClass}>Cho check-in sớm (phút)</span>
                 <input
@@ -541,23 +790,6 @@ export default function WorkDailyShiftModals({
                   }
                   className={inputClass}
                 />
-              </label>
-              <label className="sm:col-span-2 flex min-h-11 items-center gap-3 rounded-xl border bg-[#F8F5EE] px-4 py-3 text-sm font-bold text-[#0F2A43]">
-                <input
-                  type="checkbox"
-                  checked={form.registrationOpen}
-                  disabled={form.assignmentPolicy === "ADMIN_ONLY"}
-                  onChange={(event) =>
-                    setForm({ ...form, registrationOpen: event.target.checked })
-                  }
-                  className="h-4 w-4 accent-[#0F2A43] disabled:opacity-40"
-                />
-                <span>
-                  <span className="block">Mở đăng ký ca cho STAFF</span>
-                  <span className="mt-1 block text-[11px] font-medium text-[#66727C]">
-                    Ca chỉ do ADMIN phân công luôn đóng đăng ký.
-                  </span>
-                </span>
               </label>
               <label className="sm:col-span-2">
                 <span className={labelClass}>Ghi chú</span>
@@ -591,7 +823,12 @@ export default function WorkDailyShiftModals({
               </button>
               <button
                 type="submit"
-                disabled={submitting || !form.shiftName.trim()}
+                disabled={
+                  submitting ||
+                  checkingCreateDate ||
+                  !form.shiftTemplateId ||
+                  !form.shiftName.trim()
+                }
                 className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white disabled:opacity-50"
               >
                 {submitting
@@ -602,6 +839,66 @@ export default function WorkDailyShiftModals({
               </button>
             </footer>
           </form>
+        ) : action?.kind === "create" ? (
+          <div className="flex min-h-72 flex-col items-center justify-center p-8 text-center">
+            <h2 id="daily-shift-form-title" className="font-serif text-2xl font-bold text-[#0F2A43]">Không còn mẫu ca khả dụng</h2>
+            <p className="mt-2 max-w-md text-sm leading-6 text-[#66727C]">Ngày này đã dùng tất cả mẫu ca đang hoạt động. Hãy chỉnh ca đã có hoặc tạo thêm một mẫu ca phù hợp.</p>
+            <button type="button" onClick={onClose} className="mt-5 min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white">Đóng</button>
+          </div>
+        ) : null}
+      </ViewportModal>
+
+      <ViewportModal
+        open={restoreOpen}
+        onClose={onClose}
+        labelledBy="daily-shift-restore-title"
+        busy={submitting}
+        panelClassName="max-w-lg"
+        zIndexClassName="z-[125]"
+      >
+        {action?.kind === "restore" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <header className="border-b px-5 py-4">
+              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-emerald-700">Khôi phục kế hoạch</p>
+              <h2 id="daily-shift-restore-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Khôi phục {action.slot.shiftName}</h2>
+            </header>
+            <div className="p-5">
+              <p className="text-sm leading-6 text-[#66727C]">Ca sẽ mở lại với giờ và chính sách trước khi hủy. Phân công và yêu cầu đăng ký đã hủy không tự khôi phục. Quản lý cần phân công lại hoặc lễ tân đăng ký lại.</p>
+              {error ? <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{error}</p> : null}
+            </div>
+            <footer className="flex justify-end gap-2 border-t px-5 py-4">
+              <button type="button" disabled={submitting} onClick={onClose} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Đóng</button>
+              <button type="button" disabled={submitting} onClick={() => void restoreShift()} className="min-h-11 rounded-lg bg-emerald-700 px-5 text-sm font-bold text-white disabled:opacity-50">{submitting ? "Đang khôi phục..." : "Khôi phục ca"}</button>
+            </footer>
+          </div>
+        ) : null}
+      </ViewportModal>
+
+      <ViewportModal
+        open={deleteOpen}
+        onClose={onClose}
+        labelledBy="daily-shift-delete-title"
+        busy={submitting}
+        panelClassName="max-w-lg"
+        zIndexClassName="z-[125]"
+      >
+        {action?.kind === "delete" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <header className="border-b px-5 py-4">
+              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-rose-700">Dọn lịch chưa sử dụng</p>
+              <h2 id="daily-shift-delete-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Xóa {action.slot.shiftName}</h2>
+            </header>
+            <div className="p-5">
+              <p className="text-sm leading-6 text-[#66727C]">
+                Chỉ ca tương lai chưa từng có phân công, đăng ký hoặc check-in mới được xóa hẳn. Ca đã phát sinh lịch sử phải dùng Hủy ca để giữ dấu vận hành.
+              </p>
+              {error ? <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{error}</p> : null}
+            </div>
+            <footer className="flex justify-end gap-2 border-t px-5 py-4">
+              <button type="button" disabled={submitting} onClick={onClose} className="min-h-11 rounded-lg border px-4 text-sm font-bold">Giữ lại</button>
+              <button type="button" disabled={submitting} onClick={() => void deleteShift()} className="min-h-11 rounded-lg bg-rose-700 px-5 text-sm font-bold text-white disabled:opacity-50">{submitting ? "Đang xóa..." : "Xóa ca trống"}</button>
+            </footer>
+          </div>
         ) : null}
       </ViewportModal>
 
@@ -701,9 +998,9 @@ export default function WorkDailyShiftModals({
               <div className="flex flex-wrap gap-2">
                 {(
                   [
-                    ["DAY", "Một ngày"],
-                    ["WEEK", "Một tuần"],
-                    ["MONTH", "Một tháng"],
+                    ["DAY", "Ngày"],
+                    ["WEEK", "Tuần"],
+                    ["MONTH", "Tháng"],
                   ] as const
                 ).map(([value, label]) => (
                   <button
@@ -716,62 +1013,185 @@ export default function WorkDailyShiftModals({
                   </button>
                 ))}
               </div>
-              <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <label>
-                  <span className={labelClass}>Từ ngày</span>
-                  <input
-                    type="date"
-                    min={dateKey()}
-                    value={bulkFrom}
-                    onChange={(event) => {
-                      setBulkFrom(event.target.value);
-                      setBulkPreset("CUSTOM");
-                      setPreview(null);
-                    }}
-                    className={inputClass}
-                  />
-                </label>
-                <label>
-                  <span className={labelClass}>Đến ngày</span>
-                  <input
-                    type="date"
-                    min={bulkFrom}
-                    value={bulkTo}
-                    onChange={(event) => {
-                      setBulkTo(event.target.value);
-                      setBulkPreset("CUSTOM");
-                      setPreview(null);
-                    }}
-                    className={inputClass}
-                  />
-                </label>
-              </div>
-              <div className="mt-4">
-                <span className={labelClass}>Áp dụng vào các thứ</span>
-                <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
-                  {weekdays.map((item) => {
-                    const checked = bulkWeekdays.includes(item.value);
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        aria-pressed={checked}
-                        onClick={() => {
-                          setBulkWeekdays((current) =>
-                            checked
-                              ? current.filter((value) => value !== item.value)
-                              : [...current, item.value],
-                          );
-                          setPreview(null);
-                        }}
-                        className={`min-h-11 rounded-lg border text-xs font-bold ${checked ? "border-[#B8944F] bg-[#FFF4D6] text-[#0F2A43]" : "bg-white text-[#7A858D]"}`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
+              {bulkPreset === "DAY" ? (
+                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                  <label>
+                    <span className={labelClass}>Ngày đầu *</span>
+                    <input
+                      type="date"
+                      min={dateKey()}
+                      value={bulkFrom}
+                      onChange={(event) => {
+                        const nextFrom = event.target.value;
+                        setBulkFrom(nextFrom);
+                        if (!bulkTo || bulkTo < nextFrom) setBulkTo(nextFrom);
+                        setPreview(null);
+                      }}
+                      className={inputClass}
+                    />
+                  </label>
+                  <label>
+                    <span className={labelClass}>Ngày cuối *</span>
+                    <input
+                      type="date"
+                      min={bulkFrom || dateKey()}
+                      value={bulkTo}
+                      onChange={(event) => {
+                        setBulkTo(event.target.value);
+                        setPreview(null);
+                      }}
+                      className={inputClass}
+                    />
+                    <span className="mt-1.5 block text-[11px] leading-4 text-[#66727C]">
+                      Chọn cùng ngày nếu chỉ muốn tạo ca cho một ngày.
+                    </span>
+                  </label>
                 </div>
+              ) : bulkPreset === "WEEK" ? (
+                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                  <label>
+                    <span className={labelClass}>Tháng *</span>
+                    <input
+                      type="month"
+                      min={dateKey().slice(0, 7)}
+                      value={bulkWeekMonthValue}
+                      onChange={(event) => {
+                        const monthValue = event.target.value;
+                        const options = workWeekRangesForMonth(monthValue);
+                        const range =
+                          options.find((option) => option.to >= dateKey()) ||
+                          options[0];
+                        setBulkWeekMonthValue(monthValue);
+                        setBulkWeekValue(range?.value || "");
+                        if (range) {
+                          setBulkFrom(futureRangeStart(range.from));
+                          setBulkTo(range.to);
+                        }
+                        setPreview(null);
+                      }}
+                      className={inputClass}
+                    />
+                  </label>
+                  <label>
+                    <span className={labelClass}>Tuần trong tháng *</span>
+                    <select
+                      value={bulkWeekValue}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        const range = bulkWeekOptions.find(
+                          (option) => option.value === value,
+                        );
+                        setBulkWeekValue(value);
+                        if (range) {
+                          setBulkFrom(futureRangeStart(range.from));
+                          setBulkTo(range.to);
+                        }
+                        setPreview(null);
+                      }}
+                      className={inputClass}
+                    >
+                      {bulkWeekOptions.map((option) => (
+                        <option
+                          key={option.value}
+                          value={option.value}
+                          disabled={option.to < dateKey()}
+                        >
+                          Tuần {option.position} · {option.from.slice(8, 10)}/
+                          {option.from.slice(5, 7)}–{option.to.slice(8, 10)}/
+                          {option.to.slice(5, 7)}
+                          {option.to < dateKey() ? " · đã qua" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="mt-1.5 block text-[11px] leading-4 text-[#66727C]">
+                      Tuần đầu và cuối được giới hạn trong đúng tháng đã chọn.
+                    </span>
+                  </label>
+                </div>
+              ) : (
+                <label className="mt-4 block max-w-md">
+                  <span className={labelClass}>Tháng áp dụng *</span>
+                  <input
+                    type="month"
+                    min={dateKey().slice(0, 7)}
+                    value={bulkMonthValue}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      const range = workDateRangeForMonth(value);
+                      setBulkMonthValue(value);
+                      if (range) {
+                        setBulkFrom(futureRangeStart(range.from));
+                        setBulkTo(range.to);
+                      }
+                      setPreview(null);
+                    }}
+                    className={inputClass}
+                  />
+                  <span className="mt-1.5 block text-[11px] leading-4 text-[#66727C]">
+                    Hệ thống áp dụng cho toàn bộ ngày trong tháng đã chọn.
+                  </span>
+                </label>
+              )}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D8E0E8] bg-[#F7F9FC] px-4 py-3">
+                <span>
+                  <span className="block text-[10px] font-black uppercase tracking-[0.1em] text-[#80632F]">
+                    Phạm vi sẽ tạo
+                  </span>
+                  <span className="mt-1 block text-sm font-bold text-[#0F2A43]">
+                    {formatWorkDate(bulkFrom)} → {formatWorkDate(bulkTo)}
+                  </span>
+                </span>
+                <span className="rounded-full bg-white px-3 py-1.5 text-[10px] font-bold text-[#66727C] shadow-sm">
+                  {bulkPreset === "DAY"
+                    ? "Áp dụng mọi ngày trong khoảng"
+                    : `${bulkWeekdays.length}/7 ngày trong tuần`}
+                </span>
               </div>
+              {bulkPreset !== "DAY" ? (
+                <section className="mt-4 rounded-xl border border-[#D8E0E8] bg-white p-4">
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <span>
+                      <span className={labelClass}>Ngày áp dụng trong tuần *</span>
+                      <span className="block text-xs text-[#66727C]">
+                        Bỏ chọn ngày nghỉ hoặc ngày không muốn mở ca.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulkWeekdays(weekdays.map((item) => item.value));
+                        setPreview(null);
+                      }}
+                      className="min-h-9 rounded-lg border px-3 text-[11px] font-bold text-[#0F2A43] transition hover:bg-[#F8F5EE]"
+                    >
+                      Chọn cả tuần
+                    </button>
+                  </div>
+                  <div className="mt-3 grid grid-cols-4 gap-2 sm:grid-cols-7">
+                    {weekdays.map((item) => {
+                      const checked = bulkWeekdays.includes(item.value);
+                      return (
+                        <button
+                          key={item.value}
+                          type="button"
+                          aria-pressed={checked}
+                          onClick={() => {
+                            setBulkWeekdays((current) =>
+                              checked
+                                ? current.filter((value) => value !== item.value)
+                                : [...current, item.value],
+                            );
+                            setPreview(null);
+                          }}
+                          className={`min-h-10 rounded-lg border text-xs font-black transition ${checked ? "border-[#0F2A43] bg-[#0F2A43] text-white" : "border-[#D8E0E8] bg-[#F7F9FC] text-[#66727C] hover:border-[#B8944F]"}`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
               <section className="mt-5 rounded-2xl border">
                 <header className="border-b bg-[#F8F5EE] px-4 py-3">
                   <h3 className="font-bold text-[#0F2A43]">Mẫu ca cần tạo</h3>
@@ -834,49 +1254,19 @@ export default function WorkDailyShiftModals({
                   })}
                 </div>
               </section>
-              <section className="mt-4 grid gap-4 rounded-2xl border bg-[#F8F5EE] p-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] sm:items-end">
-                <label>
-                  <span className={labelClass}>Cách nhận ca *</span>
-                  <select
-                    value={bulkAssignmentPolicy}
-                    onChange={(event) => {
-                      const assignmentPolicy = event.target
-                        .value as WorkDailyShiftForm["assignmentPolicy"];
-                      setBulkAssignmentPolicy(assignmentPolicy);
-                      if (assignmentPolicy === "ADMIN_ONLY") {
-                        setBulkRegistrationOpen(false);
-                      }
-                      setPreview(null);
-                    }}
-                    className={inputClass}
-                  >
-                    <option value="MANUAL_APPROVAL">
-                      STAFF đăng ký, ADMIN duyệt
-                    </option>
-                    <option value="AUTO_ASSIGN">
-                      STAFF đăng ký và nhận ca ngay
-                    </option>
-                    <option value="ADMIN_ONLY">Chỉ ADMIN phân công</option>
-                  </select>
-                </label>
-                <label className="flex min-h-11 items-center gap-3 rounded-xl border bg-white px-4 py-3 text-sm font-bold text-[#0F2A43]">
-                  <input
-                    type="checkbox"
-                    checked={bulkRegistrationOpen}
-                    disabled={bulkAssignmentPolicy === "ADMIN_ONLY"}
-                    onChange={(event) => {
-                      setBulkRegistrationOpen(event.target.checked);
-                      setPreview(null);
-                    }}
-                    className="h-4 w-4 accent-[#0F2A43] disabled:opacity-40"
-                  />
-                  <span>
-                    <span className="block">Mở đăng ký ca cho STAFF</span>
-                    <span className="mt-1 block text-[11px] font-medium text-[#66727C]">
-                      Ca chỉ do ADMIN phân công luôn đóng đăng ký.
-                    </span>
-                  </span>
-                </label>
+              <section className="mt-4 rounded-2xl border bg-[#F8F5EE] p-4">
+                <span className={labelClass}>Cách nhận ca *</span>
+                <AssignmentModePicker
+                  value={assignmentModeFor(
+                    bulkAssignmentPolicy,
+                    bulkRegistrationOpen,
+                  )}
+                  onChange={(assignmentPolicy, registrationOpen) => {
+                    setBulkAssignmentPolicy(assignmentPolicy);
+                    setBulkRegistrationOpen(registrationOpen);
+                    setPreview(null);
+                  }}
+                />
               </section>
               {preview ? (
                 <section className="mt-5 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4">
@@ -907,10 +1297,29 @@ export default function WorkDailyShiftModals({
                     </div>
                   </div>
                   {preview.skippedExistingCount > 0 ? (
-                    <p className="mt-3 text-center text-xs font-semibold text-amber-800">
-                      Ca trùng không bị ghi đè; lịch và phân công hiện tại được
-                      bảo toàn.
-                    </p>
+                    <details className="mt-3 rounded-xl border border-amber-200 bg-white/70 px-3 py-2 text-xs text-amber-900">
+                      <summary className="cursor-pointer font-bold">
+                        Xem {preview.skippedExistingCount} ca được giữ nguyên
+                      </summary>
+                      <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                        {preview.items
+                          .filter((item) => item.action === "SKIP_EXISTING")
+                          .slice(0, 12)
+                          .map((item) => (
+                            <p key={`${item.workDate}-${item.shiftTemplateId}`} className="rounded-lg bg-amber-50 px-2.5 py-2">
+                              <strong>{formatWorkDate(item.workDate)}</strong> · {item.shiftName}
+                              <span className="block text-[11px] font-medium text-amber-800/80">
+                                {item.reason || "Ca đã tồn tại và không bị ghi đè"}
+                              </span>
+                            </p>
+                          ))}
+                      </div>
+                      {preview.skippedExistingCount > 12 ? (
+                        <p className="mt-2 text-[11px] font-semibold">
+                          Và {preview.skippedExistingCount - 12} ca khác.
+                        </p>
+                      ) : null}
+                    </details>
                   ) : null}
                 </section>
               ) : null}

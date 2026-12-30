@@ -18,16 +18,13 @@ public class AvailabilityResponse {
     private String roomTypeNameEn;
     private String description;
     private String descriptionEn;
-    /**
-     * Legacy compatibility field. New clients should use firstBlockPrice and
-     * firstBlockMinutes because Pricing V2 starts with a two-hour block.
-     */
-    private BigDecimal pricePerHour;
     private Integer firstBlockMinutes;
     private BigDecimal firstBlockPrice;
     private BigDecimal estimatedPricePerRoom;
     private StayPackage estimatedPackage;
+    private int includedGuestsPerRoom;
     private int maxGuestsPerRoom;
+    private BigDecimal extraGuestPrice;
     private String imageUrl;
     private List<String> imageUrls;
     private LocalDateTime checkIn;

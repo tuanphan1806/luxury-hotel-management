@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  confirmsWorkShiftClose,
   formatShiftTime,
   groupWorkSchedulesByDate,
   isCheckInAvailable,
@@ -12,8 +13,15 @@ import {
   unwrapWorkScheduleApiData,
   workScheduleDisplayStatus,
   workShiftCalendarStatus,
+  workShiftColorForStartTime,
   workShiftPeriod,
+  workShiftPeriodFromStartTime,
+  workShiftSortOrderForStartTime,
   workShiftStaffingSegments,
+  isoWeekValueForWorkDate,
+  workDateRangeForIsoWeek,
+  workDateRangeForMonth,
+  workWeekRangesForMonth,
 } from "./work-schedules";
 
 const schedule: WorkSchedule = {
@@ -36,6 +44,18 @@ const schedule: WorkSchedule = {
 };
 
 describe("work schedule helpers", () => {
+  it("confirms an interrupted checkout only for the same assignment, session and drawer", () => {
+    const target = { ...schedule, sessionId: 12, cashierShiftId: 14 };
+    const closed = { ...target, sessionStatus: "CLOSED" as const };
+    expect(confirmsWorkShiftClose(target, closed)).toBe(true);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionStatus: "AUTO_CLOSED" })).toBe(true);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionStatus: "ACTIVE" })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, id: 2 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, sessionId: 9 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, { ...closed, cashierShiftId: 10 })).toBe(false);
+    expect(confirmsWorkShiftClose(target, null)).toBe(false);
+  });
+
   it("keeps shift template wall-clock times timezone-free", () => {
     expect(formatShiftTime("06:00:00")).toBe("06:00");
     expect(formatShiftTime("22:00:00")).toBe("22:00");
@@ -132,7 +152,22 @@ describe("work schedule helpers", () => {
     expect(staffCalendarSlotLabel({
       ...slot,
       registrationOpen: false,
-    })).toBe("Đã qua");
+    })).toBe("Không mở đăng ký");
+    expect(workShiftCalendarStatus({
+      ...slot,
+      registrationOpen: false,
+    }, false, false)).toMatchObject({
+      label: "Không mở đăng ký",
+      compactLabel: "Đóng đăng ký",
+    });
+    expect(workShiftCalendarStatus({
+      ...slot,
+      registrationOpen: false,
+      assignmentPolicy: "ADMIN_ONLY" as const,
+    }, false, false)).toMatchObject({
+      label: "Chỉ ADMIN phân công",
+      compactLabel: "Đóng đăng ký",
+    });
     expect(staffCalendarSlotLabel({ ...slot, availableSlots: 0 })).toBe("Đã đủ nhân sự");
     expect(staffCalendarSlotLabel({
       ...slot,
@@ -301,10 +336,49 @@ describe("work schedule helpers", () => {
     }))).toBe("T");
   });
 
+  it("derives fixed period colours and ordering from the start time", () => {
+    expect(workShiftPeriodFromStartTime("07:00")).toBe("MORNING");
+    expect(workShiftColorForStartTime("07:00")).toBe("#B8944F");
+    expect(workShiftPeriodFromStartTime("13:00")).toBe("AFTERNOON");
+    expect(workShiftColorForStartTime("13:00")).toBe("#2F7D78");
+    expect(workShiftPeriodFromStartTime("18:00")).toBe("NIGHT");
+    expect(workShiftColorForStartTime("18:00")).toBe("#4E5D8C");
+    expect(workShiftSortOrderForStartTime("22:00")).toBe(30);
+  });
+
   it("normalizes staffing into three compact progress segments", () => {
     expect(workShiftStaffingSegments(0, 3)).toEqual([false, false, false]);
     expect(workShiftStaffingSegments(1, 3)).toEqual([true, false, false]);
     expect(workShiftStaffingSegments(2, 3)).toEqual([true, true, false]);
     expect(workShiftStaffingSegments(5, 5)).toEqual([true, true, true]);
+  });
+
+  it("maps work dates to complete ISO week ranges", () => {
+    expect(isoWeekValueForWorkDate("2026-08-09")).toBe("2026-W32");
+    expect(workDateRangeForIsoWeek("2026-W32")).toEqual({
+      from: "2026-08-03",
+      to: "2026-08-09",
+    });
+    expect(workDateRangeForIsoWeek("invalid")).toBeNull();
+  });
+
+  it("maps month controls to complete calendar ranges", () => {
+    expect(workDateRangeForMonth("2026-08")).toEqual({
+      from: "2026-08-01",
+      to: "2026-08-31",
+    });
+    expect(workDateRangeForMonth("2026-13")).toBeNull();
+  });
+
+  it("lists week choices inside a selected month without leaking adjacent days", () => {
+    expect(workWeekRangesForMonth("2026-08")).toEqual([
+      { value: "2026-08-1", position: 1, from: "2026-08-01", to: "2026-08-02" },
+      { value: "2026-08-2", position: 2, from: "2026-08-03", to: "2026-08-09" },
+      { value: "2026-08-3", position: 3, from: "2026-08-10", to: "2026-08-16" },
+      { value: "2026-08-4", position: 4, from: "2026-08-17", to: "2026-08-23" },
+      { value: "2026-08-5", position: 5, from: "2026-08-24", to: "2026-08-30" },
+      { value: "2026-08-6", position: 6, from: "2026-08-31", to: "2026-08-31" },
+    ]);
+    expect(workWeekRangesForMonth("invalid")).toEqual([]);
   });
 });

@@ -1,5 +1,13 @@
 @import "tailwindcss";
 
+/*
+ * Brand gold remains unchanged for surfaces and borders. Text needs the
+ * darker companion tone to meet WCAG AA on the cream/white guest surfaces.
+ */
+.text-accent-gold {
+  color: #80632f;
+}
+
 .hotel-datetime-input {
   color-scheme: light;
 }
@@ -25,6 +33,91 @@
 .hotel-date-input:hover::-webkit-calendar-picker-indicator,
 .hotel-time-input:hover::-webkit-calendar-picker-indicator {
   opacity: 1;
+}
+
+/*
+ * Keep native date/month controls and select fields visually consistent across
+ * guest, authentication and operations screens. This only changes presentation;
+ * the native values and form events remain untouched.
+ */
+:where(.guest-site, .dashboard-shell, .auth-shell) select:not([multiple]) {
+  appearance: none;
+  cursor: pointer;
+  padding-inline-end: 2.65rem !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%230F2A43' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.85rem center;
+  background-size: 0.95rem;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) select:not([multiple]):not(:disabled):hover {
+  border-color: rgba(184, 148, 79, 0.62);
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) select:not([multiple]):focus-visible {
+  border-color: #B8944F;
+  box-shadow: 0 0 0 3px rgba(184, 148, 79, 0.16);
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) select:not([multiple]):disabled {
+  cursor: not-allowed;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) select option,
+:where(.guest-site, .dashboard-shell, .auth-shell) select optgroup {
+  background: #FBFAF6;
+  color: #0F2A43;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) :is(
+  input[type="date"],
+  input[type="time"],
+  input[type="datetime-local"],
+  input[type="month"],
+  input[type="week"]
+) {
+  color-scheme: light;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) :is(
+  input[type="date"],
+  input[type="time"],
+  input[type="datetime-local"],
+  input[type="month"],
+  input[type="week"]
+)::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  border-radius: 0.4rem;
+  opacity: 0.72;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) :is(
+  input[type="date"],
+  input[type="time"],
+  input[type="datetime-local"],
+  input[type="month"],
+  input[type="week"]
+):not(:disabled):hover::-webkit-calendar-picker-indicator {
+  opacity: 1;
+  transform: scale(1.06);
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) :is(input[type="checkbox"], input[type="radio"]) {
+  accent-color: #B8944F;
+}
+
+:where(.guest-site, .dashboard-shell, .auth-shell) select[class*="bg-[#173D5F]"],
+:where(.guest-site, .dashboard-shell, .auth-shell) select[class*="bg-[#0F2A43]"] {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23F5F1E8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+}
+
+html.hotel-dark-mode :where(.guest-site, .dashboard-shell, .auth-shell) select:not([multiple]) {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23F5F1E8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
 }
 @config "../tailwind.config.ts";
 
@@ -240,12 +333,44 @@ html.hotel-dark-mode .hotel-time-input {
   color-scheme: dark;
 }
 
+html.hotel-dark-mode .hotel-native-time-menu {
+  border-color: rgba(223, 229, 232, 0.22);
+  background: #102737;
+}
+
+html.hotel-dark-mode .hotel-native-time-option:not([aria-selected="true"]) {
+  color: #D7E0E5;
+}
+
+html.hotel-dark-mode .hotel-native-time-option:not([aria-selected="true"]):hover {
+  background: rgba(184, 148, 79, 0.18);
+  color: #E3C88F;
+}
+
 html.hotel-dark-mode.hotel-high-contrast [class*="text-[#66727C]"] {
   color: #E1E7EA !important;
 }
 
 html.hotel-high-contrast [class*="text-[#66727C]"] {
   color: #354655 !important;
+}
+
+/* The reservation form and room cards use tinted surfaces, including the shared date fields. */
+:is(.reservation-search, #availability-results) [class~="text-[#66727C]"] {
+  color: #465867;
+}
+
+:is(.reservation-search, #availability-results) [class~="text-[#80632F]"] {
+  color: #735525;
+}
+
+html.hotel-dark-mode :is(.reservation-search, #availability-results) [class~="text-[#80632F]"] {
+  color: #E3C88F;
+}
+
+/* Keep the guest's booking controls tappable. An open chat keeps its close button. */
+body:has(#availability-results[data-keep-clear]) :is(.ux-back-to-top, [data-chat-launcher][aria-expanded="false"]) {
+  display: none;
 }
 
 html.hotel-high-contrast [class*="border-[#0F2A43]/10"],
@@ -1128,16 +1253,60 @@ html.hotel-reduce-motion *::after {
   }
 }
 
+/* Stack invoice details on small screens. Printing keeps the original table. */
+@media screen and (max-width: 639px) {
+  .invoice-print-root :is(table, tbody, tr, td) {
+    display: block;
+    width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .invoice-print-root thead { display: none; }
+  .invoice-print-root tr { padding: 0.625rem 0.75rem; }
+  .invoice-print-root td { padding: 0.25rem 0; }
+  .invoice-print-root td[data-label] {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    text-align: right;
+    flex-wrap: wrap;
+  }
+  .invoice-print-root td[data-label]::before {
+    content: attr(data-label);
+    font-weight: 400;
+    color: #536373;
+    text-align: left;
+  }
+}
+
 @media print {
   @page { size: A4 portrait; margin: 10mm; }
   html,
   body { overflow: visible !important; background: #fff !important; }
   body * { visibility: hidden !important; }
-  .invoice-modal-backdrop {
+  /* The invoice is a body portal. Invisible dashboard siblings still take up
+     paper. Remove only those siblings while an invoice is being printed. */
+  body:has(> .invoice-modal-backdrop) > :not(.invoice-modal-backdrop) {
+    display: none !important;
+  }
+  body:has(> .invoice-modal-backdrop),
+  .invoice-modal-backdrop,
+  .invoice-modal-backdrop > [role="dialog"],
+  .invoice-modal-backdrop .invoice-print-root {
     position: static !important;
     display: block !important;
+    animation: none !important;
+    transform: none !important;
     overflow: visible !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
     padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
     background: #fff !important;
   }
   .invoice-print-root,
@@ -1146,7 +1315,6 @@ html.hotel-reduce-motion *::after {
   .payment-receipt-print-root *,
   .finance-report-print-root,
   .finance-report-print-root * { visibility: visible !important; }
-  .invoice-print-root,
   .payment-receipt-print-root,
   .finance-report-print-root {
     position: absolute !important;
@@ -1161,8 +1329,24 @@ html.hotel-reduce-motion *::after {
   .invoice-no-print,
   .payment-receipt-no-print,
   .finance-report-no-print { display: none !important; }
+  .invoice-print-root > article { padding: 6px !important; }
+  .invoice-print-root > article > * { margin-block: 10px !important; }
+  .invoice-print-root :is(header, footer, section, td, th) { padding-block: 6px !important; }
   .invoice-print-root table { break-inside: auto; }
-  .invoice-print-root tr { break-inside: avoid; }
+  .invoice-print-root thead { display: table-header-group; }
+  .invoice-print-root :is(tr, footer, .invoice-payment, .invoice-settlement > div:last-child) {
+    break-inside: avoid;
+  }
+  .invoice-print-root :is(h2, h3) { break-after: avoid; }
+  /* Let long payment histories use the page width. Keep totals with the closing note. */
+  .invoice-settlement:has(.invoice-payment:nth-child(7)) { display: block; }
+  .invoice-settlement > div:last-child { break-after: avoid; }
+  .invoice-settlement:has(.invoice-payment:nth-child(7)) > div:last-child {
+    margin: 12px 0 0 auto;
+    max-width: 100mm;
+  }
+  .invoice-print-root .overflow-hidden:has(> table) { overflow: visible !important; }
+  .invoice-print-root :is(td, th) { overflow-wrap: anywhere; }
   .finance-report-print-root {
     padding: 0 !important;
     color: #0F2A43 !important;

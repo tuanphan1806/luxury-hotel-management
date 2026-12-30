@@ -7,6 +7,7 @@ import com.hotel.backend.constant.PricingAlgorithmVersion;
 import com.hotel.backend.constant.RateSnapshotStage;
 import com.hotel.backend.constant.ReservationServiceStatus;
 import com.hotel.backend.dto.response.ReservationInvoiceResponse;
+import com.hotel.backend.dto.response.RoomFolio;
 import com.hotel.backend.dto.response.ReservationServiceResponse;
 import com.hotel.backend.entity.CustomerProfile;
 import com.hotel.backend.entity.PaymentTransaction;
@@ -49,6 +50,8 @@ public class ReservationInvoiceSnapshotService {
     private final ReservationRateSnapshotRepository rateSnapshotRepository;
     private final ObjectMapper objectMapper;
     private final FinancialJournalService financialJournalService;
+    private final LegacyRoomDeparturePricing legacyDeparturePricing;
+    private final RoomFolioPayments folioPayments;
 
     @Value("${app.hotel-name:Luxury Hotel}")
     private String hotelName;
@@ -79,6 +82,9 @@ public class ReservationInvoiceSnapshotService {
         BigDecimal total = amountOrZero(reservation.getTotalAmount());
         List<ReservationServiceResponse> services =
                 reservationAddOnService.listInternal(reservation.getId());
+        List<RoomFolio> folios = RoomFolio.issued(reservation.getRoomTypes().stream().flatMap(line -> line.getRooms().stream()).toList());
+        BigDecimal issuedSeparately = folios.stream().map(RoomFolio::allocatedPayment).reduce(BigDecimal.ZERO, BigDecimal::add);
+        long netSeparate = issuedSeparately.signum() == 0 ? 0 : folioPayments.funding(reservation.getId(), issuedSeparately.longValueExact()).netSeparate();
         BigDecimal addOnServiceAmount = services.stream()
                 .filter(item -> item.getStatus() == ReservationServiceStatus.CONFIRMED
                         || item.getStatus() == ReservationServiceStatus.FULFILLED)
@@ -94,6 +100,10 @@ public class ReservationInvoiceSnapshotService {
         BigDecimal extraGuestCharge = pricing.extraGuestCharge();
         BigDecimal earlyAdjustment = pricing.earlyCheckoutAdjustment();
         BigDecimal lateFee = pricing.lateCheckoutFee();
+        if (reservation.getPricingVersion() != PricingAlgorithmVersion.MOTEL_PACKAGE_V2
+                && LegacyRoomDeparturePricing.isMultiRoom(reservation)) {
+            discount = discount.min(roomCharge.add(extraGuestCharge).add(lateFee).add(addOnServiceAmount).add(additionalFee));
+        }
 
         List<PaymentTransaction> transactions = paymentTransactionRepository
                 .findByReservationId(reservation.getId()).stream()
@@ -115,15 +125,21 @@ public class ReservationInvoiceSnapshotService {
                         : transaction.getAmount() != null ? transaction.getAmount() : 0L)
                 .sum();
         long netPaid = paymentRefundService.getNetPaidAmount(reservation.getId());
-        long refunded = Math.max(0L, grossPaid - netPaid);
+        var refundsByReceipt = paymentRefundService.receiptSummaries(reservation.getId());
         long balance = total.longValue() - netPaid;
-        boolean refundPending = transactions.stream()
-                .anyMatch(transaction -> transaction.getStatus() == PaymentStatus.REFUND_PENDING);
+        boolean refundPending = transactions.stream().anyMatch(t -> t.getStatus() == PaymentStatus.REFUND_PENDING)
+                || refundsByReceipt.values().stream().anyMatch(r -> r.outstandingAmount() > 0);
+        // A reserved amount reduces the available balance but is not a completed payout.
+        long refunded = refundPending
+                ? refundsByReceipt.values().stream().mapToLong(RefundLedgerCalculator.RefundSummary::completedAmount).sum()
+                : Math.max(0L, grossPaid - netPaid);
 
         CustomerProfile customer = reservation.getCustomerProfile();
-        LocalDateTime issuedAt = reservation.getActualCheckOut() != null
-                ? reservation.getActualCheckOut() : LocalDateTime.now();
-        Instant issuedAtUtc = issuedAt.atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"))
+        var hotelZone = java.time.ZoneId.of("Asia/Ho_Chi_Minh");
+        // A party can pay its shared charges on a later business day than its last room departure.
+        LocalDateTime issuedAt = folios.isEmpty() && reservation.getActualCheckOut() != null
+                ? reservation.getActualCheckOut() : LocalDateTime.now(hotelZone);
+        Instant issuedAtUtc = issuedAt.atZone(hotelZone)
                 .toInstant();
         ReservationInvoiceResponse response = ReservationInvoiceResponse.builder()
                 .invoiceNumber("INV-" + reservation.getReservationCode())
@@ -150,21 +166,28 @@ public class ReservationInvoiceSnapshotService {
                 .roomTypes(pricing.roomTypeLines())
                 .services(services)
                 .payments(transactions.stream()
-                        .map(transaction -> ReservationInvoiceResponse.PaymentLine.builder()
+                        .map(transaction -> {
+                            var refund = refundsByReceipt.get(transaction.getId());
+                            return ReservationInvoiceResponse.PaymentLine.builder()
                                 .transactionId(transaction.getId())
                                 .transactionReference(transaction.getTxnRef())
                                 .provider(transaction.getProvider().name())
                                 .purpose(transaction.getPurpose() != null ? transaction.getPurpose().name() : null)
                                 .status(transaction.getStatus().name())
                                 .amount(transaction.getAmount())
+                                .receivedAmount(transaction.getReceivedAmount())
                                 .refundAmount(transaction.getRefundAmount())
                                 .refundProvider(transaction.getRefundProvider() != null
                                         ? transaction.getRefundProvider().name() : null)
-                                .refundChannel(paymentRefundService.latestChannelForPayment(transaction.getId()))
+                                .completedRefundAmount(refund == null ? null : refund.completedAmount())
+                                .refundOutstandingAmount(refund == null ? null : refund.outstandingAmount())
+                                .completedRefundByChannel(refund == null ? null : refund.completedByChannel())
+                                .refundChannel(refund == null || refund.completedByChannel().size() > 1 ? null : refund.latestChannel())
                                 .paidAt(transaction.getPaidAt())
                                 .paidAtUtc(transaction.getPaidAtUtc())
                                 .createdAt(transaction.getCreatedAt())
-                                .build())
+                                .build();
+                        })
                         .toList())
                 .plannedRoomCharge(plannedRoomCharge)
                 .roomCharge(roomCharge)
@@ -179,6 +202,16 @@ public class ReservationInvoiceSnapshotService {
                 .discountAmount(discount)
                 .taxAmount(tax)
                 .totalAmount(total)
+                .roomFolios(folios)
+                .groupRoomNames(folios.isEmpty() ? List.of() : reservation.getRoomTypes().stream()
+                        .flatMap(line -> line.getRooms().stream())
+                        .filter(slot -> slot.getDeparture() == null || slot.getDeparture().getBillingMode()
+                                == com.hotel.backend.constant.RoomBillingMode.GROUP)
+                        .filter(slot -> slot.getRoom() != null)
+                        .map(slot -> slot.getDeparture() == null ? slot.getRoom().getRoomName() : slot.getDeparture().getRoomName())
+                        .sorted().toList())
+                .separatelySettledAmount(issuedSeparately)
+                .netSeparatelySettledAmount(BigDecimal.valueOf(netSeparate))
                 .grossPaidAmount(grossPaid)
                 .refundedAmount(refunded)
                 .completedRefundAmount(refunded)
@@ -263,13 +296,23 @@ public class ReservationInvoiceSnapshotService {
             BigDecimal lateFee =
                     amountOrZero(reservation.getLateCheckoutFee());
             BigDecimal roomCharge = total
+                    .add(amountOrZero(reservation.getDiscountAmount()))
+                    .subtract(amountOrZero(reservation.getTaxAmount()))
                     .subtract(lateFee)
                     .subtract(additionalFee)
                     .subtract(addOnServiceAmount)
                     .max(BigDecimal.ZERO);
+            BigDecimal guestCharge = LegacyRoomDeparturePricing.guestCharge(reservation);
+            boolean useLines = (LegacyRoomDeparturePricing.isMultiRoom(reservation) || guestCharge.signum() > 0)
+                    && reservation.getActualCheckOut() != null && reservation.getCheckOut() != null;
             List<ReservationInvoiceResponse.RoomTypeLine> lines =
                     reservation.getRoomTypes().stream()
-                            .map(item -> ReservationInvoiceResponse
+                            .map(item -> {
+                                BigDecimal extra = LegacyRoomDeparturePricing.guestCharge(item);
+                                BigDecimal actual = useLines
+                                        ? legacyDeparturePricing.lineTotal(reservation, item, reservation.getActualCheckOut()).base()
+                                        : item.getSubtotal().subtract(extra);
+                                return ReservationInvoiceResponse
                                     .RoomTypeLine.builder()
                                     .roomTypeCode(
                                             item.getRoomType().getCode())
@@ -280,23 +323,28 @@ public class ReservationInvoiceSnapshotService {
                                     .pricePerRoomForStay(
                                             item.getRoomPrice())
                                     .plannedRoomCharge(
-                                            item.getSubtotal())
+                                            item.getSubtotal().subtract(extra))
                                     .actualRoomCharge(
-                                            item.getSubtotal())
+                                            actual)
                                     .plannedExtraGuestCharge(
-                                            BigDecimal.ZERO)
+                                            extra)
                                     .extraGuestCharge(
-                                            BigDecimal.ZERO)
+                                            extra)
                                     .plannedSubtotal(
                                             item.getSubtotal())
                                     .actualSubtotal(
-                                            item.getSubtotal())
-                                    .build())
+                                            actual.add(extra))
+                                    .build();
+                            })
                             .toList();
+            if (useLines) roomCharge = lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getActualRoomCharge)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            BigDecimal planned = useLines ? lines.stream().map(ReservationInvoiceResponse.RoomTypeLine::getPlannedRoomCharge)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add) : roomCharge.add(earlyAdjustment);
             return new InvoicePricing(
-                    roomCharge.add(earlyAdjustment),
+                    planned,
                     roomCharge,
-                    BigDecimal.ZERO,
+                    guestCharge,
                     lateFee,
                     earlyAdjustment,
                     lateFee,

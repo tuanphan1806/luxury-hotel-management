@@ -102,7 +102,7 @@ class PricingQuoteServiceTest {
         roomType = RoomType.builder()
                 .code("STANDARD")
                 .typeName("Phòng tiêu chuẩn")
-                .maxGuests(2)
+                .maxGuests(3)
                 .build();
         roomType.setId(1L);
         rateProfile = RoomRateProfile.builder()
@@ -110,7 +110,7 @@ class PricingQuoteServiceTest {
                 .roomType(roomType)
                 .stayPolicyVersion(policy)
                 .profileVersion(1)
-                .includedGuests(1)
+                .includedGuests(2)
                 .firstBlockMinutes(120)
                 .firstBlockPrice(new BigDecimal("70000"))
                 .extraUnitMinutes(60)
@@ -142,7 +142,7 @@ class PricingQuoteServiceTest {
         PricingQuoteResponse response = service.createQuote(request(1));
 
         assertEquals(StayPackage.OVERNIGHT, response.getDisplayPackageSummary());
-        assertEquals(LocalDateTime.of(2026, 8, 2, 12, 30),
+        assertEquals(LocalDateTime.of(2026, 8, 2, 12, 0),
                 response.getInventoryProtectedUntil());
         assertMoney("170000", response.getRoomCharge());
         assertMoney("0", response.getExtraGuestCharge());
@@ -151,6 +151,9 @@ class PricingQuoteServiceTest {
         assertNotNull(response.getQuoteExpiresAtUtc());
         assertEquals(64, response.getQuoteHash().length());
         assertEquals(21L, response.getLines().get(0).getRateProfileId());
+        assertEquals(2, response.getLines().get(0).getIncludedGuestsPerRoom());
+        assertEquals(3, response.getLines().get(0).getMaxGuestsPerRoom());
+        assertMoney("50000", response.getLines().get(0).getExtraGuestPrice());
 
         ArgumentCaptor<com.hotel.backend.entity.PricingQuote> quoteCaptor =
                 ArgumentCaptor.forClass(com.hotel.backend.entity.PricingQuote.class);
@@ -158,6 +161,114 @@ class PricingQuoteServiceTest {
         assertEquals(response.getQuoteHash(), quoteCaptor.getValue().getQuoteHash());
         verify(quoteLineRepository).saveAll(argThat(lines ->
                 ((List<?>) lines).size() == 1));
+    }
+
+    @Test
+    void standardTwoGuestsAreIncludedWithoutSurcharge() {
+        stubSingleRoomQuote();
+
+        PricingQuoteResponse response = service.createQuote(request(2, 2));
+
+        assertMoney("170000", response.getRoomCharge());
+        assertMoney("0", response.getExtraGuestCharge());
+        assertEquals(0, response.getLines().get(0).getExtraGuestCount());
+        assertMoney("170000", response.getTotalAmount());
+    }
+
+    @Test
+    void standardThirdGuestIsAcceptedWithVersionedSurcharge() {
+        stubSingleRoomQuote();
+
+        PricingQuoteResponse response = service.createQuote(request(3, 3));
+
+        assertMoney("170000", response.getRoomCharge());
+        assertMoney("50000", response.getExtraGuestCharge());
+        assertEquals(1, response.getLines().get(0).getExtraGuestCount());
+        assertMoney("220000", response.getTotalAmount());
+    }
+
+    @Test
+    void standardFourthGuestIsRejectedAboveConfiguredMaximum() {
+        when(roomTypeRepository.findAllById(List.of(1L)))
+                .thenReturn(List.of(roomType));
+        when(rateProfileRepository.findEffectiveByRoomTypeIds(
+                eq(List.of(1L)), any(Instant.class)))
+                .thenReturn(List.of(rateProfile));
+
+        AppException exception = assertThrows(
+                AppException.class,
+                () -> service.createQuote(request(4, 4)));
+
+        assertEquals(ErrorCode.INVALID_REQUEST, exception.getErrorCode());
+        assertTrue(exception.getMessage().contains("capacity"));
+        verifyNoInteractions(quoteRepository, quoteLineRepository);
+    }
+
+    @Test
+    void pricesEachRoomTypeWithItsOwnRateProfileBeforeAggregatingTheOrder() {
+        RoomType deluxe = RoomType.builder()
+                .code("DELUXE")
+                .typeName("Phòng Deluxe")
+                .maxGuests(3)
+                .build();
+        deluxe.setId(2L);
+        RoomRateProfile deluxeRate = RoomRateProfile.builder()
+                .id(22L)
+                .roomType(deluxe)
+                .stayPolicyVersion(rateProfile.getStayPolicyVersion())
+                .profileVersion(1)
+                .includedGuests(2)
+                .firstBlockMinutes(120)
+                .firstBlockPrice(new BigDecimal("100000"))
+                .extraUnitMinutes(60)
+                .extraUnitPrice(new BigDecimal("25000"))
+                .overnightPrice(new BigDecimal("220000"))
+                .dailyPrice(new BigDecimal("400000"))
+                .extraGuestPrice(new BigDecimal("50000"))
+                .extraGuestBillingMode(ExtraGuestBillingMode.PER_PACKAGE_CYCLE)
+                .effectiveFromUtc(Instant.parse("2026-01-01T00:00:00Z"))
+                .active(true)
+                .createdAtUtc(Instant.parse("2026-01-01T00:00:00Z"))
+                .build();
+        when(roomTypeRepository.findAllById(List.of(1L, 2L)))
+                .thenReturn(List.of(roomType, deluxe));
+        when(rateProfileRepository.findEffectiveByRoomTypeIds(
+                eq(List.of(1L, 2L)), any(Instant.class)))
+                .thenReturn(List.of(rateProfile, deluxeRate));
+        when(reservationAddOnService.previewBookingTimeForPackageCycles(
+                anyList(), eq(2), eq(1)))
+                .thenReturn(new ReservationAddOnService.BookingQuote(
+                        List.of(), BigDecimal.ZERO));
+        when(quoteRepository.save(any()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        PricingQuoteRequest multiTypeRequest = PricingQuoteRequest.builder()
+                .checkIn(LocalDateTime.of(2026, 8, 1, 20, 0))
+                .checkOut(LocalDateTime.of(2026, 8, 2, 8, 0))
+                .guestCount(2)
+                .rooms(List.of(
+                        PricingQuoteRoomRequest.builder()
+                                .roomTypeId(1L)
+                                .quantity(1)
+                                .lineGuestCount(1)
+                                .build(),
+                        PricingQuoteRoomRequest.builder()
+                                .roomTypeId(2L)
+                                .quantity(1)
+                                .lineGuestCount(1)
+                                .build()))
+                .services(List.of())
+                .build();
+
+        PricingQuoteResponse response = service.createQuote(multiTypeRequest);
+
+        assertEquals(2, response.getLines().size());
+        assertMoney("170000", response.getLines().get(0).getRoomCharge());
+        assertMoney("220000", response.getLines().get(1).getRoomCharge());
+        assertMoney("390000", response.getRoomCharge());
+        assertMoney("390000", response.getTotalAmount());
+        assertEquals(21L, response.getLines().get(0).getRateProfileId());
+        assertEquals(22L, response.getLines().get(1).getRateProfileId());
     }
 
     @Test
@@ -253,7 +364,25 @@ class PricingQuoteServiceTest {
         verifyNoInteractions(quoteRepository, quoteLineRepository);
     }
 
+    private void stubSingleRoomQuote() {
+        when(roomTypeRepository.findAllById(List.of(1L)))
+                .thenReturn(List.of(roomType));
+        when(rateProfileRepository.findEffectiveByRoomTypeIds(
+                eq(List.of(1L)), any(Instant.class)))
+                .thenReturn(List.of(rateProfile));
+        when(reservationAddOnService.previewBookingTimeForPackageCycles(
+                anyList(), anyInt(), eq(1)))
+                .thenReturn(new ReservationAddOnService.BookingQuote(
+                        List.of(), BigDecimal.ZERO));
+        when(quoteRepository.save(any()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+    }
+
     private PricingQuoteRequest request(int guestCount) {
+        return request(guestCount, 1);
+    }
+
+    private PricingQuoteRequest request(int guestCount, int lineGuestCount) {
         return PricingQuoteRequest.builder()
                 .checkIn(LocalDateTime.of(2026, 8, 1, 22, 0))
                 .checkOut(LocalDateTime.of(2026, 8, 2, 5, 0))
@@ -261,7 +390,7 @@ class PricingQuoteServiceTest {
                 .rooms(List.of(PricingQuoteRoomRequest.builder()
                         .roomTypeId(1L)
                         .quantity(1)
-                        .lineGuestCount(1)
+                        .lineGuestCount(lineGuestCount)
                         .build()))
                 .services(List.of())
                 .build();

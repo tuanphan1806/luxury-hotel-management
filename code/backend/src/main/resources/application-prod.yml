@@ -9,8 +9,8 @@ spring:
     username: ${DATABASE_USERNAME}
     password: ${DATABASE_PASSWORD}
   sendgrid:
-    api-key: ${VERIFICATION_SENDGRID_API_KEY}
-    from-email: ${VERIFICATION_SENDGRID_FROM_EMAIL}
+    api-key: ${VERIFICATION_SENDGRID_API_KEY:}
+    from-email: ${VERIFICATION_SENDGRID_FROM_EMAIL:}
     # Optional: EmailService falls back to the versioned local HTML template.
     templateId: ${VERIFICATION_SENDGRID_TEMPLATE_ID:}
   jpa:
@@ -34,12 +34,16 @@ springdoc:
     enabled: false
 
 app:
+  maintenance:
+    idle-polling-enabled: ${MAINTENANCE_IDLE_POLLING_ENABLED:true}
+    idle-poll-interval-ms: ${MAINTENANCE_IDLE_POLL_INTERVAL_MS:900000}
   frontend-base-url: ${FRONTEND_BASE_URL}
   seed:
     master-data-enabled: ${APP_SEED_MASTER_DATA_ENABLED:false}
     add-on-services-enabled: ${APP_SEED_ADD_ON_SERVICES_ENABLED:false}
     demo-users-enabled: ${APP_SEED_DEMO_USERS_ENABLED:false}
     demo-scenarios-enabled: ${APP_SEED_DEMO_SCENARIOS_ENABLED:false}
+    demo-reviews-enabled: ${APP_SEED_DEMO_REVIEWS_ENABLED:false}
   bootstrap-admin:
     enabled: ${APP_BOOTSTRAP_ADMIN_ENABLED:false}
   seed-media:

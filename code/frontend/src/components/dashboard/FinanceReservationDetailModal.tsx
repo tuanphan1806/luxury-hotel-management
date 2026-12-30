@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useLanguage } from "@/components/i18n/LanguageProvider";
 import ViewportModal from "@/components/UI/ViewportModal";
 import type { ReservationMoneyEntry } from "@/lib/business-statistics";
 
@@ -18,6 +19,7 @@ export type FinanceReservationDetail = {
   actualTotalAmount?: number;
   plannedRoomCharge?: number;
   actualRoomCharge?: number;
+  earlyCheckoutAdjustment?: number;
   extraGuestCharge?: number;
   addOnServiceAmount?: number;
   checkoutAdditionalFee?: number;
@@ -106,6 +108,7 @@ export default function FinanceReservationDetailModal({
   onClose,
   onRetry,
 }: Props) {
+  const { localize } = useLanguage();
   const amounts = selected?.amounts;
   const obligation = Number(detail?.actualTotalAmount ?? detail?.totalAmount ?? 0);
   const paid = detail?.paidAmount == null ? null : Number(detail.paidAmount);
@@ -258,7 +261,7 @@ export default function FinanceReservationDetailModal({
                     ["Tổng thu trong kỳ", amounts.totalIncome, "text-emerald-800"],
                     ["Hoàn tiền mặt", amounts.cashRefund, "text-rose-700"],
                     ["Hoàn chuyển khoản", amounts.transferRefund, "text-rose-700"],
-                    ["Thực nhận trong kỳ", amounts.netRevenue, "text-[#0F2A43]"],
+                    [localize("Thu ròng trong kỳ", "Net receipts for the period"), amounts.netRevenue, "text-[#0F2A43]"],
                   ].map(([label, value, color]) => (
                     <div key={String(label)} className="bg-white p-3">
                       <dt className="text-xs text-[#66727C]">{label}</dt>
@@ -295,6 +298,9 @@ export default function FinanceReservationDetailModal({
                 <dl className="mt-3 space-y-2 text-sm">
                   {[
                     ["Tiền phòng dự kiến", detail.plannedRoomCharge],
+                    ...(Number(detail.earlyCheckoutAdjustment || 0) > 0
+                      ? [["Giảm do trả sớm", -Number(detail.earlyCheckoutAdjustment)]]
+                      : []),
                     ["Tiền phòng thực tế", detail.actualRoomCharge],
                     ["Phụ thu khách thêm", detail.extraGuestCharge],
                     ["Dịch vụ thêm", detail.addOnServiceAmount],

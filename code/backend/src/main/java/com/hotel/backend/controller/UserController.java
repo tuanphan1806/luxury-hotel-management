@@ -43,6 +43,7 @@ import com.hotel.backend.dto.response.UserResponse;
 import com.hotel.backend.service.UserOperationsUseCases;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.constant.UserType;
+import com.hotel.backend.service.UserIdentityNormalizer;
 
 @RestController
 @RequestMapping("/api/user")
@@ -83,10 +84,13 @@ public class UserController {
             throw new AccessDeniedException("Bạn chưa đăng nhập");
         }
         if (!UserType.ADMIN.equals(currentUser.getType())) {
+            if (!UserIdentityNormalizer.email(request.getEmail()).equals(UserIdentityNormalizer.email(currentUser.getEmail()))) {
+                throw new AccessDeniedException("Vui lòng liên hệ quản trị viên để đổi địa chỉ email.");
+            }
             request.setType(currentUser.getType());
         }
 
-        userService.update(request,userId);
+        userService.update(request, userId, currentUser);
             
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("status", HttpStatus.OK.value());
@@ -127,7 +131,7 @@ public class UserController {
         return ResponseEntity.ok(result);
     }
 
-    @Operation(summary = "Delete User", description = "API delete user to database")
+    @Operation(summary = "Deactivate user", description = "Invalidate sessions and mark the user INACTIVE without deleting history")
     @DeleteMapping("/{userId}")
     @PreAuthorize("hasRole('ADMIN')")
     public Map<String,Object> deleteUser(@PathVariable @Min(value = 1 , message = "user id must be equal or greater than 1") Long userId){
@@ -135,7 +139,7 @@ public class UserController {
         userService.delete(userId);
         Map<String,Object>result=new LinkedHashMap<>();
         result.put("status", HttpStatus.RESET_CONTENT.value());
-        result.put("message","User deleted successfully");
+        result.put("message","User deactivated successfully");
         result.put("data","");
         return result;
     }

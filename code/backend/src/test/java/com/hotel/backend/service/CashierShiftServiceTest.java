@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -176,6 +177,8 @@ class CashierShiftServiceTest {
 
         assertEquals(CashierShiftStatus.CLOSED, response.status());
         assertEquals(BigDecimal.valueOf(135_000L), response.expectedCashAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
         assertEquals(901L, response.workShiftSessionId());
     }
 
@@ -258,6 +261,7 @@ class CashierShiftServiceTest {
         PaymentTransaction payment = cashPayment(91L, 120_000L);
         PaymentRefund refund = PaymentRefund.builder()
                 .id("refund-cash-1")
+                .payoutStartedAt(java.time.Instant.now()).cashClaimUserId(staff.getId()).cashClaimShiftId(shift.getId())
                 .paymentTransaction(payment)
                 .reservation(payment.getReservation())
                 .provider(PaymentProvider.CASH)
@@ -303,6 +307,7 @@ class CashierShiftServiceTest {
         PaymentTransaction payment = cashPayment(93L, 80_000L);
         PaymentRefund refund = PaymentRefund.builder()
                 .id("refund-admin-cash")
+                .payoutStartedAt(java.time.Instant.now()).cashClaimUserId(admin.getId())
                 .paymentTransaction(payment)
                 .reservation(payment.getReservation())
                 .provider(PaymentProvider.CASH)
@@ -328,6 +333,10 @@ class CashierShiftServiceTest {
                 org.mockito.Mockito.mock(CashMovementRepository.CashShiftMovementSummary.class);
         when(summary.getShiftId()).thenReturn(shift.getId());
         when(summary.getMovementCount()).thenReturn(3L);
+        when(summary.getCashIncome()).thenReturn(BigDecimal.valueOf(700_000));
+        when(summary.getCashRefund()).thenReturn(BigDecimal.valueOf(80_000));
+        when(summary.getTransferIncome()).thenReturn(BigDecimal.valueOf(120_000));
+        when(summary.getTransferRefund()).thenReturn(BigDecimal.valueOf(50_000));
         when(summary.getExpectedCash()).thenReturn(BigDecimal.valueOf(620_000L));
         when(shiftRepository.findAllByOpenedById(eq(staff.getId()), any()))
                 .thenReturn(new PageImpl<>(List.of(shift)));
@@ -340,7 +349,12 @@ class CashierShiftServiceTest {
         assertEquals(3L, response.getContent().get(0).movementCount());
         assertEquals(BigDecimal.valueOf(620_000L),
                 response.getContent().get(0).expectedCashAmount());
+        var listed = response.getContent().get(0);
+        assertEquals(BigDecimal.valueOf(820_000), listed.totalIncomeAmount());
+        assertEquals(BigDecimal.valueOf(130_000), listed.totalRefundAmount());
+        assertEquals(BigDecimal.valueOf(690_000), listed.netAmount());
         verify(movementRepository).summarizeByCashierShiftIds(List.of(shift.getId()));
+        verify(movementRepository, never()).findAllByCashierShiftIdOrderByOccurredAtUtcAscIdAsc(any());
     }
 
     @Test
@@ -438,12 +452,49 @@ class CashierShiftServiceTest {
         var response = service.close(11L, request, staff);
 
         assertEquals(CashierShiftStatus.CLOSED, response.status());
-        assertEquals(BigDecimal.valueOf(620_000L), response.countedCashAmount());
-        assertEquals(BigDecimal.ZERO, response.varianceAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
         assertEquals("Kết thúc ca sáng", response.closeNote());
         verify(auditService).recordTargetForUser(
                 eq(staff), eq("CASHIER_SHIFT"), eq("11"),
                 eq(ReservationAuditAction.CASHIER_SHIFT_CLOSED), any(), any());
+    }
+
+    @Test
+    void legacyCounterNeedsEvidenceEvenWhenAmountsMatch() {
+        CashierShift old = openShift();
+        old.setStatus(CashierShiftStatus.CLOSED);
+        old.setExpectedCashAmount(BigDecimal.ZERO);
+        old.setCountedCashAmount(BigDecimal.ZERO);
+        old.setVarianceAmount(BigDecimal.ZERO);
+        when(shiftRepository.findById(11L)).thenReturn(Optional.of(old));
+        var response = service.get(11L, staff);
+        assertEquals(BigDecimal.ZERO, response.expectedCashAmount());
+        assertNull(response.countedCashAmount());
+        assertNull(response.varianceAmount());
+        assertEquals(BigDecimal.ZERO, old.getCountedCashAmount());
+    }
+
+    @Test
+    void historicalZeroCountWithEvidenceStaysVisibleInListAndDetail() {
+        CashierShift old = openShift();
+        old.setStatus(CashierShiftStatus.CLOSED);
+        old.setExpectedCashAmount(BigDecimal.ZERO);
+        old.setCountedCashAmount(BigDecimal.ZERO);
+        old.setVarianceAmount(BigDecimal.ZERO);
+        var detail = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("expectedCashAmount", 0).put("countedCashAmount", 0).put("varianceAmount", 0);
+        var evidence = com.hotel.backend.entity.ReservationAuditLog.builder()
+                .targetId("11").detailJson(detail).build();
+        when(shiftRepository.findCloseEvidence(java.util.Set.of("11"))).thenReturn(List.of(evidence));
+        when(shiftRepository.findById(11L)).thenReturn(Optional.of(old));
+        when(shiftRepository.findAllByOpenedById(eq(staff.getId()), any()))
+                .thenReturn(new PageImpl<>(List.of(old)));
+        var page = service.list(org.springframework.data.domain.PageRequest.of(0, 20), staff);
+        assertEquals(BigDecimal.ZERO, page.getContent().get(0).countedCashAmount());
+        assertEquals(BigDecimal.ZERO, service.get(11L, staff).varianceAmount());
+        detail.put("countedCashAmount", 10);
+        assertNull(service.get(11L, staff).countedCashAmount());
     }
 
     private CashierShift openShift() {
@@ -496,5 +547,67 @@ class CashierShiftServiceTest {
                 .acceptedAmount(amount)
                 .currency("VND")
                 .build();
+    }
+
+    @Test
+    void withdrawalCannotSpendMoneyHeldForHandover() {
+        when(shiftRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(openShift()));
+        org.mockito.Mockito.lenient().when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000));
+        org.mockito.Mockito.lenient().when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(100000L);
+        var request = new CashMovementRequest();
+        request.setAmount(BigDecimal.valueOf(1));
+        request.setReason("Chi thử sau khi giữ");
+        org.mockito.Mockito.lenient().when(movementRepository.saveAndFlush(any(CashMovement.class)))
+                .thenAnswer(i -> { CashMovement m = i.getArgument(0); org.springframework.test.util.ReflectionTestUtils.setField(m,"id",81L); return m; });
+        var error = assertThrows(AppException.class, () -> service.addCashOut(11L, request, "spend", staff));
+        org.junit.jupiter.api.Assertions.assertTrue(error.getMessage().contains("còn thiếu"));
+        verify(movementRepository, never()).saveAndFlush(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"99999,0,false", "100000,0,true", "100000,100000,false"})
+    void checkCashBeforeHandover(long posted, long held, boolean allowed) {
+        var refund = PaymentRefund.builder().id("r").amount(100000L).build();
+        when(shiftRepository.findActiveByUserIdForUpdate(eq(7L), any())).thenReturn(Optional.of(openShift()));
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(posted));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(held);
+        if (allowed) assertEquals(11L, service.requireFundedDrawer(staff, refund));
+        else assertThrows(AppException.class, () -> service.requireFundedDrawer(staff, refund));
+    }
+
+    @Test
+    void sameDrawerExcludesOnlyItsCurrentClaim() {
+        var refund = PaymentRefund.builder().id("r").amount(100000L).cashClaimUserId(7L).cashClaimShiftId(11L)
+                .payoutStartedAt(NOW).build();
+        when(shiftRepository.findActiveByUserIdForUpdate(eq(7L),any())).thenReturn(Optional.of(openShift()));
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000L));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","r")).thenReturn(0L);
+        assertEquals(11L, service.requireFundedDrawer(staff, refund));
+        verify(shiftRepository).reservedForHandover(7L,11L,"cashier","r");
+    }
+
+    @Test
+    void administratorCanPersonallyPayOutsideDrawer() {
+        var admin = User.builder().username("admin").type(UserType.ADMIN).build();
+        admin.setId(8L);
+        assertNull(service.requireFundedDrawer(admin, PaymentRefund.builder().amount(1L).build()));
+        verify(movementRepository, never()).calculateExpectedCash(any());
+    }
+
+    @Test
+    void scheduledClosureDefersLinkedWorkSessionUntilCashResolved() {
+        var session = activeWorkSession();
+        var shift = openShift();
+        shift.setWorkShiftSession(session);
+        session.setCashierShift(shift);
+        when(shiftRepository.findByWorkShiftSessionIdForUpdate(901L)).thenReturn(Optional.of(shift));
+        when(shiftRepository.reservedForHandover(7L,11L,"cashier","")).thenReturn(100000L,0L);
+        org.junit.jupiter.api.Assertions.assertFalse(service.closeForWorkSessionAutomatically(session));
+        assertEquals(CashierShiftStatus.OPEN, shift.getStatus());
+        verify(shiftRepository, never()).saveAndFlush(any());
+        when(movementRepository.calculateExpectedCash(11L)).thenReturn(BigDecimal.valueOf(100000L));
+        when(shiftRepository.saveAndFlush(shift)).thenReturn(shift);
+        org.junit.jupiter.api.Assertions.assertTrue(service.closeForWorkSessionAutomatically(session));
+        assertEquals(CashierShiftStatus.CLOSED, shift.getStatus());
     }
 }

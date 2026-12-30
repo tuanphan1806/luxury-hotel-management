@@ -8,6 +8,8 @@ import com.hotel.backend.constant.WorkShiftAssignmentPolicy;
 import com.hotel.backend.constant.WorkShiftRegistrationStatus;
 import com.hotel.backend.constant.WorkShiftSessionStatus;
 import com.hotel.backend.dto.request.CancelWorkDailyShiftRequest;
+import com.hotel.backend.dto.request.WorkDailyShiftBulkItemRequest;
+import com.hotel.backend.dto.request.WorkDailyShiftBulkRequest;
 import com.hotel.backend.dto.request.WorkDailyShiftRequest;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.entity.WorkScheduleAssignment;
@@ -30,12 +32,14 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -110,13 +114,14 @@ class WorkDailyShiftServiceTest {
                 WorkShiftAssignmentPolicy.MANUAL_APPROVAL,
                 30,
                 15,
-                "#B8944F",
+                "#FF0000",
                 "Cuối tuần"), admin);
 
         assertThat(response.dailyShiftStatus()).isEqualTo(WorkDailyShiftStatus.OPEN);
         assertThat(response.assignmentPolicy())
                 .isEqualTo(WorkShiftAssignmentPolicy.MANUAL_APPROVAL);
         assertThat(response.registrationOpen()).isTrue();
+        assertThat(response.shiftColor()).isEqualTo("#B8944F");
     }
 
     @Test
@@ -147,11 +152,78 @@ class WorkDailyShiftServiceTest {
         service.cancel(20L, new CancelWorkDailyShiftRequest("Khách sạn giảm nhu cầu"), admin);
 
         assertThat(requirement.getStatus()).isEqualTo(WorkDailyShiftStatus.CANCELLED);
+        assertThat(requirement.getRegistrationOpen()).isTrue();
         assertThat(requirement.getCancellationReason()).isEqualTo("Khách sạn giảm nhu cầu");
         assertThat(assignment.getStatus()).isEqualTo(WorkScheduleStatus.CANCELLED);
         assertThat(registration.getStatus()).isEqualTo(WorkShiftRegistrationStatus.CANCELLED);
         verify(assignmentRepository).saveAll(List.of(assignment));
         verify(registrationRepository).saveAll(List.of(registration));
+    }
+
+    @Test
+    void restoreReopensFutureCancelledShiftWithoutRestoringOldCommitments() {
+        WorkShiftRequirement requirement = futureRequirement();
+        requirement.setStatus(WorkDailyShiftStatus.CANCELLED);
+        requirement.setCancelledBy(admin);
+        requirement.setCancelledAtUtc(NOW.minusSeconds(60));
+        requirement.setCancellationReason("Giảm nhu cầu");
+        when(requirementRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(requirement));
+        when(requirementRepository.saveAndFlush(requirement)).thenReturn(requirement);
+
+        var response = service.restore(20L, admin);
+
+        assertThat(requirement.getStatus()).isEqualTo(WorkDailyShiftStatus.OPEN);
+        assertThat(requirement.getCancelledAtUtc()).isNull();
+        assertThat(requirement.getCancelledBy()).isNull();
+        assertThat(requirement.getCancellationReason()).isNull();
+        assertThat(requirement.getRegistrationOpen()).isTrue();
+        assertThat(response.assignedCount()).isZero();
+        verify(assignmentRepository, never()).saveAll(any());
+        verify(registrationRepository, never()).saveAll(any());
+    }
+
+    @Test
+    void restoreRejectsShiftThatWasNotCancelled() {
+        WorkShiftRequirement requirement = futureRequirement();
+        when(requirementRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(requirement));
+
+        assertThatThrownBy(() -> service.restore(20L, admin))
+                .isInstanceOfSatisfying(AppException.class,
+                        error -> assertThat(error.getErrorCode())
+                                .isEqualTo(ErrorCode.WORK_DAILY_SHIFT_CANNOT_RESTORE));
+        verify(requirementRepository, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void deleteUnusedRemovesOnlyFutureShiftWithoutOperationalHistory() {
+        WorkShiftRequirement requirement = futureRequirement();
+        when(requirementRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(requirement));
+        when(assignmentRepository.existsByShiftTemplateIdAndWorkDate(
+                2L, requirement.getWorkDate())).thenReturn(false);
+        when(registrationRepository.existsByShiftTemplateIdAndWorkDate(
+                2L, requirement.getWorkDate())).thenReturn(false);
+
+        var deleted = service.deleteUnused(20L, admin);
+
+        assertThat(deleted.dailyShiftId()).isEqualTo(20L);
+        verify(requirementRepository).delete(requirement);
+        verify(requirementRepository).flush();
+    }
+
+    @Test
+    void deleteUnusedRejectsShiftWithAnyRegistrationHistory() {
+        WorkShiftRequirement requirement = futureRequirement();
+        when(requirementRepository.findByIdForUpdate(20L)).thenReturn(Optional.of(requirement));
+        when(assignmentRepository.existsByShiftTemplateIdAndWorkDate(
+                2L, requirement.getWorkDate())).thenReturn(false);
+        when(registrationRepository.existsByShiftTemplateIdAndWorkDate(
+                2L, requirement.getWorkDate())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.deleteUnused(20L, admin))
+                .isInstanceOfSatisfying(AppException.class,
+                        error -> assertThat(error.getErrorCode())
+                                .isEqualTo(ErrorCode.WORK_DAILY_SHIFT_CANNOT_DELETE));
+        verify(requirementRepository, never()).delete(any());
     }
 
     @Test
@@ -250,7 +322,7 @@ class WorkDailyShiftServiceTest {
     @Test
     void openShiftWaitingForClosureDoesNotAcceptNewAssignments() {
         WorkShiftRequirement requirement = dueRequirement();
-        when(requirementRepository.findByShiftTemplateIdAndWorkDate(
+        when(requirementRepository.findForUpdate(
                 2L, requirement.getWorkDate()))
                 .thenReturn(Optional.of(requirement));
 
@@ -258,6 +330,87 @@ class WorkDailyShiftServiceTest {
                 .isInstanceOfSatisfying(AppException.class,
                         error -> assertThat(error.getErrorCode())
                                 .isEqualTo(ErrorCode.WORK_DAILY_SHIFT_NOT_OPEN));
+    }
+
+    @Test
+    void openShiftWaitingForClosureStillAllowsExistingAttendanceToCheckout() {
+        WorkShiftRequirement requirement = dueRequirement();
+        when(requirementRepository.findForUpdate(
+                2L, requirement.getWorkDate()))
+                .thenReturn(Optional.of(requirement));
+
+        WorkShiftRequirement locked = service.lockForAttendanceClosure(
+                2L, requirement.getWorkDate());
+
+        assertThat(locked).isSameAs(requirement);
+        assertThat(locked.getStatus()).isEqualTo(WorkDailyShiftStatus.OPEN);
+    }
+
+    @Test
+    void completedShiftStillAllowsIdempotentAttendanceCheckoutRetry() {
+        WorkShiftRequirement requirement = dueRequirement();
+        requirement.setStatus(WorkDailyShiftStatus.COMPLETED);
+        requirement.setCompletedAtUtc(NOW.minusSeconds(1));
+        when(requirementRepository.findForUpdate(
+                2L, requirement.getWorkDate()))
+                .thenReturn(Optional.of(requirement));
+
+        WorkShiftRequirement locked = service.lockForAttendanceClosure(
+                2L, requirement.getWorkDate());
+
+        assertThat(locked).isSameAs(requirement);
+        assertThat(locked.getStatus()).isEqualTo(WorkDailyShiftStatus.COMPLETED);
+    }
+
+    @Test
+    void newAssignmentIsRejectedWhileHoldingDailyShiftLockWhenCapacityIsFull() {
+        WorkShiftRequirement requirement = futureRequirement();
+        when(requirementRepository.findForUpdate(2L, requirement.getWorkDate()))
+                .thenReturn(Optional.of(requirement));
+        when(assignmentRepository.countByShiftTemplateIdAndWorkDateAndStatusNot(
+                2L, requirement.getWorkDate(), WorkScheduleStatus.CANCELLED))
+                .thenReturn(1L);
+
+        assertThatThrownBy(() -> service.requireAvailableForNewAssignment(
+                2L, requirement.getWorkDate()))
+                .isInstanceOfSatisfying(AppException.class,
+                        error -> assertThat(error.getErrorCode())
+                                .isEqualTo(ErrorCode.WORK_SHIFT_REGISTRATION_FULL));
+    }
+
+    @Test
+    void bulkPreviewKeepsExistingCancelledShiftAndExplainsRecoveryPath() {
+        LocalDate workDate = LocalDate.of(2026, 8, 3);
+        WorkShiftRequirement cancelled = requirement(30L, workDate);
+        cancelled.setStatus(WorkDailyShiftStatus.CANCELLED);
+        when(templateRepository.findAllById(List.of(2L))).thenReturn(List.of(template));
+        when(requirementRepository.findAllByShiftTemplateIdInAndWorkDateBetween(
+                List.of(2L), workDate, workDate)).thenReturn(List.of(cancelled));
+
+        var preview = service.previewBulk(new WorkDailyShiftBulkRequest(
+                workDate,
+                workDate,
+                Set.of(DayOfWeek.MONDAY),
+                List.of(new WorkDailyShiftBulkItemRequest(
+                        2L,
+                        "Ca sáng",
+                        LocalTime.of(7, 0),
+                        LocalTime.of(12, 0),
+                        1,
+                        true,
+                        WorkShiftAssignmentPolicy.MANUAL_APPROVAL,
+                        30,
+                        10,
+                        "#B8944F",
+                        null))), admin);
+
+        assertThat(preview.candidateCount()).isEqualTo(1);
+        assertThat(preview.creatableCount()).isZero();
+        assertThat(preview.skippedExistingCount()).isEqualTo(1);
+        assertThat(preview.items().get(0).action()).isEqualTo("SKIP_EXISTING");
+        assertThat(preview.items().get(0).existingStatus())
+                .isEqualTo(WorkDailyShiftStatus.CANCELLED);
+        assertThat(preview.items().get(0).reason()).contains("khôi phục");
     }
 
     private WorkShiftRequirement futureRequirement() {

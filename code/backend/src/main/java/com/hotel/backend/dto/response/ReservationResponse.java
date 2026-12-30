@@ -74,6 +74,7 @@ public class ReservationResponse {
     private String note;
     private String cancellationReason;
     private Boolean cancellationRefundPending;
+    private boolean rejectedByStaff;
     private BigDecimal cancellationFee;
     private BigDecimal refundableAmount;
     @Builder.Default
@@ -84,6 +85,7 @@ public class ReservationResponse {
     @Builder.Default
     private List<ReservationRefundResponse> refunds = List.of();
     private Integer guestCount;
+    private Integer inHouseGuestCount;
     private Boolean noShowEligible;
     private LocalDateTime noShowEligibleAt;
     private LocalDateTime createdAt;
@@ -125,6 +127,8 @@ public class ReservationResponse {
                 .status(r.getStatus())
                 .note(r.getNote())
                 .cancellationReason(r.getCancellationReason())
+                .rejectedByStaff(r.getStatus() == ReservationStatus.CANCELLED
+                        && ReservationCancellationReasonCode.STAFF_REJECTED.equals(r.getCancellationReasonCode()))
                 .cancellationRefundPending(
                         ReservationCancellationReasonCode.isRefundPending(
                                 r.getCancellationReasonCode()))

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect, Suspense } from "react";
+import { browserLocal } from '@/lib/browser-storage';
+import React, { useState, useEffect, useRef, Suspense } from "react";
 import axios from "axios";
 import ProgressiveImage from "@/components/UI/ProgressiveImage";
 import ViewportModal from "@/components/UI/ViewportModal";
@@ -30,7 +31,6 @@ interface BookingData {
   roomName: string;
   size: string;
   image: string;
-  pricePerHour: number;
   totalHours: number;
   checkInDate: string;
   checkOutDate: string;
@@ -40,16 +40,24 @@ interface BookingData {
     roomTypeId: number;
     roomName: string;
     quantity: number;
-    pricePerHour: number;
+    includedGuestsPerRoom: number;
     maxGuestsPerRoom: number;
+    extraGuestPrice: number;
   }>;
 }
 
 interface CurrentUserProfile {
   fullName?: string;
+  username?: string;
   email?: string;
   phone?: string;
   address?: string;
+  type?: string;
+}
+
+interface DepositRecovery {
+  state: "NO_STOCK" | "EXPIRED" | "RESUME" | "RETRY" | "RECEIVED" | "CHECK";
+  transactionId?: string;
 }
 
 interface PendingReservationSession {
@@ -64,6 +72,9 @@ interface PricingQuoteLine {
   roomTypeName: string;
   quantity: number;
   lineGuestCount: number;
+  includedGuestsPerRoom: number;
+  maxGuestsPerRoom: number;
+  extraGuestPrice: number;
   appliedPackage: "HOURLY" | "OVERNIGHT" | "DAILY";
   roomCharge: number;
   extraGuestCount: number;
@@ -113,14 +124,15 @@ interface PricingQuoteRequestPayload {
   }>;
 }
 
-type PricingQuoteMode = "checking" | "v2" | "legacy" | "error";
+type PricingQuoteMode = "checking" | "v2" | "error";
 
 interface BookingRoomType {
   id: number;
   typeName?: string;
   typeNameEn?: string;
-  price?: number;
+  includedGuests?: number;
   maxGuests?: number;
+  extraGuestPrice?: number;
   imageUrl?: string;
   size?: string;
 }
@@ -189,12 +201,12 @@ function BookingFormContent() {
   const router = useRouter();
   const { localeTag, localize } = useLanguage();
 
-  const roomId = searchParams.get("roomId");
-  const roomTypesParam = searchParams.get("roomTypes");
-  const checkIn = searchParams.get("checkIn");
-  const checkOut = searchParams.get("checkOut");
-  const adults = searchParams.get("adults") || "2";
-  const childrenVal = searchParams.get("children") || "0";
+  const roomId = searchParams?.get("roomId") ?? null;
+  const roomTypesParam = searchParams?.get("roomTypes") ?? null;
+  const checkIn = searchParams?.get("checkIn") ?? null;
+  const checkOut = searchParams?.get("checkOut") ?? null;
+  const adults = searchParams?.get("adults") || "2";
+  const childrenVal = searchParams?.get("children") || "0";
 
   const [step] = useState(2); // Step 2 is active on this page
   const [bookingData, setBookingData] = useState<BookingData | null>(null);
@@ -206,12 +218,22 @@ function BookingFormContent() {
   const [country, setCountry] = useState("Việt Nam");
   const [specialRequest, setSpecialRequest] = useState("");
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [profileFieldLocks, setProfileFieldLocks] = useState({
+    fullName: false,
+    email: false,
+    phone: false,
+    country: false,
+  });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [addOnCatalog, setAddOnCatalog] = useState<AddOnServiceItem[]>([]);
   const [addOnSelections, setAddOnSelections] = useState<Record<number, AddOnSelection>>({});
   const [isAddOnLoading, setIsAddOnLoading] = useState(true);
   const [addOnLoadError, setAddOnLoadError] = useState("");
+  const [isAddOnModalOpen, setIsAddOnModalOpen] = useState(false);
   const [lineGuestCounts, setLineGuestCounts] = useState<Record<number, number>>({});
+  const autoAllocationKeyRef = useRef("");
+  const termsSectionRef = useRef<HTMLDivElement>(null);
+  const termsCheckboxRef = useRef<HTMLInputElement>(null);
   const [pricingQuote, setPricingQuote] = useState<PricingQuote | null>(null);
   const [pricingQuoteMode, setPricingQuoteMode] = useState<PricingQuoteMode>("checking");
   const [pricingQuoteError, setPricingQuoteError] = useState("");
@@ -221,6 +243,13 @@ function BookingFormContent() {
   const [agree, setAgree] = useState(false);
   const [paymentPlan, setPaymentPlan] = useState<"DEPOSIT_50" | "PREPAY_100">("DEPOSIT_50");
   const [paymentError, setPaymentError] = useState("");
+  const [recovery, setRecovery] = useState<DepositRecovery>();
+  const recoveryRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!recovery) return;
+    recoveryRef.current?.focus({ preventScroll: true });
+    recoveryRef.current?.scrollIntoView({ block: "center" });
+  }, [recovery]);
   const [pendingReservation, setPendingReservation] = useState<PendingReservationSession | null>(null);
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
 
@@ -229,8 +258,8 @@ function BookingFormContent() {
   const [timeLeft, setTimeLeft] = useState(300); // QR giữ phòng tối đa 5 phút
 
   useEffect(() => {
-    // Load the legacy first-hour price. Pricing V2 replaces this display with
-    // the authoritative quote as soon as the selected room codes are enabled.
+    // Catalog data supplies presentation and capacity only. The authoritative
+    // monetary amount always comes from the versioned pricing quote endpoint.
     const requestedRooms = roomTypesParam
       ? roomTypesParam.split(",").map((item) => {
           const [id, quantity] = item.split(":").map(Number);
@@ -259,19 +288,6 @@ function BookingFormContent() {
       Math.ceil((checkOutTime.getTime() - checkInTime.getTime()) / (1000 * 60 * 60)),
     );
 
-    // Prefill customer info when an account session exists, but allow guest checkout.
-    void authSession.getCurrentUser<CurrentUserProfile>(false).then((profile) => {
-      if (profile) {
-        setIsAuthenticated(true);
-        setFullName(profile?.fullName || "");
-        setEmail(profile?.email || "");
-        setPhone(profile?.phone || "");
-        setCountry(profile?.address || "Việt Nam");
-      } else {
-        setIsAuthenticated(false);
-      }
-    });
-
     // Một catalog dùng chung thay cho một request riêng cho từng loại phòng.
     getPublicRoomTypes<BookingRoomType>()
       .then((roomTypes) => {
@@ -286,18 +302,37 @@ function BookingFormContent() {
           roomTypeId: requested.id,
           roomName: localize(roomType?.typeName, roomType?.typeNameEn),
           quantity: requested.quantity,
-          pricePerHour: Number(roomType?.price || 0),
+          includedGuestsPerRoom: normalizeGuestCapacity(
+            roomType?.includedGuests,
+            normalizeGuestCapacity(roomType?.maxGuests),
+          ),
           maxGuestsPerRoom: normalizeGuestCapacity(roomType?.maxGuests),
+          extraGuestPrice: Number(roomType?.extraGuestPrice || 0),
         }));
         if (selectedRooms.length > 0) {
           const totalGuests = Number(adults || 0) + Number(childrenVal || 0);
-          setLineGuestCounts(allocateGuestsToRoomTypes(selectedRooms, totalGuests));
+          const autoAllocationKey = JSON.stringify({
+            rooms: selectedRooms.map((room) => ({
+              roomTypeId: room.roomTypeId,
+              quantity: room.quantity,
+              includedGuestsPerRoom: room.includedGuestsPerRoom,
+              maxGuestsPerRoom: room.maxGuestsPerRoom,
+              extraGuestPrice: room.extraGuestPrice,
+            })),
+            totalGuests,
+          });
+          // Recompute only when the actual selection, capacity, surcharge or
+          // declared party changes. Locale/presentation refreshes must not
+          // overwrite a distribution the customer has chosen manually.
+          if (autoAllocationKeyRef.current !== autoAllocationKey) {
+            setLineGuestCounts(allocateGuestsToRoomTypes(selectedRooms, totalGuests));
+            autoAllocationKeyRef.current = autoAllocationKey;
+          }
           const match = matches[0].roomType as BookingRoomType;
           setBookingData({
             roomName: selectedRooms.map((room) => `${room.quantity} × ${room.roomName}`).join(", "),
             size: match.size || "",
             image: match.imageUrl || "",
-            pricePerHour: Number(match.price || 0),
             totalHours,
             checkInDate: checkIn,
             checkOutDate: checkOut,
@@ -312,6 +347,60 @@ function BookingFormContent() {
         router.push("/rooms");
       });
   }, [roomId, roomTypesParam, checkIn, checkOut, adults, childrenVal, router, localize]);
+
+  useEffect(() => {
+    let active = true;
+
+    const applyProfile = (profile: CurrentUserProfile, lockVerifiedFields = false) => {
+      if (!active) return;
+      const profileName = profile.fullName?.trim() || profile.username?.trim() || "";
+      const profileEmail = profile.email?.trim() || "";
+      const profilePhone = profile.phone?.trim() || "";
+      if (profileName) setFullName(profileName);
+      if (profileEmail) setEmail(profileEmail);
+      if (profilePhone) setPhone(profilePhone);
+      const normalizedAddress = profile.address?.trim().toLocaleLowerCase("vi-VN");
+      const recognizedCountry = normalizedAddress === "việt nam" || normalizedAddress === "viet nam" || normalizedAddress === "vietnam"
+        ? "Việt Nam"
+        : normalizedAddress === "mỹ" || normalizedAddress === "usa" || normalizedAddress === "united states"
+          ? "Mỹ"
+          : normalizedAddress === "nhật bản" || normalizedAddress === "japan"
+            ? "Nhật Bản"
+            : normalizedAddress === "hàn quốc" || normalizedAddress === "south korea" || normalizedAddress === "korea"
+              ? "Hàn Quốc"
+              : "";
+      if (recognizedCountry) setCountry(recognizedCountry);
+      if (lockVerifiedFields) {
+        setProfileFieldLocks({
+          fullName: Boolean(profileName),
+          email: Boolean(profileEmail),
+          phone: Boolean(profilePhone),
+          country: Boolean(recognizedCountry),
+        });
+      }
+    };
+
+    // Điền ngay dữ liệu phiên đã cache để form không nháy trắng, sau đó luôn
+    // đồng bộ lại từ /api/user/me. Không lọc role: CUSTOMER, STAFF và ADMIN
+    // dùng cùng một contract hồ sơ khi tự đặt phòng trên trang public.
+    try {
+      const cachedProfile = browserLocal.getItem("user");
+      if (cachedProfile) applyProfile(JSON.parse(cachedProfile) as CurrentUserProfile);
+    } catch {
+      // Cache chỉ là tối ưu hiển thị; backend vẫn là nguồn xác thực cuối cùng.
+    }
+
+    void authSession.getCurrentUser<CurrentUserProfile>(false).then((profile) => {
+      if (!active) return;
+      setIsAuthenticated(Boolean(profile));
+      if (profile) applyProfile(profile, true);
+      else setProfileFieldLocks({ fullName: false, email: false, phone: false, country: false });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -396,12 +485,6 @@ function BookingFormContent() {
         })
         .catch((error: unknown) => {
           if (!active) return;
-          if (getApiErrorCode(error) === 5080) {
-            setPricingQuote(null);
-            setPricingQuoteMode("legacy");
-            setPricingQuoteError("");
-            return;
-          }
           setPricingQuote(null);
           setPricingQuoteMode("error");
           setPricingQuoteError(getApiErrorMessage(
@@ -435,10 +518,6 @@ function BookingFormContent() {
   if (!bookingData) return null;
 
   // Math calculations
-  const legacyRoomTotal = bookingData.selectedRooms.reduce(
-    (sum, room) => sum + (room.pricePerHour + Math.max(0, bookingData.totalHours - 1) * 10_000) * room.quantity,
-    0
-  );
   const stayNights = chargeableNights(bookingData.checkInDate, bookingData.checkOutDate);
   const declaredGuestCount = Number(bookingData.adultsCount || 0) + Number(bookingData.childrenCount || 0);
   const hasAuthoritativeQuote = pricingQuoteMode === "v2" && pricingQuote != null;
@@ -461,20 +540,21 @@ function BookingFormContent() {
         ),
       };
     });
-  const addOnTotal = selectedAddOns.reduce((sum, item) => sum + item.total, 0);
   const authoritativeServiceTotals = Object.fromEntries(
     [...quotedServicesById.values()].map((line) => [
       line.serviceId,
       line.totalPrice,
     ]),
   );
-  const roomTotal = hasAuthoritativeQuote ? pricingQuote.roomCharge : legacyRoomTotal;
+  const roomTotal = hasAuthoritativeQuote ? pricingQuote.roomCharge : 0;
   const extraGuestTotal = hasAuthoritativeQuote ? pricingQuote.extraGuestCharge : 0;
-  const displayedAddOnTotal = hasAuthoritativeQuote ? pricingQuote.serviceCharge : addOnTotal;
-  const total = hasAuthoritativeQuote
-    ? pricingQuote.totalAmount
-    : legacyRoomTotal + addOnTotal;
+  const displayedAddOnTotal = hasAuthoritativeQuote ? pricingQuote.serviceCharge : 0;
+  const addOnSummaryTotal = hasAuthoritativeQuote
+    ? displayedAddOnTotal
+    : selectedAddOns.reduce((sum, item) => sum + item.total, 0);
+  const total = hasAuthoritativeQuote ? pricingQuote.totalAmount : 0;
   const deposit50 = Math.ceil(total * 0.5);
+  const canStartPayment = !recovery || recovery.state === "RETRY";
   const amountDueNow = paymentPlan === "PREPAY_100" ? total : deposit50;
   const selectedRoomCount = bookingData.selectedRooms.reduce((sum, room) => sum + room.quantity, 0);
   const selectedGuestCapacity = calculateSelectedGuestCapacity(bookingData.selectedRooms);
@@ -489,7 +569,7 @@ function BookingFormContent() {
   const isEarlyMorningOvernight =
     pricingQuote?.displayPackageSummary === "OVERNIGHT"
     && checkInHourMatch != null
-    && Number(checkInHourMatch[1]) < 8;
+    && Number(checkInHourMatch[1]) < 5;
   const isBookingActionDisabled = isSubmitting || (
     !pendingReservation
     && (
@@ -549,6 +629,12 @@ function BookingFormContent() {
         "The authoritative price could not be checked. Please try again.",
       );
     }
+    if (!pendingReservation && (!pricingQuote || pricingQuoteMode !== "v2")) {
+      return localize(
+        "Chưa có báo giá hợp lệ cho kỳ lưu trú này. Vui lòng thử kiểm tra lại.",
+        "There is no valid quote for this stay. Please retry the price check.",
+      );
+    }
     if (name.trim().length < 2 || name.trim().length > 100) {
       return localize("Họ và tên phải từ 2–100 ký tự.", "Full name must contain 2–100 characters.");
     }
@@ -567,8 +653,34 @@ function BookingFormContent() {
     return "";
   };
 
+  const checkDeposit = async (reservation: PendingReservationSession) => {
+    setIsSubmitting(true);
+    setPaymentError("");
+    try {
+      const client = reservation.guest ? publicApiClient : apiClient;
+      const { data } = await client.get(`/api/reservations/${reservation.id}?depositRecovery=true`, {
+        headers: reservation.guest ? { "X-Guest-Token": reservation.guestToken } : {},
+      });
+      const result = data?.data ?? data;
+      setRecovery(result?.state ? result : { state: "CHECK" });
+    } catch {
+      setRecovery({ state: "CHECK" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleRequestBooking = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
+    if (!agree) {
+      setPaymentError(localize(
+        "Bạn phải đồng ý với Điều khoản & Điều kiện trước khi đặt phòng.",
+        "You must accept the Terms & Conditions before booking.",
+      ));
+      termsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      window.requestAnimationFrame(() => termsCheckboxRef.current?.focus({ preventScroll: true }));
+      return;
+    }
     const validationError = getFormValidationError();
     setPaymentError(validationError);
     if (validationError) return;
@@ -617,24 +729,14 @@ function BookingFormContent() {
             "The quote was refreshed. Review the amount and confirm again.",
           ));
         } catch (error: unknown) {
-          if (getApiErrorCode(error) === 5080) {
-            setPricingQuote(null);
-            setPricingQuoteMode("legacy");
-            setPricingQuoteError("");
-            setPaymentError(localize(
-              "Hạng phòng này đang dùng bảng giá tương thích. Vui lòng kiểm tra số tiền và xác nhận lại.",
-              "This room uses compatibility pricing. Review the amount and confirm again.",
-            ));
-          } else {
-            setPricingQuote(null);
-            setPricingQuoteMode("error");
-            const message = getApiErrorMessage(
-              error,
-              localize("Không thể làm mới báo giá.", "The quote could not be refreshed."),
-            );
-            setPricingQuoteError(message);
-            setPaymentError(message);
-          }
+          setPricingQuote(null);
+          setPricingQuoteMode("error");
+          const message = getApiErrorMessage(
+            error,
+            localize("Không thể làm mới báo giá.", "The quote could not be refreshed."),
+          );
+          setPricingQuoteError(message);
+          setPaymentError(message);
         } finally {
           setIsSubmitting(false);
         }
@@ -645,29 +747,22 @@ function BookingFormContent() {
     setIsConfirmationOpen(false);
     setIsSubmitting(true);
     let reservationCreateScope: string | null = null;
+    let reservation = pendingReservation;
     try {
       // Tạo PAYMENT_PENDING trước; backend chỉ khóa tồn phòng ở bước
       // /payments/create, ngay khi mã QR thực sự được phát hành.
       const checkInDateTime = toBackendLocalDateTime(bookingData.checkInDate);
       const checkOutDateTime = toBackendLocalDateTime(bookingData.checkOutDate);
-      let reservation = pendingReservation;
       if (!reservation) {
         const reservationClient = isGuestBooking ? publicApiClient : apiClient;
-        const activeQuote = pricingQuoteMode === "v2" ? pricingQuote : null;
-        const legacyScope = [
-          checkInDateTime,
-          checkOutDateTime,
-          paymentPlan,
-          bookingData.selectedRooms
-            .map((room) => `${room.roomTypeId}:${room.quantity}`)
-            .join(","),
-          selectedAddOns
-            .map(({ service, selection }) => `${service.id}:${selection.quantity}`)
-            .join(","),
-        ].join("|");
-        reservationCreateScope = activeQuote
-          ? `reservation:create:booking:${activeQuote.quoteId}`
-          : `reservation:create:booking:legacy:${legacyScope}`;
+        if (pricingQuoteMode !== "v2" || !pricingQuote) {
+          throw new Error(localize(
+            "Báo giá không còn hợp lệ. Vui lòng kiểm tra lại trước khi đặt phòng.",
+            "The quote is no longer valid. Refresh it before booking.",
+          ));
+        }
+        const activeQuote = pricingQuote;
+        reservationCreateScope = `reservation:create:booking:${activeQuote.quoteId}`;
         const createResResponse = await reservationClient.post("/api/reservations", {
           checkIn: checkInDateTime,
           checkOut: checkOutDateTime,
@@ -683,21 +778,15 @@ function BookingFormContent() {
           roomTypes: bookingData.selectedRooms.map((room) => ({
             roomTypeId: room.roomTypeId,
             quantity: room.quantity,
-            ...(activeQuote
-              ? { lineGuestCount: lineGuestCounts[room.roomTypeId] }
-              : {}),
+            lineGuestCount: lineGuestCounts[room.roomTypeId],
           })),
           services: selectedAddOns.map(({ service, selection }) => ({
             serviceId: service.id,
             quantity: selection.quantity,
             notes: selection.notes.trim() || undefined,
           })),
-          ...(activeQuote
-            ? {
-                quoteId: activeQuote.quoteId,
-                quoteHash: activeQuote.quoteHash,
-              }
-            : {}),
+          quoteId: activeQuote.quoteId,
+          quoteHash: activeQuote.quoteHash,
         }, {
           headers: {
             "Idempotency-Key": getOrCreateIdempotencyKey(reservationCreateScope),
@@ -756,10 +845,24 @@ function BookingFormContent() {
       if (!paymentResultUrl) {
         throw new Error("Backend không trả về đường dẫn hoặc mã giao dịch QR hợp lệ");
       }
-      window.location.assign(paymentResultUrl);
+      // A hard navigation loses an anonymous guest's in-memory proof when
+      // sessionStorage is blocked. The internal QR page shares this document.
+      const destination = new URL(paymentResultUrl, window.location.href);
+      if (destination.origin === window.location.origin && destination.pathname === "/booking/payment-result") {
+        router.push(destination.pathname + destination.search);
+      } else {
+        window.location.assign(paymentResultUrl);
+      }
     } catch (error: unknown) {
-      console.error("Booking error:", error);
       const errorCode = getApiErrorCode(error);
+      if (reservation) {
+        await checkDeposit(reservation);
+        return;
+      }
+      if (errorCode === 5011) {
+        setRecovery({ state: "NO_STOCK" });
+        return;
+      }
       if (
         !pendingReservation
         && (errorCode === 5082 || errorCode === 5083)
@@ -784,24 +887,14 @@ function BookingFormContent() {
                 "The quote or policy version was refreshed; the total is unchanged. Confirm again.",
               ));
         } catch (refreshError: unknown) {
-          if (getApiErrorCode(refreshError) === 5080) {
-            setPricingQuote(null);
-            setPricingQuoteMode("legacy");
-            setPricingQuoteError("");
-            setPaymentError(localize(
-              "Bảng giá mới vừa được tắt. Giá tương thích đã được khôi phục; vui lòng xác nhận lại.",
-              "The new price table was disabled. Compatibility pricing is restored; confirm again.",
-            ));
-          } else {
-            const refreshMessage = getApiErrorMessage(
-              refreshError,
-              localize("Không thể cập nhật lại báo giá.", "The quote could not be refreshed."),
-            );
-            setPricingQuote(null);
-            setPricingQuoteMode("error");
-            setPricingQuoteError(refreshMessage);
-            setPaymentError(refreshMessage);
-          }
+          const refreshMessage = getApiErrorMessage(
+            refreshError,
+            localize("Không thể cập nhật lại báo giá.", "The quote could not be refreshed."),
+          );
+          setPricingQuote(null);
+          setPricingQuoteMode("error");
+          setPricingQuoteError(refreshMessage);
+          setPaymentError(refreshMessage);
         }
         return;
       }
@@ -932,9 +1025,11 @@ function BookingFormContent() {
                   <span className="text-sm font-bold tracking-wider uppercase">{localize("Tổng cộng", "Total")}</span>
                   <div className="text-right">
                     <span className="text-xl sm:text-2xl font-bold text-accent-gold">{formatVND(total)}</span>
-                    <p className="text-[10px] text-white/50 uppercase tracking-widest font-semibold mt-0.5">
-                      {paymentPlan === "PREPAY_100" ? localize("Thanh toán trước 100%", "Pay 100% now") : localize("Đặt cọc 50%", "50% deposit")}: {formatVND(amountDueNow)}
-                    </p>
+                    {canStartPayment && (
+                      <p className="text-[10px] text-white/50 uppercase tracking-widest font-semibold mt-0.5">
+                        {paymentPlan === "PREPAY_100" ? localize("Thanh toán trước 100%", "Pay 100% now") : localize("Đặt cọc 50%", "50% deposit")}: {formatVND(amountDueNow)}
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1049,209 +1144,215 @@ function BookingFormContent() {
             {/* Customer Details Form */}
             <div className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
               <h3 className="border-b border-gray-100 pb-3 font-serif text-xl font-bold text-primary-navy">
-                Thông tin khách hàng
+                {localize("Thông tin khách hàng", "Guest information")}
               </h3>
               {isAuthenticated && (
                 <p className="rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-800">
-                  Thông tin được lấy từ tài khoản đang đăng nhập. Bạn có thể cập nhật tại trang cài đặt tài khoản.
+                  {localize(
+                    "Các trường đã có trong hồ sơ được điền tự động và khóa để bảo đảm đúng tài khoản. Thông tin còn thiếu vẫn có thể bổ sung tại đây.",
+                    "Profile fields are filled and locked to keep the booking tied to the right account. Missing details can still be completed here.",
+                  )}
                 </p>
               )}
               
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div>
-                  <label className="block text-xs font-bold text-text-dark uppercase tracking-wider mb-2">Họ và tên *</label>
+                  <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-text-dark">{localize("Họ và tên", "Full name")} *</label>
                   <input 
                     type="text" 
-                    placeholder="Nguyễn Văn A" 
+                    placeholder={localize("Nguyễn Văn A", "Your full name")}
                     value={fullName}
                     onChange={(e) => { setFullName(e.target.value.slice(0, 100)); setPaymentError(""); }}
-                    readOnly={isAuthenticated || Boolean(pendingReservation)}
+                    readOnly={profileFieldLocks.fullName || Boolean(pendingReservation)}
                     minLength={2}
                     maxLength={100}
                     autoComplete="name"
-                    className="w-full border border-gray-300 px-4 py-3 rounded-sm focus:outline-none focus:ring-2 focus:ring-accent-gold/50 focus:border-accent-gold text-sm font-medium"
+                    className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-medium transition focus:border-accent-gold focus:outline-none focus:ring-2 focus:ring-accent-gold/20 read-only:cursor-default read-only:bg-[#F4F1EA] read-only:text-[#596873]"
                     required
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-text-dark uppercase tracking-wider mb-2">Email *</label>
+                  <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-text-dark">Email *</label>
                   <input 
                     type="email" 
                     placeholder="email@example.com" 
                     value={email}
                     onChange={(e) => { setEmail(e.target.value.slice(0, 254)); setPaymentError(""); }}
-                    readOnly={isAuthenticated || Boolean(pendingReservation)}
+                    readOnly={profileFieldLocks.email || Boolean(pendingReservation)}
                     maxLength={254}
                     autoComplete="email"
-                    className="w-full border border-gray-300 px-4 py-3 rounded-sm focus:outline-none focus:ring-2 focus:ring-accent-gold/50 focus:border-accent-gold text-sm font-medium"
+                    className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-medium transition focus:border-accent-gold focus:outline-none focus:ring-2 focus:ring-accent-gold/20 read-only:cursor-default read-only:bg-[#F4F1EA] read-only:text-[#596873]"
                     required
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-text-dark uppercase tracking-wider mb-2">Số điện thoại *</label>
+                  <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-text-dark">{localize("Số điện thoại", "Phone number")} *</label>
                   <input 
                     type="tel" 
-                    placeholder="+84 ..." 
+                    placeholder={localize("Ví dụ: 0387736436", "Example: +84 387 736 436")}
                     value={phone}
                     onChange={(e) => { setPhone(e.target.value.slice(0, 24)); setPaymentError(""); }}
-                    readOnly={isAuthenticated || Boolean(pendingReservation)}
+                    readOnly={profileFieldLocks.phone || Boolean(pendingReservation)}
                     inputMode="tel"
                     maxLength={24}
                     autoComplete="tel"
-                    className="w-full border border-gray-300 px-4 py-3 rounded-sm focus:outline-none focus:ring-2 focus:ring-accent-gold/50 focus:border-accent-gold text-sm font-medium"
+                    className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-medium transition focus:border-accent-gold focus:outline-none focus:ring-2 focus:ring-accent-gold/20 read-only:cursor-default read-only:bg-[#F4F1EA] read-only:text-[#596873]"
                     required
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-text-dark uppercase tracking-wider mb-2">Quốc gia</label>
+                  <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-text-dark">{localize("Quốc gia", "Country")}</label>
                   <select 
                     value={country}
                     onChange={(e) => setCountry(e.target.value)}
-                    disabled={isAuthenticated || Boolean(pendingReservation)}
-                    className="w-full border border-gray-300 px-4 py-3 rounded-sm focus:outline-none focus:ring-2 focus:ring-accent-gold/50 focus:border-accent-gold text-sm font-medium bg-transparent"
+                    disabled={profileFieldLocks.country || Boolean(pendingReservation)}
+                    className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-medium transition focus:border-accent-gold focus:outline-none focus:ring-2 focus:ring-accent-gold/20 disabled:bg-[#F4F1EA] disabled:text-[#596873]"
                   >
-                    <option value="Việt Nam">Việt Nam</option>
-                    <option value="Mỹ">Mỹ</option>
-                    <option value="Nhật Bản">Nhật Bản</option>
-                    <option value="Hàn Quốc">Hàn Quốc</option>
+                    <option value="Việt Nam">{localize("Việt Nam", "Vietnam")}</option>
+                    <option value="Mỹ">{localize("Mỹ", "United States")}</option>
+                    <option value="Nhật Bản">{localize("Nhật Bản", "Japan")}</option>
+                    <option value="Hàn Quốc">{localize("Hàn Quốc", "South Korea")}</option>
                   </select>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-text-dark uppercase tracking-wider mb-2">Yêu cầu đặc biệt</label>
+                <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-text-dark">{localize("Yêu cầu đặc biệt", "Special requests")}</label>
                 <textarea 
                   rows={2}
-                  placeholder="Ví dụ: Phòng tầng cao, check-in sớm..." 
+                  placeholder={localize("Ví dụ: Phòng tầng cao, nhận phòng sớm...", "Example: High floor, early check-in...")}
                   value={specialRequest}
                   onChange={(e) => { setSpecialRequest(e.target.value.slice(0, 500)); setPaymentError(""); }}
                   readOnly={Boolean(pendingReservation)}
                   maxLength={500}
-                  className="w-full border border-gray-300 px-4 py-3 rounded-sm focus:outline-none focus:ring-2 focus:ring-accent-gold/50 focus:border-accent-gold text-sm font-medium"
+                  className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-sm font-medium transition focus:border-accent-gold focus:outline-none focus:ring-2 focus:ring-accent-gold/20 read-only:cursor-default read-only:bg-[#F4F1EA] read-only:text-[#596873]"
                 />
                 <span className="mt-1 block text-right text-[10px] font-medium text-text-light">{specialRequest.length}/500</span>
               </div>
             </div>
 
-            {/* Optional services selected before the deposit amount is calculated. */}
-            <section className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
-              <div className="flex flex-wrap items-end justify-between gap-3 border-b border-gray-100 pb-3">
-                <div>
+            {/* Compact summary; the complete selector lives in a viewport modal. */}
+            <section className="rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
                   <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#80632F]">{localize("Nâng cấp kỳ nghỉ", "Enhance your stay")}</p>
                   <h3 className="mt-1 font-serif text-xl font-bold text-primary-navy">{localize("Dịch vụ thêm", "Add-on services")}</h3>
-                  <p className="mt-1 text-xs leading-5 text-[#66727C]">{localize("Dịch vụ chọn tại đây được cộng vào tổng đơn trước khi tính cọc 50% hoặc trả trước 100%.", "Services selected here are added before the 50% deposit or 100% prepayment is calculated.")}</p>
+                  <p className="mt-1 text-xs leading-5 text-[#66727C]">
+                    {selectedAddOns.length > 0
+                      ? localize(`${selectedAddOns.length} dịch vụ đã chọn · ${formatVND(addOnSummaryTotal)}`, `${selectedAddOns.length} selected · ${formatVND(addOnSummaryTotal)}`)
+                      : localize("Chọn khi cần; trang thanh toán vẫn gọn và dễ kiểm tra.", "Choose only when needed while keeping checkout concise.")}
+                  </p>
                 </div>
-                <div className="text-right">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-[#66727C]">{localize("Đã chọn", "Selected")}</p>
-                  <p className="mt-1 font-black tabular-nums text-[#80632F]">{formatVND(displayedAddOnTotal)}</p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsAddOnModalOpen(true)}
+                  disabled={isAddOnLoading}
+                  className="inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#B8944F] bg-[#F0EADF]/65 px-5 text-sm font-bold text-[#0F2A43] transition duration-200 hover:bg-[#E8DDC7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] disabled:cursor-wait disabled:opacity-60"
+                >
+                  {isAddOnLoading
+                    ? localize("Đang tải...", "Loading...")
+                    : selectedAddOns.length > 0
+                      ? localize("Xem và chỉnh sửa", "Review and edit")
+                      : localize("Chọn dịch vụ", "Choose services")}
+                  <span aria-hidden="true">→</span>
+                </button>
               </div>
-              {addOnLoadError && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs font-semibold leading-5 text-amber-900">{addOnLoadError}</p>}
-              <BookingAddOnSelector
-                services={addOnCatalog}
-                selections={addOnSelections}
-                guestCount={declaredGuestCount}
-                nights={stayNights}
-                authoritativeLineTotals={authoritativeServiceTotals}
-                loading={isAddOnLoading}
-                disabled={Boolean(pendingReservation)}
-                onChange={(next) => {
-                  setAddOnSelections(next);
-                  setPricingQuote(null);
-                  setPricingQuoteMode("checking");
-                  setPricingQuoteError("");
-                  setPaymentError("");
-                  setIsConfirmationOpen(false);
-                }}
-              />
+              {selectedAddOns.length > 0 && (
+                <ul className="mt-4 flex flex-wrap gap-2 border-t border-[#0F2A43]/10 pt-4" aria-label={localize("Dịch vụ đã chọn", "Selected services")}>
+                  {selectedAddOns.slice(0, 3).map(({ service, selection }) => (
+                    <li key={service.id} className="rounded-full border border-[#B8944F]/35 bg-[#FBFAF6] px-3 py-1.5 text-xs font-semibold text-[#0F2A43]">
+                      {localize(service.name, service.nameEn)} × {selection.quantity}
+                    </li>
+                  ))}
+                  {selectedAddOns.length > 3 && (
+                    <li className="rounded-full bg-[#0F2A43] px-3 py-1.5 text-xs font-bold text-white">+{selectedAddOns.length - 3}</li>
+                  )}
+                </ul>
+              )}
+              {addOnLoadError && <p role="status" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs font-semibold leading-5 text-amber-900">{addOnLoadError}</p>}
             </section>
 
-            <div className="grid items-start gap-5 xl:grid-cols-2">
-            {/* Payment Method Selector */}
-            <div className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="border-b border-gray-100 pb-3 font-serif text-xl font-bold text-primary-navy">
-                {localize("Phương thức thanh toán", "Payment method")}
-              </h3>
-              <fieldset disabled={Boolean(pendingReservation)}>
-                <legend className="mb-3 text-xs font-bold uppercase tracking-wider text-text-dark">
-                  {localize("Số tiền thanh toán trước", "Prepayment amount")}
-                </legend>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {([
-                    ["DEPOSIT_50", localize("Đặt cọc 50%", "50% deposit"), formatVND(deposit50)],
-                    ["PREPAY_100", localize("Thanh toán 100%", "Pay 100% now"), formatVND(total)],
-                  ] as const).map(([value, label, amount]) => (
-                    <label key={value} className={`cursor-pointer rounded-xl border p-4 transition ${paymentPlan === value ? "border-[#80632F] bg-[#F0EADF] ring-1 ring-[#80632F]/40" : "border-[#0F2A43]/10 bg-white hover:border-[#80632F]/50"}`}>
-                      <input type="radio" name="paymentPlan" value={value} checked={paymentPlan === value} onChange={() => setPaymentPlan(value)} className="sr-only" />
-                      <span className="block text-sm font-bold text-primary-navy">{label}</span>
-                      <span className="mt-1 block text-lg font-black tabular-nums text-[#80632F]">{amount}</span>
-                    </label>
-                  ))}
-                </div>
-              </fieldset>
-              <div className="flex items-center justify-between gap-4 rounded-sm border border-[#80632F] bg-[#F0EADF]/30 p-4 ring-1 ring-[#80632F]">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 border-[#80632F]" aria-hidden="true">
-                    <div className="h-2.5 w-2.5 rounded-full bg-[#80632F]" />
+            {canStartPayment && (
+              <div className="grid items-start gap-5 xl:grid-cols-2">
+              {/* Payment Method Selector */}
+              <div className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
+                <h3 className="border-b border-gray-100 pb-3 font-serif text-xl font-bold text-primary-navy">
+                  {localize("Phương thức thanh toán", "Payment method")}
+                </h3>
+                <fieldset disabled={Boolean(pendingReservation)}>
+                  <legend className="mb-3 text-xs font-bold uppercase tracking-wider text-text-dark">
+                    {localize("Số tiền thanh toán trước", "Prepayment amount")}
+                  </legend>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {([
+                      ["DEPOSIT_50", localize("Đặt cọc 50%", "50% deposit"), formatVND(deposit50)],
+                      ["PREPAY_100", localize("Thanh toán 100%", "Pay 100% now"), formatVND(total)],
+                    ] as const).map(([value, label, amount]) => (
+                      <label key={value} className={`cursor-pointer rounded-xl border p-4 transition ${paymentPlan === value ? "border-[#80632F] bg-[#F0EADF] ring-1 ring-[#80632F]/40" : "border-[#0F2A43]/10 bg-white hover:border-[#80632F]/50"}`}>
+                        <input type="radio" name="paymentPlan" value={value} checked={paymentPlan === value} onChange={() => setPaymentPlan(value)} className="sr-only" />
+                        <span className="block text-sm font-bold text-primary-navy">{label}</span>
+                        <span className="mt-1 block text-lg font-black tabular-nums text-[#80632F]">{amount}</span>
+                      </label>
+                    ))}
                   </div>
-                  <div>
-                    <p className="text-sm font-bold text-primary-navy">{localize("Thanh toán QR", "QR payment")}</p>
-                    <p className="mt-0.5 text-[11px] font-medium text-text-light">
-                      {localize("Quét mã bằng ứng dụng ngân hàng để chuyển khoản", "Scan with your banking app to transfer")}
-                    </p>
+                </fieldset>
+                <div className="flex items-center justify-between gap-4 rounded-sm border border-[#80632F] bg-[#F0EADF]/30 p-4 ring-1 ring-[#80632F]">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 border-[#80632F]" aria-hidden="true">
+                      <div className="h-2.5 w-2.5 rounded-full bg-[#80632F]" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-bold text-primary-navy">{localize("Thanh toán QR", "QR payment")}</p>
+                      <p className="mt-0.5 text-[11px] font-medium text-text-light">
+                        {localize("Quét mã bằng ứng dụng ngân hàng để chuyển khoản", "Scan with your banking app to transfer")}
+                      </p>
+                    </div>
                   </div>
+                  <span className="shrink-0 rounded border border-primary-navy/15 bg-white px-2 py-1 text-[10px] font-black text-primary-navy">VIETQR</span>
                 </div>
-                <span className="shrink-0 rounded border border-primary-navy/15 bg-white px-2 py-1 text-[10px] font-black text-primary-navy">VIETQR</span>
               </div>
-            </div>
 
-            <div className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
-              <h3 className="border-b border-gray-100 pb-3 font-serif text-xl font-bold text-primary-navy">
-                {localize("Xác nhận điều khoản", "Accept the terms")}
-              </h3>
-              <p className="text-sm text-text-light font-medium leading-relaxed">
-                {localize(
-                  "Bạn sẽ được chuyển tới trang thanh toán QR để quét mã và theo dõi trạng thái an toàn.",
-                  "You will continue to the QR payment page to scan the code and securely track payment status."
-                )}
-              </p>
-              <label className="flex items-start gap-3 text-xs text-text-light font-medium cursor-pointer pt-2">
-                <input
-                  type="checkbox"
-                  checked={agree}
-                  onChange={(e) => {
-                    setAgree(e.target.checked);
-                    if (e.target.checked) setPaymentError("");
-                  }}
-                  className="mt-0.5 rounded border-gray-300 text-accent-gold focus:ring-accent-gold"
-                  required
-                />
-                <span>
-                  {localize("Tôi đã đọc và đồng ý với", "I have read and agree to the")} <Link href="/terms" className="text-accent-gold hover:underline">{localize("Điều khoản & Điều kiện", "Terms & Conditions")}</Link> {localize("và", "and")} <Link href="/privacy" className="text-accent-gold hover:underline">{localize("Chính sách bảo mật", "Privacy Policy")}</Link> {localize("của Luxury Hotel.", "of Luxury Hotel.")}
-                </span>
-              </label>
-              {paymentError && (
-                <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium leading-5 text-rose-800">
-                  {paymentError}
-                </p>
-              )}
-              {pendingReservation && (
-                <p className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs font-medium leading-5 text-sky-900">
+              <div ref={termsSectionRef} className="scroll-mt-24 space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-sm sm:p-6">
+                <h3 className="border-b border-gray-100 pb-3 font-serif text-xl font-bold text-primary-navy">
+                  {localize("Xác nhận điều khoản", "Accept the terms")}
+                </h3>
+                <p className="text-sm text-text-light font-medium leading-relaxed">
                   {localize(
-                    `Phiên ${pendingReservation.reservationCode} đã được tạo. Thử lại thanh toán sẽ dùng đúng phiên này, không tạo trùng đơn.`,
-                    `Reservation ${pendingReservation.reservationCode} was created. Retrying payment reuses this reservation and will not create a duplicate.`
+                    "Bạn sẽ được chuyển tới trang thanh toán QR để quét mã và theo dõi trạng thái an toàn.",
+                    "You will continue to the QR payment page to scan the code and securely track payment status."
                   )}
                 </p>
-              )}
-            </div>
-            </div>
+                <label className="flex items-start gap-3 text-xs text-text-light font-medium cursor-pointer pt-2">
+                  <input
+                    ref={termsCheckboxRef}
+                    type="checkbox"
+                    checked={agree}
+                    onChange={(e) => {
+                      setAgree(e.target.checked);
+                      if (e.target.checked) setPaymentError("");
+                    }}
+                    className="mt-0.5 rounded border-gray-300 text-accent-gold focus:ring-accent-gold"
+                    required
+                  />
+                  <span>
+                    {localize("Tôi đã đọc và đồng ý với", "I have read and agree to the")} <Link href="/terms" className="text-accent-gold hover:underline">{localize("Điều khoản & Điều kiện", "Terms & Conditions")}</Link> {localize("và", "and")} <Link href="/privacy" className="text-accent-gold hover:underline">{localize("Chính sách bảo mật", "Privacy Policy")}</Link> {localize("của Luxury Hotel.", "of Luxury Hotel.")}
+                  </span>
+                </label>
+                {paymentError && (
+                  <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium leading-5 text-rose-800">
+                    {paymentError}
+                  </p>
+                )}
+              </div>
+              </div>
+            )}
 
           </div>
 
           {/* Right Column - Booking Summary */}
-          <div className="sticky top-24 space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-md">
+          <div className="space-y-4 rounded-xl border border-[#0F2A43]/10 bg-white p-5 shadow-md lg:sticky lg:top-24">
             <h3 className="font-sans text-lg font-bold text-primary-navy pb-3 border-b border-gray-100">
-              Tóm tắt đặt phòng
+              {localize("Tóm tắt đặt phòng", "Booking summary")}
             </h3>
 
             {/* Room Info */}
@@ -1265,7 +1366,7 @@ function BookingFormContent() {
               </div>
               <div className="min-w-0">
                 <h4 className="font-serif text-base font-bold text-primary-navy truncate">{bookingData.roomName}</h4>
-                <p className="text-xs text-text-light font-medium mt-0.5">Diện tích: {bookingData.size}</p>
+                <p className="mt-0.5 text-xs font-medium text-text-light">{localize("Diện tích", "Area")}: {bookingData.size}</p>
               </div>
             </div>
 
@@ -1281,6 +1382,10 @@ function BookingFormContent() {
                       roomTypeId: line.roomTypeId,
                       roomTypeName: line.roomTypeName,
                       quantity: line.quantity,
+                      includedGuestsPerRoom: line.includedGuestsPerRoom,
+                      maxGuestsPerRoom: line.maxGuestsPerRoom,
+                      extraGuestPrice: line.extraGuestPrice,
+                      extraGuestCount: line.extraGuestCount,
                       packageName: line.appliedPackage === "OVERNIGHT"
                         ? localize("Qua đêm", "Overnight")
                         : line.appliedPackage === "DAILY"
@@ -1290,19 +1395,7 @@ function BookingFormContent() {
                       roomCharge: line.roomCharge,
                       extraGuestCharge: line.extraGuestCharge,
                     }))
-                  : bookingData.selectedRooms.map((room) => {
-                       const unitPrice = room.pricePerHour
-                         + Math.max(0, bookingData.totalHours - 1) * 10_000;
-                      return {
-                        roomTypeId: room.roomTypeId,
-                        roomTypeName: room.roomName,
-                        quantity: room.quantity,
-                        packageName: localize(`${bookingData.totalHours} giờ`, `${bookingData.totalHours} hours`),
-                        unitPrice,
-                        roomCharge: unitPrice * room.quantity,
-                        extraGuestCharge: 0,
-                      };
-                    })
+                  : []
                 ).map((line) => (
                   <div key={line.roomTypeId} className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 px-3 py-3 text-xs">
                     <div className="min-w-0">
@@ -1310,9 +1403,18 @@ function BookingFormContent() {
                       <p className="mt-0.5 text-[11px] font-medium text-[#66727C]">
                         {formatVND(line.unitPrice)}/{localize("phòng", "room")} · {line.packageName}
                       </p>
-                      {line.extraGuestCharge > 0 && (
+                      <p className="mt-0.5 text-[10px] font-medium text-[#66727C]">
+                        {localize(
+                          `Giá gồm ${line.includedGuestsPerRoom} khách/phòng · tối đa ${line.maxGuestsPerRoom}`,
+                          `Includes ${line.includedGuestsPerRoom} guests/room · max ${line.maxGuestsPerRoom}`,
+                        )}
+                      </p>
+                      {line.extraGuestCount > 0 && line.extraGuestCharge > 0 && (
                         <p className="mt-1 font-semibold text-[#80632F]">
-                          {localize("Phụ thu khách", "Extra guests")}: +{formatVND(line.extraGuestCharge)}
+                          {localize(
+                            `${line.extraGuestCount} khách thêm · ${formatVND(line.extraGuestPrice)}/người/mỗi chu kỳ lưu trú`,
+                            `${line.extraGuestCount} extra ${line.extraGuestCount === 1 ? "guest" : "guests"} · ${formatVND(line.extraGuestPrice)}/person/stay cycle`,
+                          )}: +{formatVND(line.extraGuestCharge)}
                         </p>
                       )}
                     </div>
@@ -1327,16 +1429,19 @@ function BookingFormContent() {
             {/* Dates & Guests */}
             <div className="grid grid-cols-2 gap-4 border-t border-b border-gray-100 py-4 text-xs font-semibold text-text-dark">
               <div>
-                <p className="text-text-light font-medium uppercase tracking-wider mb-1">Ngày đến</p>
+                <p className="mb-1 font-medium uppercase tracking-wider text-text-light">{localize("Ngày đến", "Arrival")}</p>
                 <p>{formatDateTimeVietnamese(bookingData.checkInDate)}</p>
               </div>
               <div>
-                <p className="text-text-light font-medium uppercase tracking-wider mb-1">Ngày đi</p>
+                <p className="mb-1 font-medium uppercase tracking-wider text-text-light">{localize("Ngày đi", "Departure")}</p>
                 <p>{formatDateTimeVietnamese(bookingData.checkOutDate)}</p>
               </div>
               <div className="col-span-2 pt-2 border-t border-gray-100/50">
-                <p className="text-text-light font-medium uppercase tracking-wider mb-1">Khách</p>
-                <p>{bookingData.adultsCount} Người lớn, {bookingData.childrenCount} Trẻ em · {localize(`Sức chứa ${selectedGuestCapacity}`, `Capacity ${selectedGuestCapacity}`)}</p>
+                <p className="mb-1 font-medium uppercase tracking-wider text-text-light">{localize("Khách", "Guests")}</p>
+                <p>{localize(
+                  `${bookingData.adultsCount} người lớn, ${bookingData.childrenCount} trẻ em · Sức chứa ${selectedGuestCapacity}`,
+                  `${bookingData.adultsCount} adults, ${bookingData.childrenCount} children · Capacity ${selectedGuestCapacity}`,
+                )}</p>
               </div>
             </div>
 
@@ -1348,7 +1453,10 @@ function BookingFormContent() {
                       {localize("Phân bổ khách", "Guest allocation")}
                     </p>
                     <p className="mt-0.5 text-[11px] font-medium text-[#66727C]">
-                      {localize("Theo từng hạng phòng", "By room type")}
+                      {localize(
+                        "Đề xuất dùng hết suất đã gồm giá và ưu tiên phụ thu thấp hơn. Bạn vẫn có thể đổi từng hạng; giá sẽ tự tính lại.",
+                        "The suggestion uses every included slot first, then the lowest surcharge. You can still change each room type and the price will update automatically.",
+                      )}
                     </p>
                   </div>
                   <span className={`rounded-full px-2.5 py-1 text-[11px] font-black tabular-nums ${
@@ -1362,6 +1470,7 @@ function BookingFormContent() {
                 <div className="space-y-2">
                   {bookingData.selectedRooms.map((room) => {
                     const capacity = room.quantity * room.maxGuestsPerRoom;
+                    const includedCapacity = room.quantity * room.includedGuestsPerRoom;
                     return (
                       <label key={room.roomTypeId} className="flex min-h-11 items-center justify-between gap-3 rounded-lg border border-[#0F2A43]/10 bg-white px-3 py-2">
                         <span className="min-w-0">
@@ -1370,8 +1479,8 @@ function BookingFormContent() {
                           </span>
                           <span className="block text-[10px] font-medium text-[#66727C]">
                             {localize(
-                              `${room.quantity}–${capacity} khách`,
-                              `${room.quantity}–${capacity} guests`,
+                              `Giá gồm ${includedCapacity} khách · tối đa ${capacity}`,
+                              `Includes ${includedCapacity} guests · maximum ${capacity}`,
                             )}
                           </span>
                         </span>
@@ -1391,14 +1500,19 @@ function BookingFormContent() {
                             setPaymentError("");
                             setIsConfirmationOpen(false);
                           }}
-                          className="min-h-11 w-20 cursor-pointer rounded-lg border border-[#0F2A43]/20 bg-white px-2 text-center text-sm font-bold text-[#0F2A43] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
+                          className="min-h-11 w-36 shrink-0 cursor-pointer rounded-lg border border-[#0F2A43]/20 bg-white px-2 text-sm font-bold text-[#0F2A43] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
                         >
                           <option value="" disabled>—</option>
                           {Array.from(
                             { length: capacity - room.quantity + 1 },
                             (_, index) => index + room.quantity,
                           ).map((value) => (
-                            <option key={value} value={value}>{value}</option>
+                            <option key={value} value={value}>
+                              {localize(
+                                `${value} khách${value > includedCapacity ? ` (+${value - includedCapacity} phụ thu)` : ""}`,
+                                `${value} guests${value > includedCapacity ? ` (+${value - includedCapacity} surcharge)` : ""}`,
+                              )}
+                            </option>
                           ))}
                         </select>
                       </label>
@@ -1423,17 +1537,12 @@ function BookingFormContent() {
                   {isEarlyMorningOvernight && (
                     <p className="rounded-lg border border-[#B8944F]/35 bg-[#F7F1E5] px-3 py-2 text-xs font-semibold leading-relaxed text-[#6F5425]">
                       {localize(
-                        "Nhận phòng trước 08:00 với kỳ lưu trú từ 2 giờ được áp dụng gói qua đêm.",
-                        "Check-in before 08:00 with a stay of at least 2 hours uses the overnight package.",
+                        "Nhận phòng từ 00:00 đến trước 05:00 được áp dụng ngay gói qua đêm và trả muộn nhất 10:00.",
+                        "Check-in from 00:00 until before 05:00 uses the overnight package immediately, with checkout no later than 10:00.",
                       )}
                     </p>
                   )}
                 </div>
-              )}
-              {pricingQuoteMode === "legacy" && (
-                <p className="rounded-lg border border-[#0F2A43]/10 bg-[#E5E9ED] px-3 py-2 text-xs font-semibold text-[#0F2A43]">
-                  {localize("Đang áp dụng bảng giá tương thích hiện hành.", "Current compatibility pricing is applied.")}
-                </p>
               )}
               {pricingQuoteMode === "error" && !pendingReservation && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
@@ -1457,7 +1566,7 @@ function BookingFormContent() {
                 <span>
                   {hasAuthoritativeQuote
                     ? localize(`Giá phòng · ${displayedPackageLabel}`, `Room charge · ${displayedPackageLabel}`)
-                    : localize(`Giá phòng (${bookingData.totalHours} giờ)`, `Room charge (${bookingData.totalHours} hours)`)}
+                    : localize("Giá phòng", "Room charge")}
                 </span>
                 <span>{formatVND(roomTotal)}</span>
               </div>
@@ -1468,37 +1577,111 @@ function BookingFormContent() {
                 </div>
               )}
               {displayedAddOnTotal > 0 && <div className="flex justify-between text-text-light font-medium"><span>{localize("Dịch vụ thêm", "Add-on services")}</span><span>{formatVND(displayedAddOnTotal)}</span></div>}
-              <div className="flex justify-between text-text-light font-medium">
-                <span>{paymentPlan === "PREPAY_100" ? localize("Thanh toán trước 100%", "Pay 100% now") : localize("Đặt cọc 50%", "50% deposit")}</span>
-                <span>{formatVND(amountDueNow)}</span>
-              </div>
-              <div className="flex justify-between border-t border-gray-200 pt-3 text-base font-bold text-primary-navy">
-                <span>{localize("THANH TOÁN HÔM NAY", "DUE TODAY")}</span>
-                <span className="text-accent-gold">{formatVND(amountDueNow)}</span>
-              </div>
+              {canStartPayment && (
+                <>
+                  <div className="flex justify-between text-text-light font-medium">
+                    <span>{paymentPlan === "PREPAY_100" ? localize("Thanh toán trước 100%", "Pay 100% now") : localize("Đặt cọc 50%", "50% deposit")}</span>
+                    <span>{formatVND(amountDueNow)}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-gray-200 pt-3 text-base font-bold text-primary-navy">
+                    <span>{localize("THANH TOÁN HÔM NAY", "DUE TODAY")}</span>
+                    <span className="text-accent-gold">{formatVND(amountDueNow)}</span>
+                  </div>
+                </>
+              )}
             </div>
 
-            <button 
-              type="button"
-              onClick={handleRequestBooking}
-              disabled={isBookingActionDisabled}
-              className="mt-2 w-full rounded-lg bg-[#80632F] py-3 text-sm font-bold uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-[#735630] disabled:cursor-wait disabled:opacity-60"
-            >
-              {pricingQuoteMode === "checking" && !pendingReservation
-                ? localize("Đang kiểm tra giá...", "Checking price...")
-                : isSubmitting
-                  ? localize("Đang xử lý...", "Processing...")
-                  : localize("Đặt phòng", "Book now")}
-            </button>
-
-            <p className="text-center text-[10px] text-text-light font-medium">
-              {localize("Thanh toán thành công sẽ tạo đơn DRAFT; đơn chỉ được CONFIRMED sau khi khách sạn xác nhận.", "A successful payment creates a DRAFT reservation; it becomes CONFIRMED only after hotel approval.")}
-            </p>
+            {recovery && (
+              <div ref={recoveryRef} tabIndex={-1} role="alert" className="scroll-mt-24 space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm leading-6 text-slate-900">
+                {pendingReservation && <strong className="block">{pendingReservation.reservationCode}</strong>}
+                {recovery.state === "NO_STOCK" ? localize(
+                  "Hạng phòng đã hết chỗ trong thời gian bạn chọn. Đơn chưa giữ phòng và chưa ghi nhận tiền. Hãy chọn ngày hoặc hạng khác.",
+                  "This room type is sold out for your dates. No room is held and no payment is recorded. Choose other dates or another room type.",
+                ) : recovery.state === "EXPIRED" ? localize(
+                  "Phiên giữ phòng đã hết hiệu lực. Không chuyển tiền theo mã cũ. Nếu đã chuyển, hãy kiểm tra lại đơn hoặc liên hệ lễ tân.",
+                  "The hold expired. Do not pay the old QR. If you transferred money, check the booking or contact reception.",
+                ) : recovery.state === "RECEIVED" ? localize(
+                  "Đã ghi nhận tiền. Vui lòng theo dõi trạng thái đơn và khoản hoàn nếu có. Không thanh toán thêm.",
+                  "Payment received. Track the booking and any refund. Do not pay again.",
+                ) : recovery.state === "RESUME" ? localize(
+                  "Đơn vẫn đang giữ phòng. Mở lại mã QR hiện có để kiểm tra trạng thái. Nếu đã chuyển tiền, không chuyển lại.",
+                  "Your room is still held. Open the existing QR to check the status. Do not send another transfer.",
+                ) : recovery.state === "RETRY" ? localize(
+                  "Chưa tạo được mã QR. Đơn chưa giữ phòng, chưa có lệnh thu và chưa ghi nhận tiền. Bạn có thể tạo mã cho chính đơn này.",
+                  "The QR could not be created. No hold, payment request or receipt was recorded. You can request a QR for this booking.",
+                ) : localize(
+                  "Chưa xác định được kết quả. Kiểm tra lại chính đơn này hoặc liên hệ lễ tân. Không chuyển tiền thêm.",
+                  "Result unknown. Check this booking or contact reception. Do not transfer again.",
+                )}
+                {(recovery.state === "NO_STOCK" || recovery.state === "EXPIRED") &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href="/rooms">{localize("Đổi ngày hoặc hạng phòng", "Change dates or room type")}</Link>}
+                {recovery.state === "RESUME" && recovery.transactionId &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href={`/booking/payment-result?transactionId=${encodeURIComponent(recovery.transactionId)}`}>{localize("Mở lại mã QR", "Open existing QR")}</Link>}
+                {pendingReservation && recovery.state === "RECEIVED" &&
+                  <Link className="flex min-h-11 items-center font-bold underline" href={pendingReservation.guest && pendingReservation.guestToken
+                    ? `/booking/lookup#token=${encodeURIComponent(pendingReservation.guestToken)}`
+                    : "/my-bookings"}>{localize("Theo dõi đơn", "View booking")}</Link>}
+                {pendingReservation && ["CHECK", "EXPIRED", "RESUME"].includes(recovery.state) &&
+                  <button type="button" disabled={isSubmitting} onClick={() => void checkDeposit(pendingReservation)}
+                    className="block min-h-11 font-bold underline">{localize("Kiểm tra trạng thái đơn", "Check booking status")}</button>}
+              </div>
+            )}
+            {canStartPayment && <>
+              <button type="button" onClick={handleRequestBooking} disabled={isBookingActionDisabled}
+                className="mt-2 min-h-11 w-full rounded-lg bg-[#80632F] py-3 text-sm font-bold uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-[#735630] disabled:cursor-wait disabled:opacity-60">
+                {pricingQuoteMode === "checking" && !pendingReservation
+                  ? localize("Đang kiểm tra giá...", "Checking price...")
+                  : isSubmitting ? localize("Đang xử lý...", "Processing...")
+                  : recovery ? localize("Tạo lại mã QR", "Retry QR creation") : localize("Đặt phòng", "Book now")}
+              </button>
+              <p className="text-center text-xs text-text-light">
+                {localize("Sau khi nhận tiền, khách sạn sẽ kiểm tra và xác nhận đơn.", "The hotel will review and confirm your booking after payment.")}
+              </p>
+            </>}
           </div>
 
         </div>
 
       </div>
+
+      <ViewportModal open={isAddOnModalOpen} onClose={() => setIsAddOnModalOpen(false)} labelledBy="booking-addon-modal-title" panelClassName="max-w-4xl" testId="booking-addon-modal">
+        <section className="flex min-h-0 flex-1 flex-col bg-[#FBFAF6]">
+          <header className="flex items-start justify-between gap-4 border-b border-white/10 bg-[#0F2A43] px-5 py-4 text-white sm:px-7 sm:py-5">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#D8C398]">{localize("Nâng cấp kỳ nghỉ", "Enhance your stay")}</p>
+              <h2 id="booking-addon-modal-title" className="mt-1 font-serif text-2xl font-bold">{localize("Chọn dịch vụ thêm", "Choose add-on services")}</h2>
+              <p className="mt-1 max-w-2xl text-xs leading-5 text-white/72">{localize("Mọi thay đổi sẽ được hệ thống báo giá lại tự động trước khi bạn đặt phòng.", "Every change is automatically repriced before you book.")}</p>
+            </div>
+            <button type="button" onClick={() => setIsAddOnModalOpen(false)} aria-label={localize("Đóng", "Close")} className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border border-white/25 text-xl transition hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8C398]">×</button>
+          </header>
+          <div className="lux-scrollbar min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+            <BookingAddOnSelector
+              services={addOnCatalog}
+              selections={addOnSelections}
+              guestCount={declaredGuestCount}
+              nights={stayNights}
+              authoritativeLineTotals={authoritativeServiceTotals}
+              loading={isAddOnLoading}
+              disabled={Boolean(pendingReservation)}
+              onChange={(next) => {
+                setAddOnSelections(next);
+                setPricingQuote(null);
+                setPricingQuoteMode("checking");
+                setPricingQuoteError("");
+                setPaymentError("");
+                setIsConfirmationOpen(false);
+              }}
+            />
+          </div>
+          <footer className="flex flex-col gap-3 border-t border-[#0F2A43]/10 bg-white px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-7">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#66727C]">{localize("Đã chọn", "Selected")}</p>
+              <p className="mt-1 text-sm font-bold text-[#0F2A43]">{selectedAddOns.length} {localize("dịch vụ", "services")} · <span className="tabular-nums text-[#80632F]">{formatVND(addOnSummaryTotal)}</span></p>
+            </div>
+            <button type="button" onClick={() => setIsAddOnModalOpen(false)} className="min-h-11 cursor-pointer rounded-xl bg-[#0F2A43] px-6 text-sm font-bold text-white transition hover:bg-[#091E30] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">{localize("Xong", "Done")}</button>
+          </footer>
+        </section>
+      </ViewportModal>
 
       <ViewportModal open={isConfirmationOpen} onClose={() => setIsConfirmationOpen(false)} labelledBy="booking-confirmation-title" busy={isSubmitting} panelClassName="max-w-xl" testId="booking-confirmation-modal">
           <section className="flex min-h-0 flex-1 flex-col bg-[#FBFAF6]">

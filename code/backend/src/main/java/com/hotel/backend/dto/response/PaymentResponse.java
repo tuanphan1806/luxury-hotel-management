@@ -14,6 +14,8 @@ import com.hotel.backend.entity.PaymentTransaction;
 @Builder
 public class PaymentResponse {
     private String transactionId;   // ID giao dịch nội bộ
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+    private boolean replayed;
     private Long bookingId;
     private String reservationCode;
     private String transactionReference;
@@ -26,6 +28,8 @@ public class PaymentResponse {
     private Long receivedAmount;
     private Long acceptedAmount;
     private Long refundRequiredAmount;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean orderMatched;
     private Long refundAmount;
     private PaymentProvider refundProvider;
     private String bankCode;
@@ -60,6 +64,7 @@ public class PaymentResponse {
                 .receivedAmount(transaction.getReceivedAmount())
                 .acceptedAmount(transaction.getAcceptedAmount())
                 .refundRequiredAmount(transaction.getRefundRequiredAmount())
+                .orderMatched(transaction.wholeStayQrMatched())
                 .refundAmount(transaction.getRefundAmount())
                 .refundProvider(transaction.getRefundProvider())
                 .bankCode(transaction.getBankCode())

@@ -11,7 +11,10 @@ import com.hotel.backend.dto.request.ReservationServiceStatusRequest;
 import com.hotel.backend.dto.request.ServiceOrderRequest;
 import com.hotel.backend.entity.AddOnService;
 import com.hotel.backend.entity.Reservation;
+import com.hotel.backend.entity.ReservationRoom;
+import com.hotel.backend.entity.ReservationRoomType;
 import com.hotel.backend.entity.ReservationServiceOrder;
+import com.hotel.backend.entity.RoomDeparture;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.event.CheckoutReconciliationChangedEvent;
 import com.hotel.backend.exception.AppException;
@@ -195,11 +198,30 @@ class ReservationAddOnServiceTest {
     }
 
     @Test
+    void olderCorrectedStayBillsOnlyPeopleStillPresentAcrossRoomTypes() {
+        reservation.setPricingVersion(PricingAlgorithmVersion.MOTEL_PACKAGE_V2);
+        reservation.setGuestCount(3); // Older corrections stored the active headcount here.
+        var released = ReservationRoomType.builder().quantity(1).lineGuestCount(3).build();
+        released.getRooms().add(ReservationRoom.builder()
+                .departure(RoomDeparture.builder().guestCount(3).build()).build());
+        var occupied = ReservationRoomType.builder().quantity(1).lineGuestCount(3).build();
+        reservation.getRoomTypes().addAll(List.of(released, occupied));
+        when(reservationRepository.findByIdForUpdate(41L)).thenReturn(Optional.of(reservation));
+        when(catalogRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(
+                catalog(1L, "IN_ROOM_BREAKFAST", AddOnPricingUnit.PER_GUEST, "50000.00")));
+        when(orderRepository.save(any(ReservationServiceOrder.class))).thenAnswer(call -> call.getArgument(0));
+
+        var response = service.requestInStay(41L, ServiceOrderRequest.builder().serviceId(1L).build(), staff, null);
+        assertThat(response.getQuantity()).isEqualTo(3);
+        assertThat(response.getTotalPrice()).isEqualByComparingTo("150000");
+    }
+
+    @Test
     void requestedInStayServiceDoesNotIncreaseReservationDebt() {
         AddOnService projector = catalog(
                 4L, "MINI_PROJECTOR", AddOnPricingUnit.PER_ITEM, "100000.00");
         when(reservationRepository.findByIdForUpdate(41L)).thenReturn(Optional.of(reservation));
-        when(catalogRepository.findById(4L)).thenReturn(Optional.of(projector));
+        when(catalogRepository.findByIdForUpdate(4L)).thenReturn(Optional.of(projector));
         when(orderRepository.save(any(ReservationServiceOrder.class)))
                 .thenAnswer(invocation -> {
                     ReservationServiceOrder order = invocation.getArgument(0);
@@ -219,6 +241,70 @@ class ReservationAddOnServiceTest {
     }
 
     @Test
+    void batchRequestCreatesMultipleIndependentLinesWithoutIncreasingDebt() {
+        AddOnService breakfast = catalog(
+                1L, "IN_ROOM_BREAKFAST", AddOnPricingUnit.PER_GUEST, "50000.00");
+        AddOnService projector = catalog(
+                4L, "MINI_PROJECTOR", AddOnPricingUnit.PER_ITEM, "100000.00");
+        when(reservationRepository.findByIdForUpdate(41L))
+                .thenReturn(Optional.of(reservation));
+        when(catalogRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(breakfast));
+        when(catalogRepository.findByIdForUpdate(4L)).thenReturn(Optional.of(projector));
+        when(orderRepository.save(any(ReservationServiceOrder.class)))
+                .thenAnswer(invocation -> {
+                    ReservationServiceOrder order = invocation.getArgument(0);
+                    order.setId(order.getService().getId() + 100L);
+                    return order;
+                });
+
+        var response = service.requestInStayBatch(
+                41L,
+                List.of(
+                        ServiceOrderRequest.builder()
+                                .serviceId(4L)
+                                .quantity(2)
+                                .notes("Chuẩn bị trước 20 phút")
+                                .build(),
+                        ServiceOrderRequest.builder()
+                                .serviceId(1L)
+                                .quantity(2)
+                                .notes("Không đường")
+                                .build()),
+                staff,
+                null);
+
+        assertThat(response.getServices()).hasSize(2);
+        assertThat(response.getServices())
+                .allMatch(item -> item.getStatus() == ReservationServiceStatus.REQUESTED);
+        assertThat(response.getServices())
+                .extracting(item -> item.getServiceId())
+                .containsExactly(1L, 4L);
+        assertThat(response.getServices())
+                .extracting(item -> item.getNotes())
+                .containsExactly("Không đường", "Chuẩn bị trước 20 phút");
+        assertThat(reservation.getTotalAmount()).isEqualByComparingTo("1000000.00");
+        verify(eventPublisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void batchRequestRejectsDuplicateCatalogItemsBeforeWritingAnything() {
+        when(reservationRepository.findByIdForUpdate(41L))
+                .thenReturn(Optional.of(reservation));
+
+        assertThatThrownBy(() -> service.requestInStayBatch(
+                41L,
+                List.of(
+                        ServiceOrderRequest.builder().serviceId(4L).quantity(1).build(),
+                        ServiceOrderRequest.builder().serviceId(4L).quantity(2).build()),
+                staff,
+                null))
+                .isInstanceOf(AppException.class)
+                .hasMessageContaining("trùng");
+
+        verify(orderRepository, never()).save(any());
+    }
+
+    @Test
     void inStayPackageCycleUsesPricingV2AuthoritativeCycleCount() {
         reservation.setPricingVersion(PricingAlgorithmVersion.MOTEL_PACKAGE_V2);
         AddOnService rollaway = catalog(
@@ -228,7 +314,7 @@ class ReservationAddOnServiceTest {
                 "200000.00");
         when(reservationRepository.findByIdForUpdate(41L))
                 .thenReturn(Optional.of(reservation));
-        when(catalogRepository.findById(3L)).thenReturn(Optional.of(rollaway));
+        when(catalogRepository.findByIdForUpdate(3L)).thenReturn(Optional.of(rollaway));
         when(pricingV2LifecycleService.supports(reservation)).thenReturn(true);
         when(pricingV2LifecycleService.packageCycles(
                 reservation, reservation.getCheckOut())).thenReturn(1);

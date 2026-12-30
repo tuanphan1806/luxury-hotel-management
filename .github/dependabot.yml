@@ -2,6 +2,11 @@ version: 2
 updates:
   - package-ecosystem: maven
     directory: /code/backend
+    groups:
+      spring-platform:
+        patterns:
+          - "org.springframework.boot:spring-boot-starter-parent"
+          - "org.springdoc:springdoc-openapi-starter-webmvc-ui"
     schedule:
       interval: weekly
       day: monday
@@ -14,6 +19,11 @@ updates:
 
   - package-ecosystem: npm
     directory: /code/frontend
+    groups:
+      tailwind:
+        patterns:
+          - "tailwindcss"
+          - "@tailwindcss/postcss"
     schedule:
       interval: weekly
       day: monday

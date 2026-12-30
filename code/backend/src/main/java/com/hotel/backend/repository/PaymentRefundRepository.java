@@ -15,6 +15,11 @@ import java.util.Optional;
 import java.time.Instant;
 
 public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, String> {
+    Optional<PaymentRefund> findByProofAsset_Id(Long assetId);
+
+
+    boolean existsByRecipientId(String recipientId);
+    boolean existsByRecipientIdAndIdNot(String recipientId, String refundId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.recipient LEFT JOIN FETCH r.proofAsset WHERE r.id = :id")
@@ -39,20 +44,37 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     Optional<String> findAggregatePaymentId(@Param("id") String id);
 
     @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.recipient LEFT JOIN FETCH r.proofAsset "
-            + "WHERE r.status IN :statuses ORDER BY r.updatedAt ASC")
+            + "WHERE r.status IN :statuses AND r.recipientContactPaused = false ORDER BY r.updatedAt ASC")
     List<PaymentRefund> findOperationalQueue(@Param("statuses") Collection<RefundStatus> statuses);
+
+    List<PaymentRefund> findByPaymentTransaction_RoomFolioCollectionId(Long collectionId);
 
     List<PaymentRefund> findByPaymentTransactionId(String paymentTransactionId);
 
+    @Query("select r.refundCode from PaymentRefund r where r.id = :id")
+    Optional<String> findCode(@Param("id") String id);
+
+    Optional<PaymentRefund> findByRefundCode(String refundCode);
+
     Optional<PaymentRefund> findBySourceKey(String sourceKey);
 
-    @Query("SELECT r FROM PaymentRefund r LEFT JOIN FETCH r.reservation LEFT JOIN FETCH r.paymentTransaction p LEFT JOIN FETCH p.reservation "
-            + "LEFT JOIN FETCH r.recipient WHERE r.refundCode IN :refundCodes "
-            + "AND r.channel = :channel AND r.status IN :statuses")
-    List<PaymentRefund> findPendingByRefundCodes(
-            @Param("refundCodes") Collection<String> refundCodes,
+    interface BankRefundMatch {
+        String getRefundId();
+        Long getExpectedAmount();
+    }
+
+    // The actual refund is first loaded under its aggregate lock by PaymentRefundService.
+    @Query("SELECT r.id AS refundId, COALESCE(r.requestedAmount, r.amount) AS expectedAmount "
+            + "FROM PaymentRefund r WHERE r.refundCode = :code AND r.channel = :channel AND r.status IN :statuses "
+            + "AND (r.status <> 'AWAITING_CUSTOMER_INFO' OR r.cancellationId IS NOT NULL)")
+    Optional<BankRefundMatch> findBankRefundForDebit(
+            @Param("code") String code,
             @Param("channel") RefundChannel channel,
             @Param("statuses") Collection<RefundStatus> statuses);
+
+    @Query("SELECT r.id FROM PaymentRefund r WHERE r.completionProviderEvent.id = :eventId AND r.status = :status")
+    Optional<String> findRefundIdByCompletionEventAndStatus(
+            @Param("eventId") String eventId, @Param("status") RefundStatus status);
 
     boolean existsByManualTransferReferenceAndIdNot(String manualTransferReference, String id);
 
@@ -97,6 +119,15 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     """)
     List<PaymentRefund> findByReservationIds(
             @Param("reservationIds") Collection<Long> reservationIds);
+
+    @Query("select r.id from PaymentRefund r where r.cancellationId is not null and r.status = 'AWAITING_CUSTOMER_INFO' "
+            + "and r.recipient is null and r.recipientContactPaused = false and r.payoutReconciliationRequired = false "
+            + "and r.requestedAtUtc between :earliest and :latest order by r.id")
+    List<String> reminderCandidates(@Param("earliest") Instant earliest, @Param("latest") Instant latest);
+
+    @Query("select distinct r.reservation.id from PaymentRefund r where r.status='AWAITING_CUSTOMER_INFO' "
+            + "and r.recipientContactPaused = false and r.payoutReconciliationRequired = false and r.requestedAtUtc<=:cutoff")
+    List<Long> overdueReservationIds(@Param("cutoff") Instant cutoff);
 
     List<PaymentRefund> findByStatusAndCompletedAtUtcGreaterThanEqualAndCompletedAtUtcLessThan(
             RefundStatus status,

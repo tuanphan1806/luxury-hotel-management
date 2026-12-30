@@ -4,8 +4,11 @@ import com.hotel.backend.constant.AssignStatus;
 import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.dto.request.RoomMaintenanceRequest;
+import com.hotel.backend.entity.Reservation;
+import com.hotel.backend.entity.ReservationRoomType;
 import com.hotel.backend.entity.ReservationRoom;
 import com.hotel.backend.entity.Room;
+import com.hotel.backend.entity.RoomMaintenanceLog;
 import com.hotel.backend.entity.RoomType;
 import com.hotel.backend.exception.AppException;
 import com.hotel.backend.repository.ReservationRepository;
@@ -36,6 +39,25 @@ class RoomServiceTest {
     @Mock ReservationRoomRepository reservationRoomRepository;
     @Mock ReservationAuditService reservationAuditService;
     @InjectMocks RoomServiceImpl roomService;
+
+    @Test
+    void onlyAVacantCleanSellableRoomCanReceiveAGuest() {
+        for (RoomStatus physical : RoomStatus.values()) {
+            for (CleaningStatus housekeeping : CleaningStatus.values()) {
+                Room room = room(2L, "102", physical, housekeeping);
+                assertEquals(physical == RoomStatus.AVAILABLE && housekeeping == CleaningStatus.CLEAN,
+                        room.canReceiveGuest(), physical + " / " + housekeeping);
+            }
+        }
+        Room room = room(2L, "102", RoomStatus.AVAILABLE, null);
+        assertFalse(room.canReceiveGuest());
+        room.setCleaningStatus(CleaningStatus.CLEAN);
+        room.setSellable(false);
+        assertFalse(room.canReceiveGuest());
+        room.setSellable(true);
+        room.setDecommissionedAt(java.time.LocalDateTime.now());
+        assertFalse(room.canReceiveGuest());
+    }
 
     @Test
     void manualBookedStatusIsRejected() {
@@ -87,12 +109,18 @@ class RoomServiceTest {
                 .status(AssignStatus.CHECKED_IN)
                 .build();
         activeStay.setId(10L);
+        var stay = new Reservation();
+        stay.setId(7L);
+        var line = new ReservationRoomType();
+        line.setReservation(stay);
+        activeStay.setReservationRoomType(line);
+        when(reservationRoomRepository.findActiveReservationIdByRoomId(1L)).thenReturn(Optional.of(7L));
+        when(reservationRepository.findByIdForUpdate(7L)).thenReturn(Optional.of(stay));
 
         when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(source));
         when(roomRepository.findByIdForUpdate(2L)).thenReturn(Optional.of(target));
         when(reservationRoomRepository.findFirstByRoomIdAndStatus(1L, AssignStatus.CHECKED_IN))
                 .thenReturn(Optional.of(activeStay));
-        when(reservationRoomRepository.existsByRoomIdAndStatus(2L, AssignStatus.CHECKED_IN)).thenReturn(false);
         when(roomRepository.save(any(Room.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         roomService.transferCheckedInRoom(1L, 2L);
@@ -102,6 +130,42 @@ class RoomServiceTest {
         assertEquals(CleaningStatus.DIRTY, source.getCleaningStatus());
         assertEquals(RoomStatus.CHECKED_IN, target.getStatus());
         verify(reservationRoomRepository).save(activeStay);
+    }
+
+    @Test
+    void deleteRejectsRoomWithReservationHistory() {
+        Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        when(reservationRoomRepository.existsByRoomId(1L)).thenReturn(true);
+
+        assertThrows(AppException.class, () -> roomService.delete(1L));
+
+        verify(roomRepository, never()).delete(any());
+    }
+
+    @Test
+    void deleteRejectsRoomWithMaintenanceHistory() {
+        Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
+        room.getMaintenanceHistory().add(RoomMaintenanceLog.builder()
+                .room(room)
+                .action("Bảo trì")
+                .build());
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+
+        assertThrows(AppException.class, () -> roomService.delete(1L));
+
+        verify(roomRepository, never()).delete(any());
+    }
+
+    @Test
+    void deletePermanentlyRemovesOnlyUnusedRoom() {
+        Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+
+        roomService.delete(1L);
+
+        verify(roomRepository).delete(room);
+        verify(roomRepository).flush();
     }
 
     private Room room(Long id, String name, RoomStatus status, CleaningStatus cleaningStatus) {

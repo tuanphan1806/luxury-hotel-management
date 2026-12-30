@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "34";
+    private static final String LATEST_VERSION = "47.9";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -54,6 +54,23 @@ class FlywayPostgresMigrationIT {
                 .isEqualTo(LATEST_VERSION);
 
         try (Connection connection = POSTGRES.createConnection("")) {
+            assertTableExists(connection, "reservation_cancellations");
+            assertColumn(connection, "reservation_rooms", "settlement_terms");
+            assertColumn(connection, "payment_transactions", "stay_tender");
+            assertColumn(connection, "payment_transactions", "cash_origin");
+            assertColumn(connection, "payment_refunds", "payout_evidence");
+            assertColumn(connection, "payment_refunds", "recipient_correction_requested_at");
+            assertColumn(connection, "payment_refunds", "recipient_qr_version");
+            assertColumn(connection, "payment_refunds", "cash_claim_user_id");
+            assertColumn(connection, "payment_refunds", "cash_claim_shift_id");
+            assertIndex(connection, "ix_refund_cash_custody");
+            assertColumnDefault(connection, "payment_refunds", "recipient_contact_paused", "false");
+            assertTableExists(connection, "reservation_restorations");
+            assertIndex(connection, "uq_current_reservation_cancellation");
+            assertIndex(connection, "uq_pending_restoration");
+            assertConstraint(connection, "uq_email_business_key");
+            assertConstraintAbsent(connection, "uk_booking_email_delivery");
+            assertIndex(connection, "uk_booking_email_delivery");
             assertTableExists(connection, "reservations");
             assertTableExists(connection, "payment_provider_events");
             assertTableExists(connection, "payment_refunds");
@@ -66,6 +83,9 @@ class FlywayPostgresMigrationIT {
             assertTableExists(connection, "service_catalog");
             assertTableExists(connection, "reservation_services");
             assertTableExists(connection, "stay_policy_versions");
+            assertTableExists(connection, "cancellation_debit_decisions");
+            assertColumn(connection, "payment_provider_events", "refund_attempt");
+            assertColumn(connection, "payment_refunds", "debit_review_sequence");
             assertTableExists(connection, "room_rate_profiles");
             assertTableExists(connection, "reservation_rate_snapshots");
             assertTableExists(connection, "pricing_quotes");
@@ -83,6 +103,8 @@ class FlywayPostgresMigrationIT {
             assertTableExists(connection, "work_shift_requirements");
             assertTableExists(connection, "work_shift_registration_requests");
             assertColumn(connection, "room_types", "code");
+            assertColumn(connection, "room_types", "active");
+            assertColumnAbsent(connection, "room_types", "price");
             assertColumn(connection, "reservations", "pricing_version");
             assertColumn(connection, "reservations", "display_package_summary");
             assertColumn(connection, "reservations", "inventory_protected_until");
@@ -94,6 +116,8 @@ class FlywayPostgresMigrationIT {
                     "early_morning_overnight_minimum_minutes");
             assertColumn(connection, "stay_policy_versions",
                     "remainder_cycle_starts_at_boundary");
+            assertColumn(connection, "stay_policy_versions",
+                    "overnight_refund_lock_time");
             assertColumn(connection, "payment_provider_events", "bank_reference_code");
             assertColumn(connection, "payment_refunds", "completion_provider_event_id");
             assertColumn(connection, "payment_refunds", "refund_detail_json");
@@ -183,6 +207,7 @@ class FlywayPostgresMigrationIT {
             assertIndex(connection, "idx_checkout_reconciliation_resolver");
             assertIndex(connection, "idx_pricing_quote_lines_room_type");
             assertIndex(connection, "idx_pricing_quote_lines_rate_profile");
+            assertIndex(connection, "idx_room_types_active_id");
             assertConstraint(connection, "chk_reservations_date_range");
             assertConstraint(connection, "chk_users_username_not_blank_and_trimmed");
             assertConstraint(connection, "chk_payment_refunds_amounts_nonnegative");
@@ -214,7 +239,7 @@ class FlywayPostgresMigrationIT {
             assertConstraint(connection, "chk_service_catalog_whole_vnd");
             assertConstraint(connection, "chk_service_catalog_pricing_unit");
             assertConstraint(connection, "chk_reservation_services_pricing_unit");
-            assertConstraint(connection, "chk_room_types_price_whole_vnd");
+            assertConstraintAbsent(connection, "chk_room_types_price_whole_vnd");
             assertConstraint(connection, "chk_rrt_minimum_one_guest_per_room");
             assertConstraint(connection, "chk_pricing_quote_minimum_one_guest_per_room");
             assertConstraint(connection, "chk_rate_snapshot_minimum_one_guest_per_room");
@@ -242,12 +267,33 @@ class FlywayPostgresMigrationIT {
             assertConstraintAbsent(connection, "uk_media_assets_owner");
             assertColumnDefault(connection, "rooms", "sellable", "true");
             assertColumnDefault(connection, "stay_policy_versions",
-                    "early_morning_overnight_minimum_minutes", "120");
+                    "early_morning_overnight_minimum_minutes", "0");
             assertColumnDefault(connection, "stay_policy_versions",
                     "remainder_cycle_starts_at_boundary", "true");
+            assertScalar(connection, """
+                    SELECT overnight_refund_lock_time::text
+                    FROM stay_policy_versions
+                    WHERE policy_code = 'DEFAULT_MOTEL_POLICY'
+                      AND active = true
+                      AND effective_to_utc IS NULL
+                    ORDER BY policy_version DESC
+                    LIMIT 1
+                    """, "23:00:00");
             assertScalar(connection,
                     "SELECT count(*)::text FROM work_shift_templates WHERE active = true",
                     "3");
+            assertScalar(connection,
+                    "SELECT start_time::text || '|' || end_time::text || '|' || color "
+                            + "FROM work_shift_templates WHERE code = 'SANG'",
+                    "07:00:00|12:00:00|#B8944F");
+            assertScalar(connection,
+                    "SELECT start_time::text || '|' || end_time::text || '|' || color "
+                            + "FROM work_shift_templates WHERE code = 'CHIEU'",
+                    "13:00:00|18:00:00|#2F7D78");
+            assertScalar(connection,
+                    "SELECT start_time::text || '|' || end_time::text || '|' || color "
+                            + "FROM work_shift_templates WHERE code = 'TOI'",
+                    "18:00:00|22:00:00|#4E5D8C");
             assertScalar(connection,
                     "SELECT count(*)::text FROM pg_constraint "
                             + "WHERE connamespace = 'public'::regnamespace AND NOT convalidated",
@@ -513,14 +559,14 @@ class FlywayPostgresMigrationIT {
                     "ROOM_TYPE_" + customRoomTypeId);
             assertScalar(connection,
                     "SELECT max_guests::text FROM room_types WHERE id = " + familyRoomTypeId,
-                    "6");
+                    "7");
             assertScalar(connection, """
                     SELECT included_guests::text
                     FROM room_rate_profiles
                     WHERE room_type_id = %d
                       AND active = true
                       AND effective_to_utc IS NULL
-                    """.formatted(familyRoomTypeId), "4");
+                    """.formatted(familyRoomTypeId), "6");
             assertScalar(connection,
                     "SELECT pricing_version FROM reservations WHERE id = " + reservationId,
                     "LEGACY_V1");
@@ -555,13 +601,13 @@ class FlywayPostgresMigrationIT {
                             + "FROM stay_policy_versions "
                             + "WHERE policy_code = 'DEFAULT_MOTEL_POLICY' "
                             + "AND active = true AND effective_to_utc IS NULL",
-                    "08:00:00");
+                    "05:00:00");
             assertScalar(connection,
                     "SELECT early_morning_overnight_minimum_minutes::text "
                             + "FROM stay_policy_versions "
                             + "WHERE policy_code = 'DEFAULT_MOTEL_POLICY' "
                             + "AND active = true AND effective_to_utc IS NULL",
-                    "120");
+                    "0");
             assertScalar(connection,
                     "SELECT remainder_cycle_starts_at_boundary::text "
                             + "FROM stay_policy_versions "
@@ -580,7 +626,7 @@ class FlywayPostgresMigrationIT {
                     SELECT count(*)::text
                     FROM room_rate_profiles
                     WHERE room_type_id = %d
-                    """.formatted(canonicalRoomTypeId), "3");
+                    """.formatted(canonicalRoomTypeId), "5");
             assertScalar(connection, """
                     SELECT first_block_price::text
                     FROM room_rate_profiles
@@ -593,6 +639,12 @@ class FlywayPostgresMigrationIT {
                     FROM room_rate_profiles
                     WHERE room_type_id = %d
                     """.formatted(customRoomTypeId), "0");
+            assertScalar(connection,
+                    "SELECT active::text FROM room_types WHERE id = " + canonicalRoomTypeId,
+                    "true");
+            assertScalar(connection,
+                    "SELECT active::text FROM room_types WHERE id = " + customRoomTypeId,
+                    "false");
 
             try (PreparedStatement statement = connection.prepareStatement("""
                     SELECT line_guest_count, minimum_committed_room_charge,
@@ -744,6 +796,29 @@ class FlywayPostgresMigrationIT {
                 """))
                 .isInstanceOf(SQLException.class)
                 .hasMessageContaining("create a new version");
+        assertThatThrownBy(() -> executeSql("""
+                UPDATE stay_policy_versions
+                SET overnight_refund_lock_time = TIME '22:30:00'
+                WHERE policy_code = 'DEFAULT_MOTEL_POLICY'
+                  AND active = true
+                  AND effective_to_utc IS NULL
+                """))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("create a new version");
+
+        // A rate profile is immutable and cannot be deleted directly. An unused,
+        // inactive room type can still be removed as one aggregate; its private
+        // pricing history must be removed by the parent FK cascade.
+        executeSql("UPDATE room_types SET active = false WHERE id = " + roomTypeId);
+        executeSql("DELETE FROM room_types WHERE id = " + roomTypeId);
+        try (Connection connection = POSTGRES.createConnection("")) {
+            assertScalar(connection,
+                    "SELECT count(*)::text FROM room_types WHERE id = " + roomTypeId,
+                    "0");
+            assertScalar(connection,
+                    "SELECT count(*)::text FROM room_rate_profiles WHERE id = " + profileId,
+                    "0");
+        }
     }
 
     @Test
@@ -766,27 +841,27 @@ class FlywayPostgresMigrationIT {
             assertActiveRate(
                     connection,
                     "STANDARD",
-                    "2|1|120|70000.00|60|20000.00|170000.00|300000.00|50000.00");
+                    "3|2|120|70000.00|60|20000.00|170000.00|300000.00|50000.00");
             assertActiveRate(
                     connection,
                     "DELUXE",
-                    "3|2|120|100000.00|60|25000.00|220000.00|400000.00|50000.00");
+                    "4|3|120|100000.00|60|25000.00|220000.00|400000.00|50000.00");
             assertActiveRate(
                     connection,
                     "EXECUTIVE",
-                    "3|2|120|120000.00|60|30000.00|270000.00|480000.00|50000.00");
+                    "4|3|120|120000.00|60|30000.00|270000.00|480000.00|50000.00");
             assertActiveRate(
                     connection,
                     "SUITE",
-                    "4|2|120|150000.00|60|35000.00|350000.00|600000.00|50000.00");
+                    "5|4|120|150000.00|60|35000.00|350000.00|600000.00|50000.00");
             assertActiveRate(
                     connection,
                     "FAMILY",
-                    "6|4|120|130000.00|60|30000.00|330000.00|550000.00|50000.00");
+                    "7|6|120|130000.00|60|30000.00|330000.00|550000.00|50000.00");
             assertActiveRate(
                     connection,
                     "PRESIDENTIAL",
-                    "6|4|120|200000.00|60|50000.00|450000.00|850000.00|50000.00");
+                    "7|6|120|200000.00|60|50000.00|450000.00|850000.00|50000.00");
             assertScalar(connection, """
                     SELECT concat_ws('|', grace_minutes,
                             overnight_start_time::text,
@@ -803,7 +878,79 @@ class FlywayPostgresMigrationIT {
                       AND active = true
                       AND effective_to_utc IS NULL
                     """,
-                    "15|20:00:00|08:00:00|120|12:00:00|720|1200|1440|30|t");
+                    "15|20:00:00|05:00:00|0|10:00:00|720|1200|1440|30|t");
+        }
+    }
+
+    @Test
+    void v39VersionsIncludedGuestsWhenHardCapacityWasAlreadyRaised() throws Exception {
+        Flyway v38 = flyway("38");
+        v38.clean();
+        v38.migrate();
+
+        long roomTypeId;
+        long originalProfileId;
+        try (Connection connection = POSTGRES.createConnection("")) {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                    INSERT INTO room_types (code, type_name, max_guests)
+                    VALUES ('STANDARD', 'Standard pre-upgraded capacity', 3)
+                    RETURNING id
+                    """)) {
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    assertThat(resultSet.next()).isTrue();
+                    roomTypeId = resultSet.getLong(1);
+                }
+            }
+
+            try (PreparedStatement statement = connection.prepareStatement("""
+                    INSERT INTO room_rate_profiles (
+                        room_type_id, stay_policy_version_id, profile_version,
+                        included_guests, first_block_minutes, first_block_price,
+                        extra_unit_minutes, extra_unit_price, overnight_price,
+                        daily_price, extra_guest_price, extra_guest_billing_mode,
+                        effective_from_utc, active, created_at_utc
+                    )
+                    SELECT ?, policy.id, 1, 1, 120, 70000, 60, 20000,
+                           170000, 300000, 50000, 'PER_PACKAGE_CYCLE',
+                           CURRENT_TIMESTAMP - INTERVAL '1 day', true,
+                           CURRENT_TIMESTAMP - INTERVAL '1 day'
+                    FROM stay_policy_versions policy
+                    WHERE policy.policy_code = 'DEFAULT_MOTEL_POLICY'
+                      AND policy.active = true
+                      AND policy.effective_to_utc IS NULL
+                    RETURNING id
+                    """)) {
+                statement.setLong(1, roomTypeId);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    assertThat(resultSet.next()).isTrue();
+                    originalProfileId = resultSet.getLong(1);
+                }
+            }
+        }
+
+        flyway().migrate();
+
+        try (Connection connection = POSTGRES.createConnection("")) {
+            assertScalar(connection,
+                    "SELECT max_guests::text FROM room_types WHERE id = " + roomTypeId,
+                    "3");
+            assertScalar(connection, """
+                    SELECT included_guests::text
+                    FROM room_rate_profiles
+                    WHERE room_type_id = %d
+                      AND active = true
+                      AND effective_to_utc IS NULL
+                    """.formatted(roomTypeId), "2");
+            assertScalar(connection, """
+                    SELECT concat_ws('|', included_guests, active,
+                            effective_to_utc IS NOT NULL)
+                    FROM room_rate_profiles
+                    WHERE id = %d
+                    """.formatted(originalProfileId), "1|f|t");
+            assertScalar(connection,
+                    "SELECT count(*)::text FROM room_rate_profiles WHERE room_type_id = "
+                            + roomTypeId,
+                    "2");
         }
     }
 
@@ -891,7 +1038,9 @@ class FlywayPostgresMigrationIT {
                     WHERE room_type.code = 'FINITE_RATE_CHAIN'
                       AND profile.active = true
                       AND policy.active = true
-                      AND policy.early_morning_overnight_minimum_minutes = 120
+                      AND policy.overnight_early_morning_end = TIME '05:00'
+                      AND policy.early_morning_overnight_minimum_minutes = 0
+                      AND policy.overnight_hard_checkout_time = TIME '10:00'
                       AND policy.remainder_cycle_starts_at_boundary = true
                     """, "2");
             assertScalar(connection, """
@@ -913,7 +1062,7 @@ class FlywayPostgresMigrationIT {
                       ON room_type.id = profile.room_type_id
                     WHERE room_type.code = 'FINITE_RATE_CHAIN'
                       AND profile.active = true
-                    """, "3,4");
+                    """, "5,6");
             assertScalar(connection, """
                     SELECT count(*)::text
                     FROM room_rate_profiles profile
@@ -1164,7 +1313,7 @@ class FlywayPostgresMigrationIT {
                     FROM room_rate_profiles profile
                     JOIN room_types room_type ON room_type.id = profile.room_type_id
                     WHERE room_type.code = 'STANDARD'
-                    """, "3");
+                    """, "5");
             assertScalar(connection, """
                     SELECT first_block_price::text
                     FROM room_rate_profiles profile
@@ -1178,7 +1327,7 @@ class FlywayPostgresMigrationIT {
                     FROM room_rate_profiles profile
                     JOIN room_types room_type ON room_type.id = profile.room_type_id
                     WHERE room_type.code = 'DELUXE'
-                    """, "3");
+                    """, "5");
             assertScalar(connection, """
                     SELECT profile_version::text || ':' || first_block_price::text
                     FROM room_rate_profiles profile
@@ -1186,7 +1335,7 @@ class FlywayPostgresMigrationIT {
                     WHERE room_type.code = 'DELUXE'
                       AND profile.active = true
                       AND profile.effective_to_utc IS NULL
-                    """, "9:111000.00");
+                    """, "11:111000.00");
         }
     }
 
@@ -1385,6 +1534,41 @@ class FlywayPostgresMigrationIT {
              ResultSet resultSet = statement.executeQuery()) {
             assertThat(resultSet.next()).isTrue();
             assertThat(resultSet.getString("provider")).isEqualTo("VNPAY");
+        }
+    }
+
+    @Test
+    void upgradePreservesHistoryAndFitsEveryAuditAction() throws Exception {
+        var previous = flyway("47.8");
+        previous.clean();
+        previous.migrate();
+        try (var connection = POSTGRES.createConnection("");
+             var insert = connection.prepareStatement("""
+                     INSERT INTO reservation_audit_logs
+                     (action, action_code, actor_name, actor_role, details, occurred_at_utc)
+                     VALUES (?, ?, 'test', 'SYSTEM', 'same history', CURRENT_TIMESTAMP)
+                     """)) {
+            insert.setString(1, "CANCEL");
+            insert.setString(2, "CANCEL");
+            insert.executeUpdate();
+            var automatic = com.hotel.backend.constant.ReservationAuditAction
+                    .CHECKOUT_RECONCILIATION_RESOLVED_AUTOMATICALLY.name();
+            insert.setString(1, automatic);
+            insert.setString(2, automatic);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("character varying(40)");
+            flyway().migrate();
+            var actions = com.hotel.backend.constant.ReservationAuditAction.values();
+            for (var action : actions) {
+                insert.setString(1, action.name());
+                insert.setString(2, action.name());
+                insert.executeUpdate();
+            }
+            try (var rows = connection.createStatement().executeQuery(
+                    "SELECT count(*) FROM reservation_audit_logs WHERE action = action_code AND details = 'same history'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(actions.length + 1);
+            }
         }
     }
 
@@ -1819,6 +2003,149 @@ class FlywayPostgresMigrationIT {
         }
     }
 
+    @Test
+    void v40PreservesPendingAndSentButQuarantinesLegacyUncertainAttempts() throws Exception {
+        Flyway previous = flyway("39");
+        previous.clean();
+        previous.migrate();
+        try (Connection connection = POSTGRES.createConnection(""); var statement = connection.createStatement()) {
+            statement.execute("""
+                    WITH audit AS (
+                        INSERT INTO reservation_audit_logs (action, action_code, actor_name, actor_role, details, occurred_at_utc)
+                        VALUES ('CANCEL', 'CANCEL', 'test', 'ADMIN', 'email migration', CURRENT_TIMESTAMP) RETURNING id
+                    )
+                    INSERT INTO audit_notification_outbox (audit_log_id, notification_type, recipient_email, status, payload_json)
+                    SELECT audit.id, 'HIGH_RISK_AUDIT', s.status || '@example.test', s.status, '{}'::jsonb
+                    FROM audit CROSS JOIN (VALUES ('PENDING'), ('SENT'), ('FAILED'), ('PROCESSING')) s(status)
+                    """);
+        }
+        flyway().migrate();
+        try (Connection connection = POSTGRES.createConnection(""); var statement = connection.createStatement()) {
+            try (var rows = statement.executeQuery("SELECT recipient_email, status, acceptance_uncertain FROM audit_notification_outbox")) {
+                int count = 0;
+                while (rows.next()) {
+                    String before = rows.getString(1).split("@")[0];
+                    boolean uncertain = before.equals("FAILED") || before.equals("PROCESSING");
+                    assertThat(rows.getString(2)).isEqualTo(uncertain ? "REVIEW_REQUIRED" : before);
+                    assertThat(rows.getBoolean(3)).isEqualTo(uncertain);
+                    count++;
+                }
+                assertThat(count).isEqualTo(4);
+            }
+            assertThatThrownBy(() -> statement.execute("""
+                    INSERT INTO audit_notification_outbox (notification_type, recipient_email, payload_json)
+                    VALUES ('BOOKING_CONFIRMATION', 'guest@example.test', '{}'::jsonb)
+                    """)).isInstanceOf(SQLException.class).hasMessageContaining("chk_email_origin");
+            assertColumn(connection, "audit_notification_outbox", "encrypted_message");
+            assertColumn(connection, "audit_notification_outbox", "provider_message_id");
+        }
+        assertHibernateSchemaValidation();
+    }
+
+    @Test
+    void historicalCancellationUpgradesThroughRecipientHistoryAndRecoveryWithoutFinancialChanges() throws Exception {
+        var old = flyway("40");
+        old.clean();
+        old.migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO customer_profiles(id, full_name, source) VALUES (9071, 'QA upgrade', 'STAFF_CREATED');
+                    INSERT INTO room_types(id,code,type_name,max_guests) VALUES (9071,'QAUP','QA upgrade',2);
+                    INSERT INTO reservations(id, reservation_code, check_in, check_out, status, discount_amount,
+                        late_checkout_fee,tax_amount,total_amount,required_initial_payment,customer_profile_id,cancellation_fee,
+                        refundable_amount,early_checkout_adjustment,checkout_additional_fee,guest_count,cancellation_reason_code)
+                    VALUES (9071,'RES-QA-UP',CURRENT_TIMESTAMP + interval '4 days',CURRENT_TIMESTAMP + interval '5 days',
+                        'CONFIRMED',0,0,0,70000,35000,9071,0,35000,0,0,1,'REFUND_PENDING:STAFF_CANCELLED');
+                    INSERT INTO reservation_room_types(id,reservation_id,room_type_id,quantity,room_price,subtotal,line_guest_count)
+                        VALUES (9071,9071,9071,1,70000,70000,1);
+                    INSERT INTO room_holds(reservation_room_type_id,status,expires_at)
+                        VALUES (9071,'CONVERTED',CURRENT_TIMESTAMP + interval '1 day');
+                    INSERT INTO payment_transactions(id,reservation_id,amount,accepted_amount,received_amount,
+                        currency,provider,status,txn_ref) VALUES ('qa-pay',9071,35000,35000,35000,'VND','SEPAY','SUCCESS','qa-pay-ref');
+                    INSERT INTO payment_refunds(id,reservation_id,payment_transaction_id,provider,channel,status,
+                        amount,requested_amount,request_id,refund_code,source_type,source_key,manual_fallback_opened_at_utc)
+                        VALUES ('qa-ref',9071,'qa-pay','SEPAY','MANUAL_BANK_TRANSFER','REQUESTED',35000,35000,
+                        'QAUPREQ','RFQAUP','ACCEPTED_ALLOCATION','reservation-cancellation:9071:qa-pay',CURRENT_TIMESTAMP);
+                    INSERT INTO refund_recipients(id,reservation_id,payment_refund_id,method,bank_code,bank_name,account_number_ciphertext,
+                        account_number_last4,account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at)
+                        VALUES ('old-recipient',9071,'qa-ref','BANK_ACCOUNT','VCB','QA','encrypted-test','1234',
+                                'encrypted-holder','v1','SUBMITTED','qa',CURRENT_TIMESTAMP);
+                    UPDATE payment_refunds SET recipient_id='old-recipient' WHERE id='qa-ref';
+                    INSERT INTO audit_notification_outbox(reservation_id,notification_type,recipient_email,status,payload_json)
+                        VALUES (9071,'BOOKING_CONFIRMATION','qa@example.test','SENT','{}');
+                    """);
+        }
+        flyway("43").migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO refund_recipients(id,reservation_id,payment_refund_id,method,bank_code,bank_name,account_number_ciphertext,
+                        account_number_last4,account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at)
+                        SELECT 'new-recipient',reservation_id,payment_refund_id,method,bank_code,bank_name,'new-encrypted','5678',
+                               account_holder_ciphertext,encryption_key_version,status,provided_by,provided_at FROM refund_recipients;
+                    UPDATE payment_refunds SET recipient_id='new-recipient' WHERE id='qa-ref';
+                    """);
+        }
+        flyway("44").migrate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select count(*) from reservation_cancellations", "0");
+            assertScalar(c, "select business_key from audit_notification_outbox where reservation_id=9071", "booking:9071");
+        }
+        flyway("45").migrate();
+        flyway("46").migrate();
+        flyway().migrate();
+        flyway().validate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select count(*) from refund_recipients where payment_refund_id='qa-ref'", "2");
+            assertScalar(c, "select count(*) from payment_refunds where reservation_id=9071", "1");
+            assertScalar(c, "select recipient_id from payment_refunds where id='qa-ref'", "new-recipient");
+            assertScalar(c, "select count(*) from payment_refunds where id='qa-ref' and recipient_contact_paused = false", "1");
+            assertScalar(c, "select count(*) from payment_refunds where id='qa-ref' and recipient_correction_requested_at is null and recipient_qr_version is null", "1");
+            assertScalar(c, "select status from room_holds where reservation_room_type_id=9071", "CONVERTED");
+            assertScalar(c, "select accepted_amount from payment_transactions where id='qa-pay'", "35000");
+            assertScalar(c, "select amount from payment_refunds where id='qa-ref' and actual_refund_amount is null and payout_reconciliation_required", "35000");
+            assertScalar(c, "select status from audit_notification_outbox where reservation_id=9071", "SENT");
+        }
+    }
+
+    @Test
+    void v47CashHandoverHoldsOnlyTheMatchingDrawerWithoutGuessingTheOwner() throws Exception {
+        var old = flyway("47");
+        old.clean();
+        old.migrate();
+        try (var c = POSTGRES.createConnection(""); var sql = c.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO users(id,email,email_verified,full_name,status,type,username) VALUES
+                        (9072,'drawer@example.test',true,'QA cashier','ACTIVE','STAFF','qa-drawer');
+                    INSERT INTO cashier_shifts(id,shift_code,business_date,status,opened_by,opened_by_name,
+                        opened_by_role,opened_at_utc,opening_cash_amount) VALUES
+                        (9072,'QA-CS',CURRENT_DATE,'OPEN',9072,'QA cashier','STAFF',now() - interval '1 hour',0);
+                    INSERT INTO customer_profiles(id, full_name, source) VALUES (9072, 'QA drawer', 'STAFF_CREATED');
+                    INSERT INTO reservations(id, reservation_code, check_in, check_out, status, discount_amount,
+                        late_checkout_fee,tax_amount,total_amount,required_initial_payment,customer_profile_id,cancellation_fee,
+                        refundable_amount,early_checkout_adjustment,checkout_additional_fee,guest_count)
+                    VALUES (9072,'RES-QA-CS',now() - interval '1 day',now() + interval '1 day',
+                        'CHECKED_IN',0,0,0,70000,35000,9072,0,35000,0,0,1);
+                    INSERT INTO payment_transactions(id,reservation_id,amount,accepted_amount,received_amount,
+                        currency,provider,status,txn_ref) VALUES ('qa-cs',9072,70000,70000,70000,'VND','CASH','SUCCESS','qa-cs');
+                    INSERT INTO payment_refunds(id,reservation_id,payment_transaction_id,provider,channel,status,
+                        amount,requested_amount,request_id,refund_code,source_type,source_key,payout_started_at,payout_started_by)
+                        VALUES ('qa-active',9072,'qa-cs','CASH','CASH_AT_COUNTER','REQUESTED',35000,35000,
+                        'QA-A','RFQAA','ACCEPTED_ALLOCATION','qa-active',now(),'qa-drawer'),
+                        ('qa-earlier',9072,'qa-cs','CASH','CASH_AT_COUNTER','REQUESTED',35000,35000,
+                        'QA-B','RFQAB','ACCEPTED_ALLOCATION','qa-earlier',now() - interval '2 hours','qa-drawer');
+                    """);
+        }
+        flyway().migrate();
+        flyway().validate();
+        try (var c = POSTGRES.createConnection("")) {
+            assertScalar(c, "select cash_claim_shift_id from payment_refunds where id='qa-active'", "9072");
+            assertScalar(c, "select count(*) from payment_refunds where id='qa-earlier' and cash_claim_shift_id is null", "1");
+            assertScalar(c, "select sum(amount) from payment_refunds where reservation_id=9072 and cash_claim_user_id is null"
+                    + " and actual_refund_amount is null and status='REQUESTED'", "70000");
+            assertScalar(c, "select count(*) from cash_movements where cashier_shift_id=9072", "0");
+        }
+    }
+
     private Flyway flyway() {
         return flyway(null);
     }
@@ -1864,8 +2191,8 @@ class FlywayPostgresMigrationIT {
                                 WorkShiftTemplate.class)
                         .setParameter("code", "SANG")
                         .getSingleResult();
-                assertThat(morningShift.getStartTime()).isEqualTo(LocalTime.of(6, 0));
-                assertThat(morningShift.getEndTime()).isEqualTo(LocalTime.of(14, 0));
+                assertThat(morningShift.getStartTime()).isEqualTo(LocalTime.of(7, 0));
+                assertThat(morningShift.getEndTime()).isEqualTo(LocalTime.of(12, 0));
             } finally {
                 entityManager.close();
             }

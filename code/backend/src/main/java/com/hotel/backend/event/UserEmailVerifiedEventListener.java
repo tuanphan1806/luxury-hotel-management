@@ -14,6 +14,7 @@ public class UserEmailVerifiedEventListener {
 
     private final CustomerProfileClaimService customerProfileClaimService;
 
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void claimCustomerProfile(UserEmailVerifiedEvent event) {
         try {

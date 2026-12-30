@@ -3,6 +3,7 @@ package com.hotel.backend.scheduled;
 import com.hotel.backend.constant.PaymentStatus;
 import com.hotel.backend.entity.PaymentTransaction;
 import com.hotel.backend.repository.PaymentTransactionRepository;
+import com.hotel.backend.util.PaymentUtil;
 import com.hotel.backend.service.PaymentSessionExpiryService;
 import com.hotel.backend.repository.ReservationRepository;
 import com.hotel.backend.service.BusinessMetricService;
@@ -27,11 +28,14 @@ public class PaymentMaintenanceScheduler {
     private final PaymentSessionExpiryService paymentSessionExpiryService;
     private final ReservationRepository reservationRepository;
     private final BusinessMetricService businessMetrics;
+    private final MaintenancePollGate pollGate;
 
     @Scheduled(
             fixedDelayString = "${app.maintenance.payment-interval-ms:300000}",
             initialDelayString = "${app.maintenance.startup-delay-ms:60000}")
     public void expirePrePaymentReservations() {
+        var permit = pollGate.begin(MaintenancePollGate.Task.PRE_PAYMENT);
+        if (permit.isEmpty()) return;
         LocalDateTime now = LocalDateTime.now();
         int minutes = Math.max(1, prePaymentSessionMinutes());
         LocalDateTime cutoff = now.minusMinutes(minutes);
@@ -52,6 +56,8 @@ public class PaymentMaintenanceScheduler {
         }
         if (expired > 0) log.info("Expired {} stale pre-payment reservations", expired);
         businessMetrics.increment("hotel.scheduler.runs", "job", "pre_payment_expiry");
+        pollGate.complete(permit.get(), reservationRepository.existsByStatus(
+                com.hotel.backend.constant.ReservationStatus.PAYMENT_PENDING));
     }
 
     @org.springframework.beans.factory.annotation.Value(
@@ -66,7 +72,9 @@ public class PaymentMaintenanceScheduler {
             fixedDelayString = "${app.maintenance.payment-interval-ms:300000}",
             initialDelayString = "${app.maintenance.startup-delay-ms:60000}")
     public void expirePendingTransactions() {
-        LocalDateTime now = LocalDateTime.now();
+        var permit = pollGate.begin(MaintenancePollGate.Task.PAYMENT);
+        if (permit.isEmpty()) return;
+        LocalDateTime now = PaymentUtil.hotelNow();
         LocalDateTime legacyCutoff = now.minusMinutes(LEGACY_PENDING_TIMEOUT_MINUTES);
         List<String> candidates = paymentTransactionRepository.findExpiredPendingIds(
                 PaymentStatus.PENDING, now, legacyCutoff);
@@ -90,6 +98,7 @@ public class PaymentMaintenanceScheduler {
             log.info("Marked {} stale pending payment transactions as CANCELLED", expired);
         }
         businessMetrics.increment("hotel.scheduler.runs", "job", "payment_expiry");
+        pollGate.complete(permit.get(), paymentTransactionRepository.existsByStatus(PaymentStatus.PENDING));
     }
 
     @Scheduled(cron = "0 0 8 * * *")

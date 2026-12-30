@@ -38,10 +38,11 @@ interface WorkforceMonthCalendarProps {
   onScheduleChanged?: () => Promise<void> | void;
   onEditAssignment?: (assignmentId: number) => Promise<void> | void;
   onCancelAssignment?: (assignmentId: number) => Promise<void> | void;
-  onCreateDailyShift?: (date: string) => void;
+  onCreateDailyShift?: (date: string, usedTemplateIds: number[]) => void;
   onEditDailyShift?: (date: string, slot: WorkShiftCalendarSlot) => void;
   onCancelDailyShift?: (date: string, slot: WorkShiftCalendarSlot) => void;
-  onBulkCreateDailyShifts?: () => void;
+  onRestoreDailyShift?: (date: string, slot: WorkShiftCalendarSlot) => void;
+  onDeleteDailyShift?: (date: string, slot: WorkShiftCalendarSlot) => void;
 }
 
 type SlotKey = { date: string; shiftTemplateId: number };
@@ -139,7 +140,7 @@ const formatCalendarPeriod = (mode: CalendarDisplayMode, month: string, focusDat
 };
 
 const registrationStatusLabel: Record<WorkShiftRegistration["status"], string> = {
-  PENDING: "Chờ ADMIN duyệt",
+  PENDING: "Chờ quản lý duyệt",
   APPROVED: "Đã được duyệt",
   REJECTED: "Đã từ chối",
   CANCELLED: "Đã hủy",
@@ -213,9 +214,9 @@ function assignmentAttendanceLabel(assignment: WorkShiftCalendarAssignment) {
 }
 
 function assignmentPolicyLabel(slot: WorkShiftCalendarSlot) {
-  if (slot.assignmentPolicy === "AUTO_ASSIGN") return "STAFF đăng ký và nhận ca ngay";
-  if (slot.assignmentPolicy === "ADMIN_ONLY") return "Chỉ ADMIN phân công";
-  return "STAFF đăng ký, ADMIN duyệt";
+  if (slot.assignmentPolicy === "AUTO_ASSIGN") return "Lễ tân đăng ký và nhận ca ngay";
+  if (slot.assignmentPolicy === "ADMIN_ONLY") return "Chỉ quản lý phân công";
+  return "Lễ tân đăng ký, quản lý duyệt";
 }
 
 export default function WorkforceMonthCalendar({
@@ -230,7 +231,8 @@ export default function WorkforceMonthCalendar({
   onCreateDailyShift,
   onEditDailyShift,
   onCancelDailyShift,
-  onBulkCreateDailyShifts,
+  onRestoreDailyShift,
+  onDeleteDailyShift,
 }: WorkforceMonthCalendarProps) {
   const [month, setMonth] = useState(currentMonthKey);
   const [focusDate, setFocusDate] = useState(currentDateKey);
@@ -440,7 +442,7 @@ export default function WorkforceMonthCalendar({
         { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) } },
       );
       clearIdempotencyKey(scope);
-      await completeMutation("Đã gửi yêu cầu đăng ký ca cho ADMIN");
+      await completeMutation("Đã gửi yêu cầu đăng ký ca cho quản lý");
     } catch (error) {
       setToast({
         type: "error",
@@ -668,15 +670,6 @@ export default function WorkforceMonthCalendar({
                   ))}
                 </select>
               </label>
-              {isAdmin && onBulkCreateDailyShifts ? (
-                <button
-                  type="button"
-                  onClick={onBulkCreateDailyShifts}
-                  className="min-h-11 cursor-pointer rounded-xl border border-[#D8C398]/60 bg-[#D8C398] px-4 text-xs font-black text-[#0F2A43] transition hover:bg-[#E8D6B0] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-                >
-                  Tạo nhanh
-                </button>
-              ) : null}
               <div className="flex items-center gap-2" aria-label="Điều hướng lịch làm việc">
                 <button
                   type="button"
@@ -867,7 +860,7 @@ export default function WorkforceMonthCalendar({
                             type="button"
                             onClick={(event) => {
                               event.stopPropagation();
-                              onCreateDailyShift(day.date);
+                              onCreateDailyShift(day.date, day.slots.map((slot) => slot.shiftTemplateId));
                             }}
                             className="flex min-h-[62px] w-full cursor-pointer items-center justify-center rounded-lg border border-dashed border-[#0F2A43]/15 bg-white/55 text-[10px] font-black text-[#526372] transition hover:border-[#B8944F] hover:bg-[#FFF9EA] hover:text-[#0F2A43] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
                           >
@@ -1000,13 +993,13 @@ export default function WorkforceMonthCalendar({
                           }) : (
                             <div className="flex min-h-32 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[#0F2A43]/15 bg-[#F8F5EE]/60 px-4 text-center text-xs font-bold text-[#66727C]">
                               <span>{day.slots.length === 0 ? "Ngày này chưa mở ca làm việc" : "Không có ca phù hợp bộ lọc"}</span>
-                              {isAdmin && onCreateDailyShift && !day.past && day.slots.length === 0 ? (
+                              {isAdmin && onCreateDailyShift && !day.past ? (
                                 <button
                                   type="button"
-                                  onClick={() => onCreateDailyShift(day.date)}
+                                  onClick={() => onCreateDailyShift(day.date, day.slots.map((slot) => slot.shiftTemplateId))}
                                   className="min-h-10 cursor-pointer rounded-lg bg-[#0F2A43] px-4 text-xs font-black text-white transition hover:bg-[#173D5F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
                                 >
-                                  + Tạo ca ngày này
+                                  {day.slots.length === 0 ? "+ Tạo ca ngày này" : "+ Thêm ca khác"}
                                 </button>
                               ) : null}
                             </div>
@@ -1076,6 +1069,21 @@ export default function WorkforceMonthCalendar({
                 ))}
               </div>
 
+              {isAdmin && onCreateDailyShift && !selectedDay.past && selectedDay.slots.length > 0 ? (
+                <div className="mt-3 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => onCreateDailyShift(
+                      selectedDay.date,
+                      selectedDay.slots.map((slot) => slot.shiftTemplateId),
+                    )}
+                    className="min-h-10 cursor-pointer rounded-lg border border-[#B8944F] bg-[#FFF9EA] px-4 text-xs font-black text-[#0F2A43] transition hover:bg-[#F4E7C6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
+                  >
+                    {selectedDay.slots.length === 0 ? "+ Tạo ca ngày này" : "+ Thêm ca khác"}
+                  </button>
+                </div>
+              ) : null}
+
               <div className="mt-4 grid gap-3 lg:grid-cols-3">
               {selectedDay.slots.length === 0 && isAdmin && onCreateDailyShift && !selectedDay.past ? (
                 <div className="flex min-h-48 flex-col items-center justify-center rounded-2xl border border-dashed border-[#0F2A43]/15 bg-white px-5 text-center lg:col-span-3">
@@ -1083,7 +1091,7 @@ export default function WorkforceMonthCalendar({
                   <p className="mt-1 text-xs leading-5 text-[#66727C]">Tạo một ca riêng hoặc dùng Tạo nhanh để lập lịch nhiều ngày.</p>
                   <button
                     type="button"
-                    onClick={() => onCreateDailyShift(selectedDay.date)}
+                    onClick={() => onCreateDailyShift(selectedDay.date, [])}
                     className="mt-4 min-h-11 cursor-pointer rounded-xl bg-[#0F2A43] px-5 text-xs font-black text-white transition hover:bg-[#173D5F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]"
                   >
                     + Tạo ca ngày này
@@ -1250,7 +1258,7 @@ export default function WorkforceMonthCalendar({
                 <div className="mt-5 grid gap-5 lg:grid-cols-2">
                   <section className="rounded-xl border border-[#0F2A43]/10 p-4">
                     <h3 className="text-sm font-bold text-[#0F2A43]">Nhân viên đã nhận ca</h3>
-                    <p className="mt-1 text-xs text-[#66727C]">Chỉ ADMIN được xem danh sách này.</p>
+                    <p className="mt-1 text-xs text-[#66727C]">Chỉ quản lý được xem danh sách này.</p>
                     <div className="mt-3 space-y-2">
                       {selected.slot.assignments.length ? selected.slot.assignments.map((assignment) => {
                         const editable = assignment.status === "SCHEDULED"
@@ -1319,6 +1327,29 @@ export default function WorkforceMonthCalendar({
                           className="min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-[10px] font-black text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           Hủy ca
+                        </button>
+                      ) : null}
+                      {onRestoreDailyShift && selected.slot.dailyShiftStatus === "CANCELLED" ? (
+                        <button
+                          type="button"
+                          disabled={submitting || selected.slot.started}
+                          onClick={() => onRestoreDailyShift(selected.day.date, selected.slot)}
+                          className="min-h-10 rounded-lg border border-emerald-200 bg-white px-3 text-[10px] font-black text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Khôi phục ca
+                        </button>
+                      ) : null}
+                      {onDeleteDailyShift
+                      && !selected.slot.started
+                      && selected.slot.assignments.length === 0
+                      && selected.slot.requests.length === 0 ? (
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => onDeleteDailyShift(selected.day.date, selected.slot)}
+                          className="min-h-10 rounded-lg border border-slate-200 bg-white px-3 text-[10px] font-black text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Xóa ca trống
                         </button>
                       ) : null}
                     </div>
@@ -1463,7 +1494,7 @@ export default function WorkforceMonthCalendar({
                   ) : selected.slot.currentUserRequest?.status === "PENDING" ? (
                     <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
                       <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-amber-700">Yêu cầu của bạn</p>
-                      <h3 className="mt-1 text-lg font-bold text-amber-900">Đang chờ ADMIN duyệt</h3>
+                      <h3 className="mt-1 text-lg font-bold text-amber-900">Đang chờ quản lý duyệt</h3>
                       {selected.slot.currentUserRequest.staffNote && <p className="mt-2 text-xs leading-5 text-amber-800">{selected.slot.currentUserRequest.staffNote}</p>}
                       <button
                         type="button"
@@ -1483,7 +1514,7 @@ export default function WorkforceMonthCalendar({
                         </div>
                       )}
                       <label>
-                        <span className={labelClass}>Ghi chú cho ADMIN</span>
+                        <span className={labelClass}>Ghi chú cho quản lý</span>
                         <textarea
                           data-modal-autofocus
                           value={staffNote}

@@ -15,6 +15,7 @@ public enum ErrorCode {
 
     // ── Reservation ──────────────────────────────────────────
     RESERVATION_NOT_FOUND(5001, "Không tìm thấy đặt phòng", HttpStatus.NOT_FOUND),
+    RESERVATION_CORRECTION_CONFLICT(5024, "Không thể sửa thao tác đặt phòng này", HttpStatus.CONFLICT),
     RESERVATION_CODE_DUPLICATE(5002, "Mã đặt phòng đã tồn tại", HttpStatus.CONFLICT),
     RESERVATION_INVALID_DATE(5003, "Thời gian check-out phải sau thời gian check-in", HttpStatus.BAD_REQUEST),
     RESERVATION_CHECKIN_PAST(5004, "Thời gian check-in phải sau thời điểm hiện tại", HttpStatus.BAD_REQUEST),
@@ -26,6 +27,12 @@ public enum ErrorCode {
     ROOM_TYPE_NOT_FOUND(5010, "Không tìm thấy loại phòng", HttpStatus.NOT_FOUND),
     ROOM_NOT_AVAILABLE(5011, "Loại phòng không đủ số lượng trong khoảng ngày yêu cầu", HttpStatus.CONFLICT),
     ROOM_QUANTITY_INVALID(5012, "Số lượng phòng phải lớn hơn 0", HttpStatus.BAD_REQUEST),
+    ROOM_TYPE_INACTIVE(5014, "Loại phòng đã ngừng hoạt động", HttpStatus.CONFLICT),
+    ROOM_TYPE_CANNOT_DELETE(5015, "Không thể xóa loại phòng đã có dữ liệu vận hành hoặc tài chính", HttpStatus.CONFLICT),
+    ROOM_TYPE_CANNOT_ACTIVATE(5016, "Không thể kích hoạt loại phòng khi chưa có đúng một bảng giá hiệu lực", HttpStatus.CONFLICT),
+    FACILITY_CANNOT_DELETE(5017, "Không thể xóa tiện nghi đang được hạng phòng sử dụng", HttpStatus.CONFLICT),
+    ROOM_CANNOT_DELETE(5018, "Không thể xóa phòng đã có lịch sử vận hành", HttpStatus.CONFLICT),
+    ROOM_TYPE_CAPACITY_CONFLICT(5019, "Sức chứa mới ảnh hưởng đơn đặt phòng đang hoạt động", HttpStatus.CONFLICT),
 
     // ── RoomHold ─────────────────────────────────────────────
     ROOM_HOLD_NOT_FOUND(5020, "Không tìm thấy giữ chỗ", HttpStatus.NOT_FOUND),
@@ -71,6 +78,9 @@ public enum ErrorCode {
     PRICING_QUOTE_MISMATCH(5084, "Báo giá không khớp với thông tin đặt phòng", HttpStatus.CONFLICT),
 
     // ── Cashier shifts / cash ledger ─────────────────────────
+    FINAL_QR_EXPIRED(5085, "Mã QR đã hết hạn hoặc đã hủy. Hãy tải lại đơn trước khi tạo mã mới.", HttpStatus.CONFLICT),
+    DESK_OPERATOR_CHANGED(5086, "Tài khoản đã đổi. Hãy tải lại trang và kiểm tra lịch sử trước khi tiếp tục.", HttpStatus.CONFLICT),
+    CASHIER_SHIFT_CHANGED(5087, "Ca thu ngân đã thay đổi. Hãy kiểm tra lại ca và số tiền trước khi xác nhận.", HttpStatus.CONFLICT),
     CASHIER_SHIFT_REQUIRED(5090, "Cần mở ca thu ngân trước khi thao tác tiền mặt", HttpStatus.CONFLICT),
     CASHIER_SHIFT_ALREADY_OPEN(5091, "Bạn đang có một ca thu ngân chưa đóng", HttpStatus.CONFLICT),
     CASHIER_SHIFT_NOT_FOUND(5092, "Không tìm thấy ca thu ngân", HttpStatus.NOT_FOUND),
@@ -104,6 +114,8 @@ public enum ErrorCode {
     WORK_DAILY_SHIFT_CANNOT_CANCEL(5118, "Không thể hủy ca đã bắt đầu hoặc đã có nhân viên check-in", HttpStatus.CONFLICT),
     WORK_DAILY_SHIFT_NOT_OPEN(5119, "Ca làm việc không còn mở", HttpStatus.CONFLICT),
     WORK_DAILY_SHIFT_CANNOT_MODIFY(5120, "Chỉ có thể chỉnh sửa ca đang mở và chưa phát sinh dữ liệu không tương thích", HttpStatus.CONFLICT),
+    WORK_DAILY_SHIFT_CANNOT_RESTORE(5121, "Chỉ có thể khôi phục ca đã hủy và chưa bắt đầu", HttpStatus.CONFLICT),
+    WORK_DAILY_SHIFT_CANNOT_DELETE(5122, "Chỉ có thể xóa ca tương lai chưa phát sinh phân công, đăng ký hoặc chấm công", HttpStatus.CONFLICT),
 
 
     ;

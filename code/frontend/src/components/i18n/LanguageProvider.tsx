@@ -1,5 +1,6 @@
 "use client";
 
+import { browserLocal } from '@/lib/browser-storage';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { NextIntlClientProvider, useTranslations } from "next-intl";
 import type { AbstractIntlMessages } from "next-intl";
@@ -89,7 +90,7 @@ export function LanguageProvider({
     void messageLoaders[nextLocale]().then((module) => {
       if (requestId !== localeRequestId.current) return;
       document.cookie = `${localeCookieName}=${nextLocale}; Path=/; Max-Age=31536000; SameSite=Lax`;
-      localStorage.setItem(localeCookieName, nextLocale);
+      browserLocal.setItem(localeCookieName, nextLocale);
       document.documentElement.lang = nextLocale;
       setActiveMessages(module.default);
       setActiveLocale(nextLocale);
@@ -98,7 +99,7 @@ export function LanguageProvider({
 
   useEffect(() => {
     document.documentElement.lang = locale;
-    const storedLocale = localStorage.getItem(localeCookieName);
+    const storedLocale = browserLocal.getItem(localeCookieName);
     const cookieLocale = document.cookie
       .split("; ")
       .find((item) => item.startsWith(`${localeCookieName}=`))
@@ -128,6 +129,6 @@ export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
   const translate = useTranslations("language");
   const { locale, setLocale } = useLanguage();
   return <div className="inline-flex rounded-lg border border-current/20 bg-current/5 p-0.5" aria-label={translate("select")}>
-    {(["vi", "en"] as const).map((item) => <button key={item} type="button" onClick={() => setLocale(item)} aria-label={item === "vi" ? translate("switchToVietnamese") : translate("switchToEnglish")} aria-pressed={locale === item} className={`rounded-md px-2 py-1 text-[10px] font-bold uppercase tracking-wider transition ${locale === item ? "bg-[#B8944F] text-[#0F2A43]" : "text-current opacity-60 hover:opacity-100"}`}>{compact ? item : item === "vi" ? "VI" : "EN"}</button>)}
+    {(["vi", "en"] as const).map((item) => <button key={item} type="button" onClick={() => setLocale(item)} aria-label={item === "vi" ? translate("switchToVietnamese") : translate("switchToEnglish")} aria-pressed={locale === item} className={`rounded-md px-2 py-1 text-[10px] font-bold uppercase tracking-wider transition ${locale === item ? "bg-[#B8944F] text-[#0F2A43]" : "text-current opacity-85 hover:opacity-100"}`}>{compact ? item : item === "vi" ? "VI" : "EN"}</button>)}
   </div>;
 }

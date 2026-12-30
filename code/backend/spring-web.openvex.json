@@ -1,0 +1,61 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/tuanphan1806/luxury-hotel-management/blob/main/code/backend/spring-web.openvex.json",
+  "author": "https://github.com/tuanphan1806/luxury-hotel-management",
+  "timestamp": "2026-12-26T04:01:30Z",
+  "version": 3,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-2026-47889" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-web@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only for this backend. The affected WebFlux Jetty 12 Core response adapter is not used. The application serves cookies through Spring MVC on embedded Tomcat. SpringWebExposureIntegrationTest requires a running servlet Tomcat, no Jetty server class or reactive DispatcherHandler, and SameSite on the actual HTTP refresh-cookie response. Reassess on any server stack change. Vendor conditions: https://spring.io/security/cve-2026-47889/. This is not a library patch."
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-47884" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-webmvc@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only for this backend: no XsltView, XsltViewResolver or implicit view-rendering application controllers exist. Application mappings are RestController response-body endpoints. SpringWebExposureIntegrationTest guards these conditions before this VEX is applied. Vendor conditions: https://spring.io/security/cve-2026-47884/. This does not claim the dependency is patched."
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-47890" },
+      "products": [
+        { "@id": "pkg:maven/org.springframework/spring-webmvc@6.2.19" },
+        { "@id": "pkg:maven/org.springframework/spring-webflux@6.2.19" }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only for this backend: the application does not render view fragments or stream them over SSE. Its chatbot returns ordinary JSON. SpringWebExposureIntegrationTest guards application mappings and response types. Vendor conditions: https://spring.io/security/cve-2026-47890/. This does not claim the dependency is patched."
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-47892" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-webflux@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Only for this backend: WebFlux supplies WebClient for outbound requests; no WebFlux or MVC functional RouterFunction server beans are installed. SpringWebExposureIntegrationTest checks both types. The vendor requires functional WebFlux server endpoints: https://spring.io/security/cve-2026-47892/. This does not claim the dependency is patched."
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-59282" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-beans@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Specific to this backend. SpringWebExposureIntegrationTest checks the first effective MVC argument resolver for every application handler, including implicit model attributes. None binds client property paths to a model attribute. Source review found no direct Spring property-path binding or self-populating lists. Reassess if adding those binders or collections. The library is unchanged. https://spring.io/security/cve-2026-59282/"
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-47893" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-webflux@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Specific to this backend. The chatbot uses outbound WebClient. SpringWebExposureIntegrationTest verifies a servlet Tomcat application without a reactive DispatcherHandler, WebSocketService or WebFlux WebSocketHandler. No WebFlux WebSocket handshake is served. Reassess before enabling such a server. The library is unchanged. https://spring.io/security/cve-2026-47893/"
+    },
+    {
+      "vulnerability": { "name": "CVE-2026-59313" },
+      "products": [{ "@id": "pkg:maven/org.springframework/spring-webmvc@6.2.19" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Specific to this backend. SpringWebExposureIntegrationTest checks for MVC RouterFunction beans, routers supplied directly to RouterFunctionMapping and application SSE endpoints. No functional MVC routes serve ServerResponse.sse(). Reassess before introducing functional routes or event streams. The library is unchanged. https://spring.io/security/cve-2026-59313/"
+    }
+  ]
+}

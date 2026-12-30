@@ -5,9 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.service.EmailService;
+import com.hotel.backend.service.JwtService;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
@@ -15,6 +20,8 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.Base64;
+import java.util.Date;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -31,6 +38,8 @@ class AuthenticationFlowIntegrationTest {
     @Autowired MockMvc mockMvc;
     @Autowired ObjectMapper objectMapper;
     @Autowired UserRepository userRepository;
+    @Autowired JwtService jwtService;
+    @Value("${jwt.refreshKey}") String refreshKey;
 
     @MockitoBean
     EmailService emailService;
@@ -160,6 +169,37 @@ class AuthenticationFlowIntegrationTest {
         mockMvc.perform(post("/auth/refresh-token").cookie(rotatedRefreshCookie))
                 .andExpect(status().isUnauthorized())
                 .andExpect(cookie().maxAge("refreshToken", 0));
+    }
+
+    @Test
+    void expiredRefreshCookieRequiresANewLoginAndClearsTheCookie() throws Exception {
+        RegisteredAccount account = registerPendingAccount();
+        var user = userRepository.findByUsernameIgnoreCase(account.username()).orElseThrow();
+        user.setStatus(UserStatus.ACTIVE);
+        user.setEmailVerified(true);
+        userRepository.saveAndFlush(user);
+
+        var login = mockMvc.perform(post("/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loginBody(account.email(), account.password())))
+                .andExpect(status().isOk())
+                .andReturn();
+        Cookie refresh = login.getResponse().getCookie("refreshToken");
+        assertThat(refresh).isNotNull();
+        // Keep the real session id and sign a past validity period with the isolated test key.
+        var original = SignedJWT.parse(refresh.getValue());
+        var past = new JWTClaimsSet.Builder(original.getJWTClaimsSet())
+                .issueTime(new Date(System.currentTimeMillis() - 120_000))
+                .expirationTime(new Date(System.currentTimeMillis() - 60_000)).build();
+        var expired = new SignedJWT(original.getHeader(), past);
+        expired.sign(new MACSigner(Base64.getDecoder().decode(refreshKey)));
+        refresh.setValue(expired.serialize());
+        mockMvc.perform(post("/auth/refresh-token").cookie(refresh))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.message").value("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại"))
+                .andExpect(cookie().maxAge("refreshToken", 0))
+                .andExpect(jsonPath("$.accessToken").doesNotExist())
+                .andExpect(jsonPath("$.refreshToken").doesNotExist());
     }
 
     @Test

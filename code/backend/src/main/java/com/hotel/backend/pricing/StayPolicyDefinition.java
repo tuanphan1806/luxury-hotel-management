@@ -8,14 +8,15 @@ import java.util.Objects;
 /**
  * Immutable operational policy used by pricing V2.
  *
- * <p>Turnover is carried here for the inventory caller, but is never added to a
- * chargeable duration by the pricing engine.</p>
+ * <p>Historical policies include a turnover buffer. Housekeeping status
+ * determines when the physical room can be handed over.</p>
  */
 public record StayPolicyDefinition(
         int graceMinutes,
         LocalTime overnightStartTime,
         LocalTime overnightEarlyMorningEnd,
         int earlyMorningOvernightMinimumMinutes,
+        LocalTime overnightRefundLockTime,
         LocalTime overnightHardCheckoutTime,
         int overnightMaximumMinutes,
         int dailyThresholdMinutes,
@@ -38,6 +39,9 @@ public record StayPolicyDefinition(
             throw new IllegalArgumentException(
                     "earlyMorningOvernightMinimumMinutes must be between 0 and dailyDurationMinutes");
         }
+        overnightRefundLockTime =
+                Objects.requireNonNull(
+                        overnightRefundLockTime, "overnightRefundLockTime");
         overnightHardCheckoutTime =
                 Objects.requireNonNull(
                         overnightHardCheckoutTime, "overnightHardCheckoutTime");

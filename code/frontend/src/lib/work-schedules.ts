@@ -192,6 +192,7 @@ export interface WorkDailyShiftBulkPreviewItem {
   startTime: string;
   endTime: string;
   action: "CREATE" | "SKIP_EXISTING";
+  existingStatus?: WorkDailyShiftStatus | null;
   reason?: string | null;
 }
 
@@ -210,6 +211,12 @@ export interface WorkDailyShiftBulkCreateResult {
 }
 
 export type WorkShiftPeriod = "MORNING" | "AFTERNOON" | "NIGHT";
+
+export const WORK_SHIFT_PERIOD_COLORS: Record<WorkShiftPeriod, string> = {
+  MORNING: "#B8944F",
+  AFTERNOON: "#2F7D78",
+  NIGHT: "#4E5D8C",
+};
 
 export type WorkShiftCalendarStatusTone =
   | "active"
@@ -239,6 +246,16 @@ export function unwrapWorkScheduleApiData<T>(response: unknown): T {
       : null) as T;
   }
   return payload as T;
+}
+
+export function confirmsWorkShiftClose(
+  target: WorkSchedule,
+  result: WorkSchedule | null,
+): result is WorkSchedule {
+  return result?.id === target.id
+    && result.sessionId === target.sessionId
+    && result.cashierShiftId === target.cashierShiftId
+    && (result.sessionStatus === "CLOSED" || result.sessionStatus === "AUTO_CLOSED");
 }
 
 export function workScheduleDisplayStatus(schedule: WorkSchedule) {
@@ -310,9 +327,26 @@ export function workShiftPeriod(
   if (/\b(TOI|DEM|NIGHT)\b/.test(searchable) || slot.crossesMidnight) return "NIGHT";
 
   const startHour = Number(slot.startTime.slice(0, 2));
-  if (startHour < 12) return "MORNING";
-  if (startHour < 18) return "AFTERNOON";
+  if (startHour >= 5 && startHour < 13) return "MORNING";
+  if (startHour >= 13 && startHour < 18) return "AFTERNOON";
   return "NIGHT";
+}
+
+export function workShiftPeriodFromStartTime(startTime: string): WorkShiftPeriod {
+  const startHour = Number(startTime.slice(0, 2));
+  if (startHour >= 5 && startHour < 13) return "MORNING";
+  if (startHour >= 13 && startHour < 18) return "AFTERNOON";
+  return "NIGHT";
+}
+
+export function workShiftColorForStartTime(startTime: string) {
+  return WORK_SHIFT_PERIOD_COLORS[workShiftPeriodFromStartTime(startTime)];
+}
+
+export function workShiftSortOrderForStartTime(startTime: string) {
+  return { MORNING: 10, AFTERNOON: 20, NIGHT: 30 }[
+    workShiftPeriodFromStartTime(startTime)
+  ];
 }
 
 export function compactWorkShiftLabel(period: WorkShiftPeriod) {
@@ -364,9 +398,92 @@ export function staffCalendarSlotLabel(slot: WorkShiftCalendarSlot, past = false
   if (slot.currentUserRequest?.status === "REJECTED") return "Đã từ chối";
   if (slot.dailyShiftStatus === "COMPLETED") return "Đã hoàn tất";
   if (slot.ended && slot.dailyShiftStatus === "OPEN") return "Chờ kết ca";
-  if (past || slot.registrationOpen === false) return "Đã qua";
+  if (past) return "Đã qua";
+  if (slot.registrationOpen === false) return "Không mở đăng ký";
   if (slot.availableSlots > 0) return `Còn ${slot.availableSlots} chỗ`;
   return "Đã đủ nhân sự";
+}
+
+/** Returns the ISO week control value (YYYY-Www) for a timezone-free work date. */
+export function isoWeekValueForWorkDate(value: string) {
+  const [year, month, day] = value.split("-").map(Number);
+  const thursday = new Date(Date.UTC(year, month - 1, day));
+  const mondayFirstDay = (thursday.getUTCDay() + 6) % 7;
+  thursday.setUTCDate(thursday.getUTCDate() - mondayFirstDay + 3);
+
+  const isoYear = thursday.getUTCFullYear();
+  const firstThursday = new Date(Date.UTC(isoYear, 0, 4));
+  const firstMondayDay = (firstThursday.getUTCDay() + 6) % 7;
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - firstMondayDay + 3);
+  const week = 1 + Math.round(
+    (thursday.getTime() - firstThursday.getTime()) / (7 * 24 * 60 * 60 * 1000),
+  );
+
+  return `${isoYear}-W${String(week).padStart(2, "0")}`;
+}
+
+/** Expands an ISO week value into the complete Monday-to-Sunday work-date range. */
+export function workDateRangeForIsoWeek(value: string) {
+  const match = /^(\d{4})-W(\d{2})$/.exec(value);
+  if (!match) return null;
+  const isoYear = Number(match[1]);
+  const week = Number(match[2]);
+  if (week < 1 || week > 53) return null;
+
+  const januaryFourth = new Date(Date.UTC(isoYear, 0, 4));
+  const mondayOffset = (januaryFourth.getUTCDay() + 6) % 7;
+  const weekOneMonday = new Date(Date.UTC(isoYear, 0, 4 - mondayOffset));
+  weekOneMonday.setUTCDate(weekOneMonday.getUTCDate() + (week - 1) * 7);
+  const from = weekOneMonday.toISOString().slice(0, 10);
+  return { from, to: shiftWorkDate(from, 6) };
+}
+
+/** Expands a month control value (YYYY-MM) into its complete calendar range. */
+export function workDateRangeForMonth(value: string) {
+  const match = /^(\d{4})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  return {
+    from: `${match[1]}-${match[2]}-01`,
+    to: new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10),
+  };
+}
+
+/** Lists the visible week segments inside a month, clamped to that month. */
+export function workWeekRangesForMonth(value: string) {
+  const monthRange = workDateRangeForMonth(value);
+  if (!monthRange) return [];
+
+  const firstWeek = workDateRangeForIsoWeek(
+    isoWeekValueForWorkDate(monthRange.from),
+  );
+  if (!firstWeek) return [];
+
+  const ranges: Array<{
+    value: string;
+    position: number;
+    from: string;
+    to: string;
+  }> = [];
+  let cursor = firstWeek.from;
+  let position = 1;
+  while (cursor <= monthRange.to) {
+    const week = workDateRangeForIsoWeek(isoWeekValueForWorkDate(cursor));
+    if (!week) break;
+    const from = week.from < monthRange.from ? monthRange.from : week.from;
+    const to = week.to > monthRange.to ? monthRange.to : week.to;
+    ranges.push({
+      value: `${value}-${position}`,
+      position,
+      from,
+      to,
+    });
+    cursor = shiftWorkDate(week.from, 7);
+    position += 1;
+  }
+  return ranges;
 }
 
 /**
@@ -436,8 +553,17 @@ export function workShiftCalendarStatus(
     if (slot.ended && slot.dailyShiftStatus === "OPEN") {
       return { label: "Đang chờ kết ca", compactLabel: "Chờ kết ca", tone: "warning" };
     }
-    if (past || slot.registrationOpen === false) {
+    if (past) {
       return { label: "Đã qua", compactLabel: "Đã qua", tone: "muted" };
+    }
+    if (slot.registrationOpen === false) {
+      return {
+        label: slot.assignmentPolicy === "ADMIN_ONLY"
+          ? "Chỉ ADMIN phân công"
+          : "Không mở đăng ký",
+        compactLabel: "Đóng đăng ký",
+        tone: "muted",
+      };
     }
     if (slot.availableSlots > 0) {
       return {

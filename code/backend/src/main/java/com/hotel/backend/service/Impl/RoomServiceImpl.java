@@ -99,6 +99,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(room, ReservationAuditAction.ROOM_UPDATED,
                 "Cập nhật thông tin phòng", oldValue, RoomViewMapper.auditSnapshot(room), null);
         log.info("Update room successfully roomId={}", id);
+        roomRepository.flush();
         return RoomResponse.from(room);
     }
 
@@ -181,24 +182,37 @@ public class RoomServiceImpl implements RoomService {
     @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
         log.info("Deleting roomId={}", id);
-        Room room = getRoomById(id);
+        Room room = getRoomByIdForUpdate(id);
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
         ensureRoomHasNoActiveStay(room, "Không thể xóa phòng đang có khách lưu trú");
         if (reservationRoomRepository.existsByRoomId(room.getId())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST,
-                    "Không thể xóa phòng đã có lịch sử reservation; hãy chuyển sang bảo trì nếu ngừng sử dụng");
+            throw new AppException(ErrorCode.ROOM_CANNOT_DELETE,
+                    "Không thể xóa phòng đã có lịch sử đặt phòng; hãy giữ phòng để đối chiếu vận hành");
+        }
+        if (!room.getMaintenanceHistory().isEmpty()) {
+            throw new AppException(ErrorCode.ROOM_CANNOT_DELETE,
+                    "Không thể xóa phòng đã có lịch sử bảo trì; hãy ngừng bán phòng thay vì xóa dữ liệu");
         }
         roomRepository.delete(room);
+        roomRepository.flush();
         auditRoom(room, ReservationAuditAction.ROOM_DELETED,
                 "Xóa phòng", oldValue, null, null);
         log.info("Delete room successfully roomId={}", id);
     }
 
+    private void checkVersion(Room room, Long expectedVersion) {
+        if (expectedVersion != null && !expectedVersion.equals(room.getVersion())) {
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                    "Thông tin phòng đã thay đổi. Hãy kiểm tra lại trước khi tiếp tục.");
+        }
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public RoomResponse updateStatus(Long id, RoomStatus status) {
+    public RoomResponse updateStatus(Long id, RoomStatus status, Long expectedVersion) {
         log.info("Updating status roomId={}, status={}", id, status);
         Room room = getRoomByIdForUpdate(id);
+        checkVersion(room, expectedVersion);
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
         ensureRoomHasNoActiveStay(room, "Phòng đang có khách; chỉ được chuyển phòng hoặc checkout");
         if (status == RoomStatus.CHECKED_IN || status == RoomStatus.BOOKED) {
@@ -219,14 +233,16 @@ public class RoomServiceImpl implements RoomService {
                 "Cập nhật trạng thái phòng", oldValue, RoomViewMapper.auditSnapshot(room),
                 Map.of("operation", "STATUS_CHANGE"));
         log.info("Update status successfully roomId={}", id);
+        roomRepository.flush();
         return RoomResponse.from(room);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus) {
+    public RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus, Long expectedVersion) {
         log.info("Updating cleaning status roomId={}, cleaningStatus={}", id, cleaningStatus);
-        Room room = getRoomById(id);
+        Room room = getRoomByIdForUpdate(id);
+        checkVersion(room, expectedVersion);
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
         room.setCleaningStatus(cleaningStatus);
         roomRepository.save(room);
@@ -234,20 +250,28 @@ public class RoomServiceImpl implements RoomService {
                 "Cập nhật trạng thái dọn phòng", oldValue, RoomViewMapper.auditSnapshot(room),
                 Map.of("operation", "CLEANING_STATUS_CHANGE"));
         log.info("Update cleaning status successfully roomId={}", id);
+        roomRepository.flush();
         return RoomResponse.from(room);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId) {
+    public RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId, Long expectedVersion, Long targetVersion) {
         if (sourceRoomId.equals(targetRoomId)) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Phòng chuyển đến phải khác phòng hiện tại");
         }
 
+        // Serialize room moves with QR creation and capture before locking the rooms.
+        Long reservationId = reservationRoomRepository.findActiveReservationIdByRoomId(sourceRoomId)
+                .orElseThrow(() -> new AppException(ErrorCode.INVALID_REQUEST, "Phòng nguồn không còn khách đang ở."));
+        reservationRepository.findByIdForUpdate(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
         Room firstLocked = getRoomByIdForUpdate(Math.min(sourceRoomId, targetRoomId));
         Room secondLocked = getRoomByIdForUpdate(Math.max(sourceRoomId, targetRoomId));
         Room sourceRoom = firstLocked.getId().equals(sourceRoomId) ? firstLocked : secondLocked;
         Room targetRoom = firstLocked.getId().equals(targetRoomId) ? firstLocked : secondLocked;
+        checkVersion(sourceRoom, expectedVersion);
+        checkVersion(targetRoom, targetVersion);
         Map<String, Object> sourceBefore = RoomViewMapper.auditSnapshot(sourceRoom);
         Map<String, Object> targetBefore = RoomViewMapper.auditSnapshot(targetRoom);
         ReservationRoom activeStay = reservationRoomRepository
@@ -255,17 +279,20 @@ public class RoomServiceImpl implements RoomService {
                 .orElseThrow(() -> new AppException(ErrorCode.INVALID_REQUEST,
                         "Không tìm thấy lượt lưu trú đang hoạt động tại phòng nguồn"));
 
+        if (!reservationId.equals(activeStay.getReservationRoomType().getReservation().getId())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Lượt lưu trú đã thay đổi. Hãy tải lại danh sách phòng.");
+        }
         if (sourceRoom.getStatus() != RoomStatus.CHECKED_IN) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Phòng nguồn không ở trạng thái đang có khách");
         }
-        if (targetRoom.getStatus() != RoomStatus.AVAILABLE
-                || targetRoom.getCleaningStatus() != CleaningStatus.CLEAN) {
+        if (!targetRoom.canReceiveGuest()) {
             throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Phòng chuyển đến phải đang sẵn sàng và đã dọn sạch");
         }
         if (!sourceRoom.getRoomType().getId().equals(targetRoom.getRoomType().getId())) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Chỉ được chuyển sang phòng cùng loại");
         }
-        if (reservationRoomRepository.existsByRoomIdAndStatus(targetRoomId, AssignStatus.CHECKED_IN)) {
+        if (reservationRoomRepository.existsByRoomIdAndStatusIn(targetRoomId,
+                List.of(AssignStatus.ASSIGNED, AssignStatus.CHECKED_IN))) {
             throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Phòng chuyển đến đã có lượt lưu trú khác");
         }
 
@@ -292,6 +319,7 @@ public class RoomServiceImpl implements RoomService {
 
         log.info("Transferred active stay reservationRoomId={} from roomId={} to roomId={}",
                 activeStay.getId(), sourceRoomId, targetRoomId);
+        roomRepository.flush();
         return RoomResponse.from(targetRoom);
     }
 
@@ -325,6 +353,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Bắt đầu bảo trì phòng", oldValue, RoomViewMapper.auditSnapshot(saved),
                 Map.of("operation", "START_MAINTENANCE", "reason", request.getReason().trim()));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 
@@ -340,6 +369,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Cập nhật tiến độ bảo trì", null, null,
                 Map.of("operation", "MAINTENANCE_LOG_ADDED", "note", note.trim()));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 
@@ -361,6 +391,7 @@ public class RoomServiceImpl implements RoomService {
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Hoàn tất bảo trì phòng", oldValue, RoomViewMapper.auditSnapshot(saved),
                 Map.of("operation", "COMPLETE_MAINTENANCE"));
+        roomRepository.flush();
         return RoomResponse.from(saved);
     }
 

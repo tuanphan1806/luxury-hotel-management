@@ -5,7 +5,6 @@ import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.entity.Room;
 import lombok.*;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.LocalDate;
 import java.util.List;
@@ -16,6 +15,7 @@ import java.util.List;
 public class RoomResponse {
 
     private Long id;
+    private Long version;
     private String roomName;
     private Integer floor;
     private RoomStatus status;
@@ -29,7 +29,6 @@ public class RoomResponse {
     private String roomTypeName;
     private String roomTypeNameEn;
     private Integer maxGuestsPerRoom;
-    private BigDecimal price;
     private String maintenanceReason;
     private LocalDate maintenanceExpectedCompletedDate;
     @Builder.Default
@@ -59,6 +58,7 @@ public class RoomResponse {
     public static RoomResponse summary(Room room) {
         RoomResponseBuilder builder = RoomResponse.builder()
                 .id(room.getId())
+                .version(room.getVersion())
                 .roomName(room.getRoomName())
                 .floor(room.getFloor())
                 .status(room.getStatus())
@@ -77,8 +77,7 @@ public class RoomResponse {
                    .roomTypeNameEn(room.getRoomType().getTypeNameEn())
                    .maxGuestsPerRoom(room.getRoomType().getMaxGuests() != null
                            ? Math.max(1, room.getRoomType().getMaxGuests())
-                           : 2)
-                   .price(room.getRoomType().getPrice());
+                           : 2);
         }
 
         return builder.build();

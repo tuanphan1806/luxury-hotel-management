@@ -1,6 +1,10 @@
 package com.hotel.backend.controller;
 
+import com.hotel.backend.dto.response.DepositRecovery;
+import com.hotel.backend.entity.User;
+import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
+import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
 import com.hotel.backend.dto.request.CancelReservationRequest;
 import com.hotel.backend.dto.request.RejectReservationRequest;
@@ -12,6 +16,7 @@ import com.hotel.backend.dto.request.ReservationRefundRequest;
 import com.hotel.backend.dto.request.RefundRecipientRequest;
 import com.hotel.backend.dto.request.UpdateReservationRequest;
 import com.hotel.backend.dto.request.ManualRoomHoldReleaseRequest;
+import com.hotel.backend.dto.request.MoveStayGuestRequest;
 import com.hotel.backend.dto.response.ApiResponse;
 import com.hotel.backend.dto.response.AvailabilityResponse;
 import com.hotel.backend.dto.response.FinalPaymentResponse;
@@ -131,6 +136,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     @Operation(summary = "Create atomic walk-in reservation",
             description = "Atomically creates the stay, assigns physical rooms and guests, and checks in. CASH is atomic; optional SEPAY failure leaves the stay checked in without duplicating it on retry.")
+    @PostMapping("/walk-in/v2/quote")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<com.hotel.backend.service.ReservationCreationUseCases.WalkInQuote> quoteWalkIn(
+            @Valid @RequestBody CreateWalkInCheckedInRequest request,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        return ApiResponse.success(reservationService.quoteWalkIn(request, currentUser));
+    }
+
     @PostMapping("/walk-in/v2")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
     @ResponseStatus(HttpStatus.CREATED)
@@ -232,6 +245,14 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
 
     // ── Customer/Staff: xem chi tiết đặt phòng ───────────────────────────────
     @Operation(summary = "Get detail Reservation", description = "API retrieve reservation detail by id")
+    @GetMapping(value = "/{id}", params = "depositRecovery")
+    public ApiResponse<DepositRecovery> depositRecovery(
+            @PathVariable Long id,
+            @RequestHeader(value = "X-Guest-Token", required = false) String guestToken,
+            @AuthenticationPrincipal User currentUser) {
+        return ApiResponse.success(reservationService.depositRecovery(id, currentUser, guestToken));
+    }
+
     @GetMapping("/{id}")
     // @PreAuthorize("hasAuthority('reservation:read')")
     public ApiResponse<ReservationResponse> getReservation(
@@ -434,6 +455,58 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
         return ApiResponse.success("Check-in thành công", response);
     }
 
+    @Operation(
+            summary = "Add a guest during an active stay",
+            description = "Registers the guest in a physical room and automatically reprices the immutable Pricing V2 reservation")
+    @PostMapping("/{id}/stay-guests")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ReservationResponse> addStayGuest(
+            @PathVariable Long id,
+            @Valid @RequestBody AddStayGuestRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        ReservationResponse response = idempotencyService.executeSnapshot(
+                idempotencyKey,
+                "RESERVATION_STAY_GUEST_ADD",
+                idempotencyService.actorScope(currentUser, null),
+                java.util.Map.of("reservationId", id, "request", request),
+                "RESERVATION",
+                String.valueOf(id),
+                () -> reservationService.addStayGuest(id, request),
+                ReservationResponse.class);
+        return ApiResponse.success(
+                "Đã thêm khách vào phòng và cập nhật chi phí lưu trú",
+                response);
+    }
+
+    @Operation(
+            summary = "Move a guest during an active stay",
+            description = "Moves a non-primary guest to another checked-in room in the same reservation and reprices both room-type lines atomically")
+    @PatchMapping("/{id}/stay-guests/{guestId}/room")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ReservationResponse> moveStayGuest(
+            @PathVariable Long id,
+            @PathVariable Long guestId,
+            @Valid @RequestBody MoveStayGuestRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        ReservationResponse response = idempotencyService.executeSnapshot(
+                idempotencyKey,
+                "RESERVATION_STAY_GUEST_MOVE",
+                idempotencyService.actorScope(currentUser, null),
+                java.util.Map.of(
+                        "reservationId", id,
+                        "guestId", guestId,
+                        "request", request),
+                "RESERVATION",
+                String.valueOf(id),
+                () -> reservationService.moveStayGuest(id, guestId, request),
+                ReservationResponse.class);
+        return ApiResponse.success(
+                "Đã chuyển khách sang phòng mới và cập nhật chi phí lưu trú",
+                response);
+    }
+
     @Operation(summary = "Check out Reservation", description = "API check out a reservation by id")
     @PatchMapping("/check-out/{id}")
     @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
@@ -452,6 +525,13 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
                 reservationId -> reservationService.getReservation(
                         Long.valueOf(reservationId), currentUser, null));
         return ApiResponse.success("Check-out thành công", response);
+    }
+
+    @PostMapping("/{id}/extend/preview")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ExtensionPreview> previewExtension(
+            @PathVariable Long id, @Valid @RequestBody ExtendReservationRequest request) {
+        return ApiResponse.success(reservationService.previewExtension(id, request));
     }
 
     @Operation(

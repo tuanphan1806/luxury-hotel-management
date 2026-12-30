@@ -9,6 +9,7 @@ import com.hotel.backend.constant.UserType;
 import com.hotel.backend.dto.request.ReservationServiceStatusRequest;
 import com.hotel.backend.dto.request.ServiceOrderRequest;
 import com.hotel.backend.dto.response.ReservationResponse;
+import com.hotel.backend.dto.response.BatchReservationServiceResponse;
 import com.hotel.backend.dto.response.ReservationServiceResponse;
 import com.hotel.backend.entity.AddOnService;
 import com.hotel.backend.entity.Reservation;
@@ -202,7 +203,7 @@ public class ReservationAddOnService {
                 effectiveInStayStart(reservation),
                 reservation.getCheckOut(),
                 ReservationServiceOrigin.IN_STAY,
-                false,
+                true,
                 packageCycles);
         PricedService line = quote.lines().get(0);
         Instant now = Instant.now();
@@ -216,6 +217,47 @@ public class ReservationAddOnService {
         auditOrder(saved, ReservationAuditAction.RESERVATION_SERVICE_ADDED,
                 "Gửi yêu cầu dịch vụ trong kỳ lưu trú");
         return ReservationServiceResponse.from(saved);
+    }
+
+    @Transactional
+    public BatchReservationServiceResponse requestInStayBatch(
+            Long reservationId,
+            List<ServiceOrderRequest> requests,
+            User currentUser,
+            String guestToken) {
+        Reservation reservation = reservationRepository.findByIdForUpdate(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        accessPolicy.ensureCanAccessReservation(currentUser, reservation, guestToken);
+        validateCanRequestInStay(reservation, currentUser);
+        Integer packageCycles = pricingV2LifecycleService.supports(reservation)
+                ? pricingV2LifecycleService.packageCycles(
+                        reservation, reservation.getCheckOut())
+                : null;
+        BookingQuote quote = quote(
+                requests,
+                requireGuestCount(reservation),
+                effectiveInStayStart(reservation),
+                reservation.getCheckOut(),
+                ReservationServiceOrigin.IN_STAY,
+                true,
+                packageCycles);
+        Instant now = Instant.now();
+        List<ReservationServiceResponse> responses = new ArrayList<>();
+        for (PricedService line : quote.lines()) {
+            ReservationServiceOrder saved = orderRepository.save(toEntity(
+                    reservation,
+                    line,
+                    ReservationServiceOrigin.IN_STAY,
+                    ReservationServiceStatus.REQUESTED,
+                    currentUser,
+                    now));
+            responses.add(ReservationServiceResponse.from(saved));
+            auditOrder(saved, ReservationAuditAction.RESERVATION_SERVICE_ADDED,
+                    "Gửi yêu cầu dịch vụ trong kỳ lưu trú");
+        }
+        return BatchReservationServiceResponse.builder()
+                .services(List.copyOf(responses))
+                .build();
     }
 
     @Transactional
@@ -293,6 +335,15 @@ public class ReservationAddOnService {
             Reservation reservation,
             LocalDateTime newCheckOut,
             int newMultiplier) {
+        return priceExtension(reservation, newCheckOut, newMultiplier, true);
+    }
+
+    public ExtensionAdjustment previewExtension(Reservation reservation, LocalDateTime checkOut, int cycles) {
+        return priceExtension(reservation, checkOut, cycles, false);
+    }
+
+    private ExtensionAdjustment priceExtension(Reservation reservation, LocalDateTime newCheckOut,
+                                                int newMultiplier, boolean apply) {
         if (newMultiplier < 1) {
             throw new AppException(
                     ErrorCode.INVALID_REQUEST,
@@ -322,14 +373,15 @@ public class ReservationAddOnService {
                     .setScale(2);
             BigDecimal delta = newTotal.subtract(oldTotal);
 
-            order.setPricingMultiplier(newMultiplier);
-            order.setBillableQuantity(newBillableQuantity);
-            order.setTotalPrice(newTotal);
-            orderRepository.save(order);
             if (order.getStatus() == ReservationServiceStatus.CONFIRMED) {
                 additionalCharge = additionalCharge.add(delta);
             }
             updatedOrders++;
+            if (!apply) continue;
+            order.setPricingMultiplier(newMultiplier);
+            order.setBillableQuantity(newBillableQuantity);
+            order.setTotalPrice(newTotal);
+            orderRepository.save(order);
 
             auditService.record(
                     reservation,
@@ -430,7 +482,9 @@ public class ReservationAddOnService {
         }
         Set<Long> uniqueIds = new HashSet<>();
         for (ServiceOrderRequest request : requests) {
-            if (request == null || request.getServiceId() == null) {
+            if (request == null
+                    || request.getServiceId() == null
+                    || !uniqueIds.add(request.getServiceId())) {
                 throw new AppException(
                         ErrorCode.INVALID_REQUEST,
                         "Danh sách dịch vụ có mục trùng hoặc thiếu mã");
@@ -445,11 +499,6 @@ public class ReservationAddOnService {
                 ? packageCyclesOverride
                 : chargeableNights(checkIn, checkOut);
         for (ServiceOrderRequest request : sorted) {
-            if (request == null || request.getServiceId() == null
-                    || !uniqueIds.add(request.getServiceId())) {
-                throw new AppException(
-                        ErrorCode.INVALID_REQUEST, "Danh sách dịch vụ có mục trùng hoặc thiếu mã");
-            }
             AddOnService service = lockCatalog
                     ? catalogRepository.findByIdForUpdate(request.getServiceId())
                             .orElseThrow(() -> serviceNotFound())
@@ -519,6 +568,9 @@ public class ReservationAddOnService {
     }
 
     private void validateCanRequestInStay(Reservation reservation, User currentUser) {
+        if (reservation.getActualCheckOut() != null) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Các căn đã trả hết. Chỉ còn đối soát dịch vụ đã yêu cầu.");
+        }
         boolean operator = isOperator(currentUser);
         boolean allowed = operator
                 ? List.of(ReservationStatus.CONFIRMED, ReservationStatus.CHECKED_IN)
@@ -608,10 +660,11 @@ public class ReservationAddOnService {
     }
 
     private int requireGuestCount(Reservation reservation) {
-        if (reservation.getGuestCount() == null || reservation.getGuestCount() < 1) {
-            throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn chưa có số khách hợp lệ");
+        int count = reservation.inHouseGuestCount(reservation.getRoomTypes());
+        if (count < 1) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn không còn khách để thêm dịch vụ.");
         }
-        return reservation.getGuestCount();
+        return count;
     }
 
     private void requireOperator(User user) {

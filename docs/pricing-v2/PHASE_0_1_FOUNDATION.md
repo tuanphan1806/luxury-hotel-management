@@ -18,19 +18,23 @@ V2 dùng `PACKAGE_ENTITLEMENT` (Policy A):
 ```text
 inventoryProtectedUntil
   = max(plannedCheckout, packageEntitlementEnd)
-  + turnoverBuffer
 ```
 
-`turnoverBufferMinutes` mặc định là 30 phút và chỉ tham gia availability,
-RoomHold, room assignment, extension và next booking. Thời gian dọn phòng
-không được cộng vào tiền phòng, số giờ phụ thu hoặc doanh thu hóa đơn.
+Tìm phòng, giữ phòng và tạo đơn dùng chung thời điểm kết thúc quyền lưu trú.
+Lễ tân ghi nhận giờ trả thực tế. Phòng vừa trả chuyển sang trống và cần dọn.
+Nhân viên xác nhận đã dọn sạch thì có thể giao phòng ngay cho khách tiếp theo.
+Đơn và báo giá đã phát hành giữ mốc tồn phòng đã lưu trong lịch sử.
 
-Với `OVERNIGHT`, `packageEntitlementEnd` là giờ checkout cứng của đêm vận
-hành (12:00 theo policy V1), không chỉ là checkout đã nhập. Quy tắc này bảo
-vệ lời hứa “đến muộn vẫn có thể dùng tối đa 12 giờ nhưng không quá 12:00”.
+Với `OVERNIGHT`, `packageEntitlementEnd` không vượt quá giờ checkout cứng của
+đêm vận hành. Policy hiện tại dùng 10:00; policy V1 lịch sử dùng 12:00. Quy
+tắc này bảo vệ tồn phòng theo đúng quyền lưu trú đã báo giá mà không viết lại
+snapshot của các đơn cũ.
 
-Khi staff xác nhận checkout sớm, phòng có thể được giải phóng sớm theo workflow
-dọn phòng hiện hữu; việc checkout sớm không tự làm giảm mức tiền đã cam kết.
+Khi staff xác nhận checkout sớm, phòng được giải phóng theo workflow dọn phòng
+hiện hữu và tiền được replay từ `actualCheckIn` đến `actualCheckout`. HOURLY và
+DAILY có thể giảm theo thời gian thực tế. Với OVERNIGHT, checkout trước mốc
+`overnightRefundLockTime` (mặc định 23:00 của đêm vận hành) vẫn được tính lại;
+từ mốc đó trở đi giá qua đêm đã cam kết là sàn không hoàn.
 
 ### Độ chính xác thời gian
 
@@ -58,10 +62,17 @@ không bị nuốt vào trần này.
 ### OVERNIGHT
 
 - Khung vận hành mặc định: `20:00 → 08:00`.
-- Khách đến muộn được dùng tối đa 12 giờ nhưng không quá 12:00 hôm sau.
-- Khách trả sớm không tự giảm gói.
-- Khách nhận trước 08:00 trong cùng ngày chỉ vào gói qua đêm khi kỳ lưu trú
-  đạt tối thiểu 120 phút. Kỳ ngắn hơn đi HOURLY.
+- Quyền lưu trú cơ sở tối đa 12 giờ nhưng không bao giờ vượt quá 10:00 hôm
+  sau. Ví dụ nhận 20:00 có entitlement đến 08:00, nhận 21:00 đến 09:00,
+  nhận từ 22:00 trở đi bị chặn tại 10:00.
+- Trả trước 23:00 của đêm vận hành: tính lại theo thời gian thực tế và có thể
+  chuyển về HOURLY.
+- Từ 23:00 trở đi: giữ giá OVERNIGHT làm sàn; phần gia hạn tương lai chưa dùng
+  vẫn được loại khỏi nghĩa vụ.
+- Khách nhận từ `00:00` đến trước `05:00` vào gói OVERNIGHT ngay, không phụ
+  thuộc thời lượng đã nhập, và entitlement bị chặn tại 10:00 cùng ngày.
+- Từ đúng `05:00`, cửa sổ sáng sớm không còn áp dụng; engine phân loại theo
+  HOURLY/DAILY hoặc kỳ lưu trú thực sự đi qua đêm như bình thường.
 - Phút đến trước 20:00 và phút trả sau entitlement được trừ grace riêng, làm
   tròn lên block giờ rồi cộng `extraUnitPrice`.
 - Nếu tiền phòng qua đêm cộng block đạt giá DAILY thì tiền phòng chuyển lên
@@ -119,20 +130,26 @@ Các đơn vị theo **đêm lịch** (`PER_OCCUPIED_NIGHT`,
 order lưu được đúng đối tượng nhận dịch vụ và snapshot được quy tắc đếm đêm;
 trước đó catalog chỉ được chọn các đơn vị hệ thống thực sự tính đúng.
 
-### RoomType, capacity và rate profile V1
+### RoomType, số khách phù hợp và sức chứa tối đa
 
-| Code | Sức chứa/phòng | Khách gồm trong giá/phòng | 2 giờ đầu | Giờ thêm | Qua đêm | 24 giờ |
+| Code | Sức chứa tối đa/phòng | Khách phù hợp, gồm trong giá/phòng | 2 giờ đầu | Giờ thêm | Qua đêm | 24 giờ |
 |---|---:|---:|---:|---:|---:|---:|
-| `STANDARD` | 2 | 1 | 70.000 | 20.000 | 170.000 | 300.000 |
-| `DELUXE` | 3 | 2 | 100.000 | 25.000 | 220.000 | 400.000 |
-| `EXECUTIVE` | 3 | 2 | 120.000 | 30.000 | 270.000 | 480.000 |
-| `SUITE` | 4 | 2 | 150.000 | 35.000 | 350.000 | 600.000 |
-| `FAMILY` | 6 | 4 | 130.000 | 30.000 | 330.000 | 550.000 |
-| `PRESIDENTIAL` | 6 | 4 | 200.000 | 50.000 | 450.000 | 850.000 |
+| `STANDARD` | 3 | 2 | 70.000 | 20.000 | 170.000 | 300.000 |
+| `DELUXE` | 4 | 3 | 100.000 | 25.000 | 220.000 | 400.000 |
+| `EXECUTIVE` | 4 | 3 | 120.000 | 30.000 | 270.000 | 480.000 |
+| `SUITE` | 5 | 4 | 150.000 | 35.000 | 350.000 | 600.000 |
+| `FAMILY` | 7 | 6 | 130.000 | 30.000 | 330.000 | 550.000 |
+| `PRESIDENTIAL` | 7 | 6 | 200.000 | 50.000 | 450.000 | 850.000 |
 
 Phụ thu khách thêm mặc định là 50.000đ theo chu kỳ package. Đây là seed version
 1, không phải hằng số trong pricing service. Seed chỉ tạo profile còn thiếu và
 không ghi đè profile đã được quản trị.
+
+`includedGuests` là số khách phù hợp được công bố trên card public và đã nằm
+trong giá phòng. `maxGuests` là giới hạn cứng sau khi tính cả khách phụ thu.
+Hai giá trị được quản trị riêng cho từng loại phòng; hệ thống chỉ bắt buộc
+`1 <= includedGuests <= maxGuests`, không áp dụng công thức tăng cố định cho
+loại phòng mới hay lần chỉnh sửa sau này.
 
 Tại booking:
 
@@ -143,8 +160,18 @@ extraGuestCount
   = max(lineGuestCount - includedGuests * quantity, 0)
 ```
 
+Với đơn có nhiều phòng hoặc nhiều hạng, hạn mức đã gồm giá được cộng theo
+từng dòng `ReservationRoomType` vì phòng vật lý chưa được gán ở bước booking.
+Phân bổ tự động chạy hai lượt: dùng hết toàn bộ suất đã gồm giá trước, sau đó
+mới dùng suất phụ thu theo `extraGuestPrice` tăng dần. Đây chỉ là đề xuất mặc
+định; khách/nhân viên vẫn được đổi `lineGuestCount` của từng hạng trong giới
+hạn và backend báo giá lại đúng lựa chọn đó. Hệ thống không tự bỏ hạng phòng,
+không đổi số lượng phòng và không ghi đè phân bổ đã nhập rõ ràng.
+
 Trước check-in, guest assignment của từng phòng vật lý vẫn phải không vượt
-`roomType.maxGuests`.
+`maxGuests` đã snapshot khi đơn được cam kết. Quản trị không được giảm sức
+chứa nếu còn đơn hoạt động vượt giới hạn mới; vì vậy một chỉnh sửa catalog sau
+đặt phòng không thể làm đơn hợp lệ bị từ chối tại check-in.
 
 ## Ranh giới tài chính
 
@@ -152,9 +179,12 @@ Trước check-in, guest assignment của từng phòng vật lý vẫn phải k
 - Không dùng package tổng hợp để tính cọc, payment, checkout hoặc invoice.
 - Tất cả phép tính tiền phải cộng breakdown của từng
   `ReservationRoomType`.
-- Mỗi dòng giữ `minimumCommittedRoomCharge` và `maxPackageReached`.
-- Checkout không tự hạ giá dưới mức cam kết; ngoại lệ phải là một adjustment
-  được duyệt và đi qua refund/ledger, không sửa snapshot cũ.
+- Mỗi dòng giữ `minimumCommittedRoomCharge` và `maxPackageReached` làm bằng
+  chứng cam kết; `minimumCommittedRoomCharge` chỉ là sàn khi policy thực sự yêu
+  cầu, hiện tại là OVERNIGHT từ 23:00.
+- Checkout sớm tự động tính lại bằng engine từ thời gian thực tế. Chênh lệch âm
+  được ghi snapshot `ADJUSTMENT/CHECKOUT`, cập nhật nghĩa vụ và phải đi qua
+  refund/ledger trước khi checkout; không sửa snapshot cũ.
 - `ReservationRateSnapshot` là append-only theo từng dòng.
 - Invoice lấy snapshot cuối cùng phù hợp qua
   `ReservationInvoiceSnapshotService`; không tính ngược bằng bảng giá hiện tại.
@@ -183,8 +213,9 @@ Trước check-in, guest assignment của từng phòng vật lý vẫn phải k
 - Rate/policy version không được sửa giá trị cũ; chỉ được đóng
   `effectiveToUtc/active` rồi tạo version mới.
 - Policy trước V21 giữ `earlyMorningOvernightMinimumMinutes=0` và
-  `remainderCycleStartsAtBoundary=false` để tái hiện quote lịch sử. Policy
-  active mới dùng `120/true`.
+  `remainderCycleStartsAtBoundary=false` để tái hiện quote lịch sử. V21 dùng
+  `120/true`; policy active từ V38 dùng `0/true`, cutoff sáng sớm 05:00 và
+  hard checkout 10:00. Mỗi quote/reservation vẫn giữ policy version đã chốt.
 
 Feature flags mặc định:
 
