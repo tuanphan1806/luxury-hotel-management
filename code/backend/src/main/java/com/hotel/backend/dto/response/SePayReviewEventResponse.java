@@ -29,9 +29,15 @@ public record SePayReviewEventResponse(
         String reviewedBy,
         Instant reviewedAtUtc,
         String reviewNote,
-        LocalDateTime createdAt) {
+        LocalDateTime createdAt,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        Boolean cancellationDebit) {
 
     public static SePayReviewEventResponse from(PaymentProviderEvent event) {
+        return from(event, false);
+    }
+
+    public static SePayReviewEventResponse from(PaymentProviderEvent event, boolean cancellation) {
         return new SePayReviewEventResponse(
                 event.getId(),
                 event.getProviderEventId(),
@@ -52,6 +58,6 @@ public record SePayReviewEventResponse(
                 event.getReviewedBy(),
                 event.getReviewedAtUtc(),
                 event.getReviewNote(),
-                event.getCreatedAt());
+                event.getCreatedAt(), cancellation ? Boolean.TRUE : null);
     }
 }

@@ -85,12 +85,7 @@ export function RoomRateCompact({ rate, className = "", display = "published" }:
       ? localize("Ngày đêm", "Daily stay")
       : localize("Qua đêm", "Overnight stay");
   const note = display === "stay-estimate"
-    ? [
-        compactRate.totalHours != null
-          ? localize(`${compactRate.totalHours} giờ`, `${compactRate.totalHours} hours`)
-          : null,
-        packageLabel,
-      ].filter(Boolean).join(" · ")
+    ? packageLabel
     : localize("20:00–08:00 · trả trước 10:00", "20:00–08:00 · checkout by 10:00");
 
   return (

@@ -248,6 +248,16 @@ export function unwrapWorkScheduleApiData<T>(response: unknown): T {
   return payload as T;
 }
 
+export function confirmsWorkShiftClose(
+  target: WorkSchedule,
+  result: WorkSchedule | null,
+): result is WorkSchedule {
+  return result?.id === target.id
+    && result.sessionId === target.sessionId
+    && result.cashierShiftId === target.cashierShiftId
+    && (result.sessionStatus === "CLOSED" || result.sessionStatus === "AUTO_CLOSED");
+}
+
 export function workScheduleDisplayStatus(schedule: WorkSchedule) {
   if (schedule.sessionStatus === "ACTIVE") return "Đang làm việc";
   if (schedule.sessionStatus === "AUTO_CLOSED") return "Hệ thống đã kết thúc";

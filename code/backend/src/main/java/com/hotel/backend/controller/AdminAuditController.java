@@ -7,6 +7,14 @@ import com.hotel.backend.constant.ReservationAuditAction;
 import com.hotel.backend.dto.response.ApiResponse;
 import com.hotel.backend.dto.response.ReservationAuditLogResponse;
 import com.hotel.backend.service.ReservationAuditService;
+import com.hotel.backend.service.ReservationAuditCorrectionService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -25,6 +33,20 @@ import java.util.List;
 @PreAuthorize("hasRole('ADMIN')")
 public class AdminAuditController {
     private final ReservationAuditService auditService;
+    private final ReservationAuditCorrectionService corrections;
+
+    public record CorrectionRequest(@NotNull Long expectedVersion, @NotBlank @Size(max = 500) String reason) {}
+
+    @GetMapping("/{id}/reservation-correction")
+    public ApiResponse<ReservationAuditCorrectionService.Preview> preview(@PathVariable long id) {
+        return ApiResponse.success(corrections.preview(id));
+    }
+
+    @PostMapping("/{id}/reservation-correction")
+    public ApiResponse<ReservationAuditCorrectionService.Preview> correct(@PathVariable long id,
+            @Valid @RequestBody CorrectionRequest request) {
+        return ApiResponse.success(corrections.correct(id, request.expectedVersion(), request.reason()));
+    }
 
     @GetMapping
     public ApiResponse<Page<ReservationAuditLogResponse>> search(

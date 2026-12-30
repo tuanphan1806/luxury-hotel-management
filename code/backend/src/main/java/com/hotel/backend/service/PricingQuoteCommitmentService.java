@@ -200,13 +200,17 @@ public class PricingQuoteCommitmentService {
                         quoteRequest.getCheckOut(), breakdowns, policy);
         StayPackage displayPackage = aggregates.displayPackage(breakdowns);
 
+        LocalDateTime quotedEnd = quote.getInventoryProtectedUntil();
+        // An unexpired quote issued before status-based housekeeping may still
+        // carry the previous policy's buffer. Honour its signed inventory window.
+        boolean matchesInventoryWindow = inventoryProtectedUntil.equals(quotedEnd)
+                || (inventoryProtectedUntil.plusMinutes(policy.getTurnoverBufferMinutes()).equals(quotedEnd)
+                    && jsonHasher.canonicalTree(quotedEnd).equals(quote.getResponseJson().path("inventoryProtectedUntil")));
         if (!moneyEquals(quote.getRoomCharge(), roomCharge)
                 || !moneyEquals(quote.getExtraGuestCharge(), extraGuestCharge)
                 || !moneyEquals(quote.getServiceCharge(), serviceCharge)
                 || !moneyEquals(quote.getTotalAmount(), totalAmount)
-                || !Objects.equals(
-                        quote.getInventoryProtectedUntil(),
-                        inventoryProtectedUntil)) {
+                || !matchesInventoryWindow) {
             throw priceChanged();
         }
 
@@ -218,7 +222,7 @@ public class PricingQuoteCommitmentService {
                 extraGuestCharge,
                 serviceCharge,
                 totalAmount,
-                inventoryProtectedUntil,
+                quotedEnd,
                 displayPackage);
     }
 
@@ -292,7 +296,7 @@ public class PricingQuoteCommitmentService {
             PricingQuoteLine quotedLine,
             PricingBreakdown current) {
         return jsonHasher.canonicalTree(current)
-                        .equals(jsonHasher.canonicalTree(
+                        .equals(this::comparePersistedJsonValues, jsonHasher.canonicalTree(
                                 quotedLine.getBreakdownJson()))
                 && moneyEquals(quotedLine.getRoomCharge(), current.roomCharge())
                 && moneyEquals(
@@ -301,6 +305,15 @@ public class PricingQuoteCommitmentService {
                 && moneyEquals(
                         quotedLine.getLineTotalBeforeServices(),
                         current.lineTotalBeforeServices());
+    }
+
+    private int comparePersistedJsonValues(JsonNode left, JsonNode right) {
+        // JSON/JSONB round trips do not preserve Jackson numeric node types.
+        // Compare exact numeric values without changing quote/request hashes.
+        if (left.isNumber() && right.isNumber()) {
+            return left.decimalValue().compareTo(right.decimalValue());
+        }
+        return left.equals(right) ? 0 : 1;
     }
 
     private boolean servicesMatch(

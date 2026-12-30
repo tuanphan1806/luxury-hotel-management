@@ -18,6 +18,10 @@ public interface ReservationCreationUseCases {
 
     ReservationResponse createWalkInReservation(CreateWalkInReservationRequest request);
 
+    record WalkInQuote(long total, long shiftId, long operatorId) {}
+
+    WalkInQuote quoteWalkIn(CreateWalkInCheckedInRequest request, User currentUser);
+
     WalkInReservationResponse createWalkInCheckedIn(
             CreateWalkInCheckedInRequest request,
             User currentUser,

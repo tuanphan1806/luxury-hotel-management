@@ -124,7 +124,8 @@ class SchedulerRegressionTest {
     @Test
     void roomHoldExpiryIsolatesOneAggregateFailureAndCompletesTheRun() {
         RoomHoldExpiryScheduler scheduler = new RoomHoldExpiryScheduler(
-                roomHoldRepository, paymentSessionExpiryService, businessMetrics);
+                roomHoldRepository, paymentSessionExpiryService, businessMetrics,
+                new MaintenancePollGate(true, 900000));
         when(roomHoldRepository.findReservationIdsWithExpiredActiveHolds(
                 any(LocalDateTime.class))).thenReturn(List.of(21L, 22L));
         when(paymentSessionExpiryService.timeoutDepositReservation(21L))
@@ -268,12 +269,23 @@ class SchedulerRegressionTest {
         org.assertj.core.api.Assertions.assertThat(user.getSecurityVersion()).isEqualTo(5L);
     }
 
+    @Test
+    void oldAccountWithANewVerificationWindowCannotExpireEarly() {
+        var user = User.builder().status(UserStatus.PENDING_VERIFICATION)
+                .verificationExpiresAt(LocalDateTime.now().plusHours(24)).build();
+        var cleanup = new UserVerificationCleanupScheduler(userRepository, customerProfileRepository);
+        when(userRepository.findByStatusAndEmailVerifiedFalseAndCreatedAtBefore(
+                eq(UserStatus.PENDING_VERIFICATION), any(LocalDateTime.class))).thenReturn(List.of(user));
+        cleanup.expireUnverifiedUsers();
+        org.assertj.core.api.Assertions.assertThat(user.getStatus()).isEqualTo(UserStatus.PENDING_VERIFICATION);
+    }
+
     private PaymentMaintenanceScheduler paymentMaintenanceScheduler() {
         return new PaymentMaintenanceScheduler(
                 paymentTransactionRepository,
                 paymentSessionExpiryService,
                 reservationRepository,
-                businessMetrics);
+                businessMetrics, new MaintenancePollGate(true, 900000));
     }
 
     private SePayReconciliationScheduler reconciliationScheduler() {

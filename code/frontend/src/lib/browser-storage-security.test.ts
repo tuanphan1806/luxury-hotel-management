@@ -76,6 +76,16 @@ describe('browser capability storage', () => {
     expect(getGuestReservationToken(7)).toBeNull();
   });
 
+  it('retains a retry key for this document even if storage rejects writes', () => {
+    vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    const key = getOrCreateIdempotencyKey('desk:offline');
+    expect(getOrCreateIdempotencyKey('desk:offline')).toBe(key);
+    expect(localStorage.length).toBe(0);
+    clearIdempotencyKey('desk:offline');
+    expect(getOrCreateIdempotencyKey('desk:offline')).not.toBe(key);
+    clearIdempotencyKey('desk:offline');
+  });
+
   it('reuses an idempotency key only until the operation is cleared', () => {
     const randomUUID = vi.fn()
       .mockReturnValueOnce('operation-key-1')

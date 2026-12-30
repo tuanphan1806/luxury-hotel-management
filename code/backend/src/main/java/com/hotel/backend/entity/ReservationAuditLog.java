@@ -33,7 +33,7 @@ public class ReservationAuditLog extends AbstractEntity<Long> {
     private String targetId;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "action", nullable = false, length = 40)
+    @Column(name = "action", nullable = false, length = 80)
     private ReservationAuditAction action;
 
     @Column(name = "action_code", length = 80)

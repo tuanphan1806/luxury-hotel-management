@@ -36,4 +36,7 @@ public class GuestRequest {
  
     @Builder.Default
     private Boolean isPrimary = false;
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean cashPayer;
 }

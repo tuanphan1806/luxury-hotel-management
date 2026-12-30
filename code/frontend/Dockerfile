@@ -9,6 +9,7 @@ WORKDIR /app
 
 FROM base AS dependencies
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ ./patches/
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm install --frozen-lockfile
 
@@ -18,7 +19,9 @@ COPY . .
 ARG BACKEND_INTERNAL_URL=http://backend:8080
 ENV BACKEND_INTERNAL_URL=${BACKEND_INTERNAL_URL} \
     NODE_ENV=production
-RUN pnpm run build
+# Compose service DNS is available at runtime. Keep the proxy origin in the
+# build, but let the existing catalog client load rooms once the stack starts.
+RUN HOTEL_OFFLINE_ROOM_BUILD=1 pnpm run build
 
 FROM node:22-alpine AS runtime
 WORKDIR /app

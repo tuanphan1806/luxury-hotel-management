@@ -7,7 +7,7 @@ spring:
     datasource:
         # Fast unit tests use H2's PostgreSQL compatibility mode.  The
         # migration profile uses a real PostgreSQL Testcontainer.
-        url: jdbc:h2:mem:hotelmanagement-test;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+        url: jdbc:h2:mem:hotelmanagement-test-${random.uuid};MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
         username: sa
         password:
         driver-class-name: org.h2.Driver

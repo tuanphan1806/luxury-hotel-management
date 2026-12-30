@@ -35,6 +35,7 @@ interface BankAccountFieldsProps {
   onAccountNumberChange: (value: string) => void;
   onAccountHolderNameChange: (value: string) => void;
   disabled?: boolean;
+  required?: boolean;
   className?: string;
   error?: boolean;
 }
@@ -48,6 +49,7 @@ export default function BankAccountFields({
   onAccountNumberChange,
   onAccountHolderNameChange,
   disabled = false,
+  required = true,
   className = "",
   error = false,
 }: BankAccountFieldsProps) {
@@ -62,7 +64,7 @@ export default function BankAccountFields({
       <legend className="sr-only">{localize("Chi tiết tài khoản ngân hàng", "Bank account details")}</legend>
 
       <label htmlFor={`${id}-bank`} className="block text-sm font-semibold text-[#0F2A43] sm:col-span-2">
-        {localize("Ngân hàng", "Bank")} *
+        {localize("Ngân hàng", "Bank")} {required && "*"}
         <select
           id={`${id}-bank`}
           value={selectedBankValue}
@@ -70,7 +72,7 @@ export default function BankAccountFields({
             const selected = VIETNAMESE_BANKS.find((bank) => bank.code === event.target.value);
             onBankChange(selected?.code || "", selected?.name || "");
           }}
-          required
+          required={required}
           aria-invalid={error && !bankCode}
           className="mt-2 min-h-12 w-full rounded-xl border border-[#0F2A43]/15 bg-white px-3 text-sm font-semibold outline-none transition focus:border-[#B8944F] focus:ring-4 focus:ring-[#B8944F]/15 disabled:cursor-not-allowed disabled:bg-[#F1F0EA]"
         >
@@ -87,7 +89,7 @@ export default function BankAccountFields({
       </label>
 
       <label htmlFor={`${id}-account`} className="block text-sm font-semibold text-[#0F2A43]">
-        {localize("Số tài khoản", "Account number")} *
+        {localize("Số tài khoản", "Account number")} {required && "*"}
         <input
           id={`${id}-account`}
           value={accountNumber}
@@ -97,7 +99,7 @@ export default function BankAccountFields({
           pattern="[0-9]{6,24}"
           inputMode="numeric"
           autoComplete="off"
-          required
+          required={required}
           aria-invalid={error && !/^\d{6,24}$/.test(accountNumber)}
           placeholder={localize("6–24 chữ số", "6–24 digits")}
           className="mt-2 min-h-12 w-full rounded-xl border border-[#0F2A43]/15 bg-white px-3 font-mono text-sm tracking-wide outline-none transition focus:border-[#B8944F] focus:ring-4 focus:ring-[#B8944F]/15 disabled:cursor-not-allowed disabled:bg-[#F1F0EA]"
@@ -105,7 +107,7 @@ export default function BankAccountFields({
       </label>
 
       <label htmlFor={`${id}-holder`} className="block text-sm font-semibold text-[#0F2A43]">
-        {localize("Họ tên chủ tài khoản", "Account holder name")} *
+        {localize("Họ tên chủ tài khoản", "Account holder name")} {required && "*"}
         <input
           id={`${id}-holder`}
           value={accountHolderName}
@@ -113,7 +115,7 @@ export default function BankAccountFields({
           minLength={2}
           maxLength={100}
           autoComplete="name"
-          required
+          required={required}
           aria-invalid={error && accountHolderName.trim().length < 2}
           placeholder="NGUYEN VAN A"
           className="mt-2 min-h-12 w-full rounded-xl border border-[#0F2A43]/15 bg-white px-3 text-sm font-semibold uppercase outline-none transition focus:border-[#B8944F] focus:ring-4 focus:ring-[#B8944F]/15 disabled:cursor-not-allowed disabled:bg-[#F1F0EA]"

@@ -1,6 +1,7 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.dto.response.ReservationRoomTypeResponse;
+import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.exception.AppException;
 import com.hotel.backend.exception.ErrorCode;
@@ -35,7 +36,7 @@ public class EmailService {
     private static final DateTimeFormatter STAY_TIME_FORMAT =
             DateTimeFormatter.ofPattern("HH:mm · dd/MM/yyyy", Locale.forLanguageTag("vi-VN"));
 
-    @Value("${spring.sendgrid.from-email:}")
+    @Value("${app.email.from-email:${spring.sendgrid.from-email:}}")
     private String verificationFrom;
 
     @Value("${app.transactional-email.from-email:${spring.sendgrid.from-email:}}")
@@ -151,17 +152,24 @@ public class EmailService {
                 "audit_alert");
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    // The registration or change of address has already committed in the event listener.
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,
+            rollbackFor = Exception.class)
     public void emailVerification(Long userId) throws IOException {
-        User user = userRepository.findById(userId)
+        User user = userRepository.findLockedById(userId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy tài khoản"));
-        emailVerification(user.getEmail(), user.getFullName());
+        issueVerification(user, user.getEmail(), user.getFullName());
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void emailVerification(String to, String name) throws IOException {
-        User user = userRepository.findByEmail(to)
+        User user = userRepository.findLockedByEmailIgnoreCase(to)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND, "Không tìm thấy tài khoản"));
+        issueVerification(user, user.getEmail(), name);
+    }
+
+    private void issueVerification(User user, String to, String name) throws IOException {
+        if (user.isEmailVerified() || user.getStatus() != com.hotel.backend.constant.UserStatus.PENDING_VERIFICATION) return;
         String previousVerificationCode = user.getVerificationCode();
         LocalDateTime previousVerificationExpiry = user.getVerificationExpiresAt();
 
@@ -173,7 +181,8 @@ public class EmailService {
         userRepository.save(user);
 
         try {
-            if (templateId != null && !templateId.isBlank()) {
+            if (verificationDeliveryGateway.supportsDynamicTemplates()
+                    && templateId != null && !templateId.isBlank()) {
                 sendVerificationTemplate(to, name, verifyUrl);
             } else {
                 sendHtml(
@@ -184,7 +193,7 @@ public class EmailService {
                         templateRenderer.verification(name, to, verifyUrl, verificationTtlHours),
                         "verification");
             }
-            log.info("Verification email accepted by SendGrid");
+            log.info("Verification email accepted by email provider");
         } catch (IOException | RuntimeException exception) {
             restoreVerificationState(user, previousVerificationCode, previousVerificationExpiry);
             throw exception;
@@ -192,6 +201,61 @@ public class EmailService {
     }
 
     public void sendGuestBookingConfirmation(String to, Long reservationId, String guestToken) throws IOException {
+        BookingContent content = bookingContent(reservationId, guestToken);
+        sendTransactionalTemplate(to, content.guestName(), content.subject(), bookingConfirmationTemplateId,
+                content.dynamicData(), content.rendered(), "booking_confirmation");
+    }
+
+    public QueuedEmail prepareGuestBooking(String to, Long reservationId, String guestToken) {
+        BookingContent content = bookingContent(reservationId, guestToken);
+        return queued(to, content.subject(), content.rendered(), "booking_confirmation");
+    }
+
+    public QueuedEmail bookingNotice(String to, Reservation reservation, String subject, String body,
+            String button, String path, Long amount, String status) {
+        var details = new ArrayList<HotelEmailTemplateRenderer.DetailRow>();
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Mã đặt phòng", reservation.getReservationCode()));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Trạng thái đặt phòng", status));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Nhận phòng", formatStayTime(reservation.getCheckIn())));
+        details.add(new HotelEmailTemplateRenderer.DetailRow("Trả phòng", formatStayTime(reservation.getCheckOut())));
+        reservation.getRoomTypes().forEach(line -> details.add(new HotelEmailTemplateRenderer.DetailRow(
+                "Hạng phòng", line.getRoomType().getTypeName() + " × " + line.getQuantity())));
+        if (amount != null) details.add(new HotelEmailTemplateRenderer.DetailRow("Số tiền",
+                NumberFormat.getCurrencyInstance(Locale.forLanguageTag("vi-VN")).format(amount)));
+        return queued(to, subject + " · " + reservation.getReservationCode(), templateRenderer.bookingNotice(
+                subject, reservation.getCustomerProfile().getFullName(), body, details, button,
+                normalizedFrontendBaseUrl() + path), "booking_notice");
+    }
+
+    public QueuedEmail prepareAuditAlert(String to, String subject, String body) {
+        return queued(to, normalizeSubject(subject, "Cảnh báo vận hành"),
+                templateRenderer.auditAlert(body), "audit_alert");
+    }
+
+    private QueuedEmail queued(String to, String subject,
+            HotelEmailTemplateRenderer.RenderedEmail rendered, String purpose) {
+        return new QueuedEmail(transactionalFrom, replyToAddress(), hotelName, to, subject,
+                rendered.plainText(), rendered.html(), purpose);
+    }
+
+    public EmailDeliveryGateway.Receipt sendQueued(QueuedEmail message, String key) throws IOException {
+        return transactionalDeliveryGateway.sendTrackedHtml(message.from(), message.replyTo(),
+                message.hotelName(), message.to(), message.subject(),
+                new HotelEmailTemplateRenderer.RenderedEmail(message.plainText(), message.html()),
+                message.purpose(), key);
+    }
+
+    public String queuedDeliveryScope() { return transactionalDeliveryGateway.idempotencyScope(); }
+
+    public record QueuedEmail(String from, String replyTo, String hotelName, String to,
+            String subject, String plainText, String html, String purpose) {
+        @Override public String toString() { return "QueuedEmail[redacted]"; }
+    }
+
+    private record BookingContent(String guestName, String subject, Map<String, Object> dynamicData,
+            HotelEmailTemplateRenderer.RenderedEmail rendered) {}
+
+    private BookingContent bookingContent(Long reservationId, String guestToken) {
         var reservation = reservationRepository.findByIdWithDetails(reservationId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
 
@@ -235,17 +299,14 @@ public class EmailService {
         dynamicData.put("total_amount", vnd.format(reservation.getTotalAmount()));
         dynamicData.put("lookup_link", lookupLink);
 
-        sendTransactionalTemplate(
-                to,
+        return new BookingContent(
                 guestName,
                 "Xác nhận đặt phòng " + reservation.getReservationCode(),
-                bookingConfirmationTemplateId,
                 dynamicData,
                 templateRenderer.bookingConfirmation(
                         guestName,
                         details,
-                        lookupLink),
-                "booking_confirmation");
+                        lookupLink));
     }
 
     private void sendTransactional(
@@ -256,7 +317,7 @@ public class EmailService {
         try {
             sendHtml(transactionalDeliveryGateway, transactionalFrom, to, subject, rendered, purpose);
         } catch (IOException exception) {
-            log.warn("SendGrid transport failed purpose={}: {}", purpose, exception.getMessage());
+            log.warn("Email transport failed purpose={}: {}", purpose, exception.getMessage());
             throw new AppException(ErrorCode.EMAIL_DELIVERY_FAILED);
         }
     }
@@ -270,7 +331,8 @@ public class EmailService {
             HotelEmailTemplateRenderer.RenderedEmail fallback,
             String purpose) {
         try {
-            if (dynamicTemplateId != null && !dynamicTemplateId.isBlank()) {
+            if (transactionalDeliveryGateway.supportsDynamicTemplates()
+                    && dynamicTemplateId != null && !dynamicTemplateId.isBlank()) {
                 sendDynamicTemplate(
                         transactionalDeliveryGateway,
                         transactionalFrom,
@@ -283,7 +345,7 @@ public class EmailService {
                 sendHtml(transactionalDeliveryGateway, transactionalFrom, to, subject, fallback, purpose);
             }
         } catch (IOException exception) {
-            log.warn("SendGrid transport failed purpose={}: {}", purpose, exception.getMessage());
+            log.warn("Email transport failed purpose={}: {}", purpose, exception.getMessage());
             throw new AppException(ErrorCode.EMAIL_DELIVERY_FAILED);
         }
     }
