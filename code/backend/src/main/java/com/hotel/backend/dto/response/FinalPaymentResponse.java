@@ -26,6 +26,7 @@ public class FinalPaymentResponse {
     private Long refundableAmount;
     private Long earlyCheckoutAdjustment;
     private Long checkoutAdditionalFee;
+    private Long discountAmount;
     private boolean refundPending;
     private boolean fullyPaid;
 }

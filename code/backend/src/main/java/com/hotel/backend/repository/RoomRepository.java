@@ -33,9 +33,34 @@ public interface RoomRepository extends JpaRepository<Room, Long> {
        boolean existsByRoomName(String roomName);       
        Optional<Room> findByRoomName(String roomName);
        List<Room> findByStatus(RoomStatus status);      
-       long countByStatus(RoomStatus status);
-       long countByStatusAndCleaningStatus(RoomStatus status, CleaningStatus cleaningStatus);
-       long countByStatusAndCleaningStatusIsNull(RoomStatus status);
+       interface BoardCounts {
+              long getTotal();
+              long getSuspended();
+              long getReady();
+              long getDirty();
+              long getCleaning();
+              long getOccupied();
+              long getMaintenance();
+       }
+
+       // All counters must see the same snapshot, even during a change of sale status.
+       @Query("""
+              SELECT count(r) AS total,
+                count(case when r.sellable = false or r.decommissionedAt is not null then 1 end) AS suspended,
+                count(case when r.sellable = true and r.decommissionedAt is null
+                  and r.status = 'AVAILABLE' and r.cleaningStatus = 'CLEAN' then 1 end) AS ready,
+                count(case when r.sellable = true and r.decommissionedAt is null
+                  and r.status = 'AVAILABLE' and (r.cleaningStatus is null or r.cleaningStatus = 'DIRTY') then 1 end) AS dirty,
+                count(case when r.sellable = true and r.decommissionedAt is null
+                  and r.status = 'AVAILABLE' and r.cleaningStatus = 'IN_PROGRESS' then 1 end) AS cleaning,
+                count(case when r.sellable = true and r.decommissionedAt is null
+                  and r.status = 'CHECKED_IN' then 1 end) AS occupied,
+                count(case when r.sellable = true and r.decommissionedAt is null
+                  and r.status = 'MAINTENANCE' then 1 end) AS maintenance
+              FROM Room r
+              """)
+       BoardCounts boardCounts();
+
        long countByCleaningStatus(CleaningStatus cleaningStatus);
        List<Room> findByRoomTypeId(Long roomTypeId);    
        long countByRoomTypeId(Long roomTypeId);
@@ -53,6 +78,15 @@ public interface RoomRepository extends JpaRepository<Room, Long> {
        @Lock(LockModeType.PESSIMISTIC_WRITE)
        @Query("SELECT r FROM Room r WHERE r.id = :id")
        Optional<Room> findByIdForUpdate(@Param("id") Long id);
+
+       @Lock(LockModeType.PESSIMISTIC_WRITE)
+       @Query("""
+              SELECT r FROM Room r
+              WHERE r.sellable = true AND r.decommissionedAt IS NULL
+                AND r.cleaningStatus = 'DIRTY'
+              ORDER BY r.id
+              """)
+       List<Room> findDirtyRoomsForUpdate();
 
        @Query("SELECT r FROM Room r JOIN FETCH r.roomType rt WHERE " +
               "(:keyword IS NULL OR LOWER(r.roomName) LIKE CONCAT('%', LOWER(CAST(:keyword AS string)), '%') " +

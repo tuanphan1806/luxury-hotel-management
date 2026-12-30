@@ -21,6 +21,7 @@ import {
   type FinanceWorkspaceView,
   type MoneyBreakdown,
   type MoneyReport,
+  type ReportMetric,
   monthToDatePreset,
   type ReservationMoneyEntry,
   type ReservationMoneyPage,
@@ -33,6 +34,10 @@ const FinanceReservationDetailModal = dynamic(
   () => import("@/components/dashboard/FinanceReservationDetailModal"),
   { ssr: false },
 );
+const ReportBookingsModal = dynamic(
+  () => import("@/components/dashboard/ReportBookingsModal"),
+  { ssr: false },
+);
 
 type DateRange = { from: string; to: string };
 type RangePreset = "today" | "7" | "30" | "month" | "custom";
@@ -41,7 +46,7 @@ const presetRange = (preset: Exclude<RangePreset, "custom">) =>
   preset === "month" ? monthToDatePreset() : statisticsPreset(preset === "today" ? 1 : Number(preset));
 
 // Use the space left by the sidebar, including in the print layout.
-const moneyGridClass = "mt-5 grid gap-4 @4xl/report:grid-cols-3";
+const moneyGridClass = "finance-report-totals mt-5 grid scroll-mt-20 gap-3 @min-[328px]/report:grid-cols-2 @min-[416px]/report:gap-4 @4xl/report:grid-cols-4";
 
 const emptyReservations: ReservationMoneyPage = {
   content: [],
@@ -139,6 +144,7 @@ function MoneyCard({
   tone = "navy",
   breakdown = [],
   featured = false,
+  action,
 }: {
   label: string;
   value: string;
@@ -146,6 +152,7 @@ function MoneyCard({
   tone?: "navy" | "green" | "red" | "gold";
   breakdown?: Array<{ label: string; value: string }>;
   featured?: boolean;
+  action?: { label: string; onClick: () => void };
 }) {
   const styles = {
     navy: "border-[#0F2A43]/10 bg-white text-[#0F2A43]",
@@ -154,18 +161,33 @@ function MoneyCard({
     gold: "border-[#B8944F]/25 bg-[#F8F3E8] text-[#0F2A43]",
   }[tone];
   return (
-    <article className={`flex min-h-44 flex-col rounded-2xl border p-5 ${featured ? "border-[#B8944F]/45 bg-[#0F2A43] text-white shadow-[0_16px_38px_rgba(15,42,67,0.18)]" : styles}`}>
-      <p className={`text-[10px] font-extrabold uppercase tracking-[0.18em] ${featured ? "text-[#D8C398]" : "opacity-70"}`}>
+    <article className={`@container/metric flex min-h-44 min-w-0 flex-col rounded-2xl border p-3 text-[11px] leading-4 @min-[416px]/report:p-4 @min-[416px]/report:text-xs @min-[416px]/report:leading-5 @min-[1152px]/report:p-5 ${action ? "group relative transition-colors hover:border-[#B8944F] focus-within:ring-2 focus-within:ring-[#80632F] focus-within:ring-offset-2" : ""} ${featured ? "border-[#B8944F]/45 bg-[#0F2A43] text-white shadow-[0_16px_38px_rgba(15,42,67,0.18)] print:bg-white print:text-[#0F2A43] print:shadow-none" : styles}`}>
+      <p className={`text-[10px] font-extrabold uppercase tracking-[0.07em] @min-[416px]/report:text-[11px] @min-[416px]/report:tracking-[0.1em] ${featured ? "text-[#D8C398] print:text-[#80632F]" : "opacity-80"}`}>
         {label}
       </p>
-      <p className={`mt-3 font-serif font-bold ${featured ? "text-3xl text-white sm:text-4xl" : "text-2xl sm:text-3xl"}`}>{value}</p>
-      <p className={`mt-2 text-xs leading-5 ${featured ? "text-white/70" : "opacity-70"}`}>{detail}</p>
+      <p className="mt-3 font-bold leading-tight tabular-nums tracking-tight [overflow-wrap:anywhere]"
+        style={{ fontSize: `clamp(1rem, ${Math.min(15, 155 / value.length)}cqi, 1.875rem)` }}>{value}</p>
+      <p className={`mt-2 text-balance ${featured ? "text-white/80 print:text-[#0F2A43]" : "opacity-80"}`}>{detail}</p>
+      {action && (
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          aria-label={`${label} · ${action.label}`}
+          onClick={action.onClick}
+          className={`finance-report-no-print order-last mt-auto flex cursor-pointer items-center gap-1.5 self-start pt-3 font-bold outline-none after:absolute after:inset-0 after:rounded-2xl group-hover:underline group-hover:underline-offset-4 ${featured ? "text-[#E6CF9E]" : tone === "gold" ? "text-[#775623]" : "text-current"}`}
+        >
+          {action.label}
+          <svg aria-hidden="true" viewBox="0 0 20 20" className="h-4 w-4 shrink-0 fill-none stroke-current" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3 10h14m-6-6 6 6-6 6" />
+          </svg>
+        </button>
+      )}
       {breakdown.length > 0 && (
-        <dl className="mt-4 grid grid-cols-2 gap-2 border-t border-current/10 pt-3">
+        <dl className="mt-3 grid gap-1">
           {breakdown.map((item) => (
-            <div key={item.label} className="min-w-0">
-              <dt className="truncate text-[10px] font-semibold uppercase tracking-[0.08em] opacity-60">{item.label}</dt>
-              <dd className="mt-1 truncate text-sm font-extrabold tabular-nums">{item.value}</dd>
+            <div key={item.label} className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1 first:border-t first:border-current/15 first:pt-2 @min-[416px]/report:gap-x-2">
+              <dt className="opacity-80">{item.label}</dt>
+              <dd className="font-bold tabular-nums [overflow-wrap:anywhere]">{item.value}</dd>
             </div>
           ))}
         </dl>
@@ -210,6 +232,11 @@ export default function BusinessStatisticsPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [expandedMoneyKey, setExpandedMoneyKey] = useState<string | null>(null);
+  const [openMetric, setOpenMetric] = useState<ReportMetric | null>(null);
+  const viewBookings = (metric: ReportMetric) => ({
+    label: localize("Xem các đơn", "View bookings"),
+    onClick: () => setOpenMetric(metric),
+  });
 
   useEffect(() => {
     const sync = () => {
@@ -245,6 +272,7 @@ export default function BusinessStatisticsPage() {
         setExpandedMoneyKey(null);
         detailRequest.current++;
         setSelectedMoneyReservation(null);
+        setOpenMetric(null);
         setSnapshot(null);
         setLoading(true);
         return;
@@ -426,10 +454,11 @@ export default function BusinessStatisticsPage() {
   };
 
   const totals = report?.totals;
-  const dateSummary = useMemo(
-    () => `${range.from.split("-").reverse().join("/")} – ${range.to.split("-").reverse().join("/")}`,
-    [range],
-  );
+  const invoices = report?.invoices;
+  const dateSummary = useMemo(() => {
+    const dates = range.from === range.to ? [range.from] : [range.from, range.to];
+    return dates.map(day => day.split("-").reverse().join("/")).join(" – ");
+  }, [range]);
   const timelineGroups = useMemo(() => {
     if (!report) return [];
     const groups = new Map<string, {
@@ -520,8 +549,8 @@ export default function BusinessStatisticsPage() {
               {activeView === "cashier"
                 ? localize("Lịch sử theo từng ca. Chuyển khoản có thể xuất hiện ở nhiều ca trùng giờ.",
                     "Shift history. Overlapping shifts can show the same bank transfer.")
-                : localize("Thu ròng là tổng tiền đã thu trừ tổng tiền đã hoàn trong khoảng thời gian được chọn.",
-                    "Net receipts equal payments received less refunds completed in the selected period.")}
+                : localize("Thu ròng tính theo ngày thu và hoàn tiền. Doanh thu ghi nhận tính theo ngày xuất hóa đơn.",
+                    "Net receipts use payment and refund dates. Recognized revenue uses invoice dates.")}
             </p>
           </div>
           <div className="space-y-3 text-xs text-white/70 lg:text-right">
@@ -665,41 +694,69 @@ export default function BusinessStatisticsPage() {
 
           {loading && !report ? (
             <div className={moneyGridClass}>
-              {[1, 2, 3].map((item) => (
-                <div key={item} className="h-36 animate-pulse rounded-2xl bg-[#0F2A43]/7" />
+              {[1, 2, 3, 4].map((item) => (
+                <div key={item} className="h-48 animate-pulse rounded-2xl bg-[#0F2A43]/7" />
               ))}
             </div>
           ) : totals ? (
             <>
               <section className={moneyGridClass} aria-label="Tổng hợp thu chi">
                 <MoneyCard
-                  label="Tổng thu"
+                  label={localize("Tổng thu", "Payments received")}
                   value={vnd(totals.totalIncome, localeTag)}
-                  detail={`${totals.paymentCount.toLocaleString(localeTag)} giao dịch đã ghi nhận vào đơn`}
+                  detail={localize(`${totals.paymentCount.toLocaleString(localeTag)} giao dịch thu trong kỳ`,
+                    `${totals.paymentCount.toLocaleString(localeTag)} ${totals.paymentCount === 1 ? "payment" : "payments"} in the period`)}
                   tone="green"
+                  action={viewBookings("INCOME")}
                   breakdown={[
-                    { label: "Tiền mặt", value: vnd(totals.cashIncome, localeTag) },
-                    { label: "Chuyển khoản", value: vnd(totals.transferIncome, localeTag) },
+                    { label: localize("Tiền mặt", "Cash"), value: vnd(totals.cashIncome, localeTag) },
+                    { label: localize("Chuyển khoản", "Bank transfer"), value: vnd(totals.transferIncome, localeTag) },
                   ]}
                 />
                 <MoneyCard
-                  label="Tổng hoàn tiền"
+                  label={localize("Tổng hoàn tiền", "Refunds")}
                   value={vnd(totals.totalRefund, localeTag)}
-                  detail={`${totals.refundCount.toLocaleString(localeTag)} khoản hoàn đã hoàn tất`}
+                  detail={localize(`${totals.refundCount.toLocaleString(localeTag)} khoản hoàn đã hoàn tất`,
+                    `${totals.refundCount.toLocaleString(localeTag)} completed ${totals.refundCount === 1 ? "refund" : "refunds"}`)}
                   tone="red"
+                  action={viewBookings("REFUND")}
                   breakdown={[
-                    { label: "Tiền mặt", value: vnd(totals.cashRefund, localeTag) },
-                    { label: "Chuyển khoản", value: vnd(totals.transferRefund, localeTag) },
+                    { label: localize("Tiền mặt", "Cash"), value: vnd(totals.cashRefund, localeTag) },
+                    { label: localize("Chuyển khoản", "Bank transfer"), value: vnd(totals.transferRefund, localeTag) },
                   ]}
                 />
                 <MoneyCard
-                  label={localize("Thu ròng trong khoảng thời gian", "Net receipts for the period")}
+                  label={localize("Thu ròng", "Net receipts")}
                   value={vnd(totals.netRevenue, localeTag)}
                   detail={localize("Tổng thu trừ tổng hoàn trong kỳ", "Payments less refunds in the period")}
                   tone={totals.netRevenue < 0 ? "red" : "gold"}
                   featured={totals.netRevenue >= 0}
+                  action={viewBookings("NET")}
+                />
+                <MoneyCard
+                  label={localize("Doanh thu ghi nhận", "Recognized revenue")}
+                  value={invoices ? vnd(invoices.recognizedRevenue, localeTag) : "—"}
+                  detail={invoices
+                    ? localize(`${invoices.invoiceCount.toLocaleString(localeTag)} hóa đơn xuất trong kỳ`,
+                      `${invoices.invoiceCount.toLocaleString(localeTag)} ${invoices.invoiceCount === 1 ? "invoice" : "invoices"} issued in the period`)
+                    : localize("Chưa có dữ liệu hóa đơn.", "Invoice data unavailable.")}
+                  tone="gold"
+                  action={invoices && viewBookings("REVENUE")}
                 />
               </section>
+
+              {openMetric && (openMetric !== "REVENUE" || invoices) && (
+                <ReportBookingsModal
+                  key={`${report.from}/${report.to}/${openMetric}`}
+                  metric={openMetric}
+                  report={report}
+                  periodLabel={dateSummary}
+                  bookingOpen={Boolean(selectedMoneyReservation)}
+                  onShowBooking={openReservationDetail}
+                  onClose={() => setOpenMetric(null)}
+                  onRefresh={refresh}
+                />
+              )}
 
               {report.unmatchedTransferCount > 0 && (
                 <aside className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">

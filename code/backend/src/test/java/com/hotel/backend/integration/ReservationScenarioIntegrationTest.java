@@ -1811,7 +1811,14 @@ class ReservationScenarioIntegrationTest {
         room(type);
         var booking = confirmedReservation(customer(),type,1,1);
         long part = depositAmount(booking);
+        // The allocation rule sorts by createdAt. Two calls can share a clock
+        // tick, and rows returned by the database have no implied tie order.
+        var depositAt = paymentTransactionRepository.findByReservationId(booking.getId()).stream()
+                .filter(p -> p.getPurpose() == PaymentPurpose.DEPOSIT).findFirst().orElseThrow().getCreatedAt();
+        org.awaitility.Awaitility.await().pollInterval(java.time.Duration.ofMillis(2))
+                .atMost(java.time.Duration.ofSeconds(2)).until(() -> PaymentUtil.hotelNow().isAfter(depositAt.plusNanos(1_000_000)));
         var last = successfulPayment(booking,part,PaymentPurpose.FINAL_PAYMENT);
+        assertTrue(last.getCreatedAt().isAfter(depositAt));
         var cancel = cancellation("Hai khoản độc lập",true);
         cancel.setRefundChannel(RefundChannel.CASH_AT_COUNTER);
         cancel.setCancellationPenaltyAmount(part / 2);
@@ -1992,9 +1999,14 @@ class ReservationScenarioIntegrationTest {
         var cashier = userRepository.findById(r.getCashClaimUserId()).orElseThrow();
         var manager = userRepository.save(admin());
         Instant delivery = Instant.now();
+        // Revocation is exclusive. Model delivery strictly before it even on
+        // machines where consecutive Instant.now() values are identical.
+        org.awaitility.Awaitility.await().pollInterval(java.time.Duration.ofMillis(2))
+                .atMost(java.time.Duration.ofSeconds(2)).until(() -> Instant.now().isAfter(delivery.plusMillis(1)));
         paymentRefundService.verifyPayout(r.getId(),new com.hotel.backend.dto.request.VerifyPayoutRequest(
                 r.getVersion(),r.getPaymentTransaction().getId(),r.getAmount(),r.getChannel().name(),null,null,null,null,
                 null,null,null,false,true,null,false,"Đã yêu cầu dừng giao"),manager);
+        assertTrue(delivery.isBefore(r.getPayoutEvidence().revokedAt()));
         paymentRefundService.reviewCash(r.getId(),new com.hotel.backend.dto.request.CashReviewRequest(r.getVersion(),
                 com.hotel.backend.dto.request.CashReviewRequest.Action.REPORT,"Mất phản hồi sau giao",null,false),cashier);
         assertNull(r.getActualRefundAmount());

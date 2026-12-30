@@ -42,6 +42,8 @@ type DashboardSummary = {
   pendingServiceRequests: number;
   openContactMessages: number;
   totalRooms: number;
+  suspendedRooms: number;
+  sellableRooms: number;
   availableRooms: number;
   occupiedRooms: number;
   maintenanceRooms: number;
@@ -91,6 +93,8 @@ const emptySummary: DashboardSummary = {
   pendingServiceRequests: 0,
   openContactMessages: 0,
   totalRooms: 0,
+  suspendedRooms: 0,
+  sellableRooms: 0,
   availableRooms: 0,
   occupiedRooms: 0,
   maintenanceRooms: 0,
@@ -344,6 +348,7 @@ export default function DashboardOverview() {
     { label: localize("Cần dọn", "Needs cleaning"), value: summary.dirtyRooms, dot: "bg-amber-500" },
     { label: localize("Đang dọn", "Cleaning"), value: summary.cleaningRooms, dot: "bg-violet-500" },
     { label: localize("Bảo trì", "Maintenance"), value: summary.maintenanceRooms, dot: "bg-rose-500" },
+    { label: localize("Ngừng kinh doanh", "Sales suspended"), value: summary.suspendedRooms ?? 0, dot: "bg-slate-500" },
   ];
 
   const quickLinks = [
@@ -493,18 +498,24 @@ export default function DashboardOverview() {
         <div className="space-y-5">
           <section className="ops-panel-strong rounded-xl border p-5" aria-labelledby="room-status-title">
             <div className="flex items-start justify-between gap-3">
-              <div><h2 id="room-status-title" className="text-lg font-bold text-[#0F2A43]">{localize("Tình trạng phòng", "Room readiness")}</h2><p className="mt-1 text-xs text-[#66727C]">{summary.totalRooms} {localize("phòng vật lý", "physical rooms")}</p></div>
+              <div>
+                <h2 id="room-status-title" className="text-lg font-bold text-[#0F2A43]">{localize("Tình trạng phòng", "Room readiness")}</h2>
+                <p className="mt-1 text-xs text-[#66727C]">
+                  {summary.totalRooms} {localize("phòng vật lý", "physical rooms")}
+                  {summary.sellableRooms != null && localize(` · ${summary.sellableRooms} phòng kinh doanh`, ` · ${summary.sellableRooms} in inventory`)}
+                </p>
+              </div>
               <Link href="/dashboard/rooms" className="text-xs font-bold text-[#80632F] hover:text-[#0F2A43]">{localize("Mở sơ đồ", "Open board")} →</Link>
             </div>
-            <div className="mt-5 flex items-center gap-5">
+            <div className="mt-5 flex flex-wrap items-center gap-5">
               <div className="relative h-28 w-28 shrink-0 rounded-full" style={{ background: `conic-gradient(#B8944F ${occupancyAngle}deg, rgba(15,42,67,0.09) 0deg)` }}>
                 <div className="absolute inset-3 flex flex-col items-center justify-center rounded-full bg-[#FBFAF6]"><span className="text-2xl font-bold tabular-nums text-[#0F2A43]">{summary.occupancyRate}%</span><span className="text-[10px] font-bold uppercase text-[#66727C]">{localize("công suất", "occupied")}</span></div>
               </div>
-              <div className="grid flex-1 grid-cols-2 gap-x-4 gap-y-3">
+              <div className="grid min-w-0 flex-[1_1_190px] grid-cols-2 gap-x-4 gap-y-3">
                 {roomHealth.map((item) => <div key={item.label}><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${item.dot}`} /><span className="text-[11px] font-semibold text-[#66727C]">{item.label}</span></div><p className="mt-1 pl-4 text-lg font-bold tabular-nums text-[#0F2A43]">{item.value}</p></div>)}
               </div>
             </div>
-            <p className="mt-4 border-t border-[#0F2A43]/8 pt-3 text-[11px] leading-5 text-[#66727C]">{localize("Phòng cần dọn có thể vẫn thuộc trạng thái sẵn sàng; kiểm tra sơ đồ phòng trước khi gán.", "A room needing cleaning may still be marked available; check the room board before assignment.")}</p>
+            <p className="mt-4 border-t border-[#0F2A43]/8 pt-3 text-[11px] leading-5 text-[#66727C]">{localize("Phòng kinh doanh gồm cả phòng đang có khách. Chỉ phòng trống và sạch mới sẵn sàng giao cho khách.", "Inventory includes occupied rooms. Only vacant, clean rooms are ready for handover.")}</p>
           </section>
 
           {role === "ADMIN" ? (

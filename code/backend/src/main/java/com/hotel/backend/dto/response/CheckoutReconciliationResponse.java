@@ -38,6 +38,8 @@ public class CheckoutReconciliationResponse {
     private Long lateCheckoutFee;
     private Long earlyCheckoutAdjustment;
     private Long checkoutAdditionalFee;
+    private Long discountAmount;
+    private Long maxDiscountAmount;
     private Long addOnServiceAmount;
     private boolean paymentPending;
     private Long pendingWholeStayAmount;

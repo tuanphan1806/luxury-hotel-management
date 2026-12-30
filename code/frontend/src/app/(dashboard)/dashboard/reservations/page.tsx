@@ -16,7 +16,7 @@ import { useReceiptUrl } from "@/lib/use-receipt-url";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { checkoutIssue, checkoutIssueLabels, checkoutReason, formatVND } from "@/lib/checkout-reconciliation";
+import { checkoutIssue, checkoutIssueLabels, checkoutReason, formatVND, type CheckoutAdjustment } from "@/lib/checkout-reconciliation";
 import { apiClient, cachedGet, getApiErrorCode, getApiErrorStatus, invalidateGetCache } from "@/lib/api";
 import Toast from "@/components/UI/Toast";
 import CancellationOperationsModal from "@/components/reservations/CancellationOperationsModal";
@@ -73,6 +73,7 @@ import DeskPaymentQr, { type DeskQr } from "./DeskPaymentQr";
 import CheckoutTenderDialog, { type Tender } from "@/components/reservations/CheckoutTenderDialog";
 import CheckoutTenderActions from "@/components/reservations/CheckoutTenderActions";
 import StayCheckout from "@/components/reservations/StayCheckout";
+import CheckoutAdjustmentModal from "@/components/reservations/CheckoutAdjustmentModal";
 const RoomDepartureModal = dynamic(() => import("@/components/reservations/RoomDepartureModal"), { ssr: false });
 
 type ReservationStatus = "DRAFT" | "PAYMENT_PENDING" | "CONFIRMED" | "CANCELLATION_PENDING" | "CANCELLED" | "CHECKED_IN" | "CHECKED_OUT" | "NO_SHOW";
@@ -209,6 +210,8 @@ interface FinalPayment {
   remainingAmount: number;
   privateSurplus?: number;
   lateCheckoutFee?: number;
+  discountAmount?: number;
+  maxDiscountAmount?: number;
   refundableAmount?: number;
   earlyCheckoutAdjustment?: number;
   checkoutAdditionalFee?: number;
@@ -294,6 +297,8 @@ interface CheckoutReconciliationApi {
   outstandingAmount: number;
   privateSurplus?: number;
   deltaAmount: number;
+  discountAmount?: number;
+  maxDiscountAmount?: number;
   pricingVersion?: "LEGACY_V1" | "MOTEL_PACKAGE_V2";
   plannedRoomCharge?: number;
   actualRoomCharge?: number;
@@ -719,7 +724,7 @@ const ACTION_LABELS: Record<string, string> = {
   GUEST_PROFILE_UPDATED: "Cập nhật hồ sơ khách lưu trú",
   CANCEL: "Hủy đặt phòng", MARK_NO_SHOW: "Ghi nhận khách không đến",
   RESERVATION_CORRECTED: "Sửa thao tác đặt phòng",
-  UPDATE_CHECKOUT_FEE: "Điều chỉnh phụ phí", REFUND: "Xử lý hoàn tiền",
+  UPDATE_CHECKOUT_FEE: "Điều chỉnh phụ phí", UPDATE_CHECKOUT_DISCOUNT: "Điều chỉnh giảm giá", REFUND: "Xử lý hoàn tiền",
   PAYMENT_RECEIVED: "Ghi nhận thanh toán", PAYMENT_SESSION_CREATED: "Tạo phiên thanh toán",
   ROOM_HOLD_RELEASED_MANUALLY: "Nhả giữ phòng thủ công",
   ROOM_HOLD_AUTO_EXPIRED: "Giữ phòng tự hết hạn",
@@ -874,12 +879,7 @@ export default function ReservationsManagement() {
   const [walkInAddOnSelections, setWalkInAddOnSelections] = useState<Record<number, AddOnSelection>>({});
   const [isWalkInAddOnLoading, setIsWalkInAddOnLoading] = useState(false);
   const [walkInAddOnError, setWalkInAddOnError] = useState("");
-  const [isRefundFeeOpen, setIsRefundFeeOpen] = useState(false);
-
-  const [refundAdditionalFee, setRefundAdditionalFee] = useState("0");
-  const [refundFeeReasonCode, setRefundFeeReasonCode] = useState("LATE_SERVICE_CHARGE");
-  const [refundFeeReason, setRefundFeeReason] = useState("");
-  const [refundFeeError, setRefundFeeError] = useState("");
+  const [adjustment, setAdjustment] = useState<CheckoutAdjustment | null>(null);
   const [isCheckoutEscalationOpen, setIsCheckoutEscalationOpen] = useState(false);
   const [checkoutEscalationForm, setCheckoutEscalationForm] = useState({
     reasonCode: "PROVIDER_EVENT_UNMATCHED",
@@ -1248,6 +1248,7 @@ export default function ReservationsManagement() {
   }));
 
   const closeReservationModal = () => {
+    setAdjustment(null);
     setTender(null);
     setStayStart(undefined);
     checkInRequest.current++;
@@ -2074,7 +2075,8 @@ export default function ReservationsManagement() {
       const addOnServiceAmount = reconciliation.addOnServiceAmount || 0;
       const fallbackRoomCharge = Math.max(
         0,
-        reconciliation.requiredAmount - lateFee - additionalFee - addOnServiceAmount,
+        reconciliation.requiredAmount + (reconciliation.discountAmount ?? 0) - lateFee - additionalFee
+          - addOnServiceAmount - (reconciliation.extraGuestCharge ?? 0),
       );
       const roomCharge = reconciliation.actualRoomCharge ?? fallbackRoomCharge;
       const detail = toData<ReservationItem>(detailRes);
@@ -2112,6 +2114,8 @@ export default function ReservationsManagement() {
         lateCheckoutFee: lateFee,
         earlyCheckoutAdjustment: earlyAdjustment,
         checkoutAdditionalFee: additionalFee,
+        discountAmount: reconciliation.discountAmount ?? 0,
+        maxDiscountAmount: reconciliation.maxDiscountAmount,
         addOnServiceAmount,
         refundableAmount: Math.max(0, reconciliation.deltaAmount ?? 0) + (reconciliation.uncoveredRefundAmount ?? 0),
         fullyPaid: reconciliation.status === "MATCHED",
@@ -2125,13 +2129,7 @@ export default function ReservationsManagement() {
         roomFolioInProgress: reconciliation.roomFolioInProgress,
         refundPending: reconciliation.refundPending,
       });
-      if (editFee) {
-        setRefundAdditionalFee(String(additionalFee));
-        setRefundFeeReasonCode("LATE_SERVICE_CHARGE");
-        setRefundFeeReason("");
-        setRefundFeeError("");
-        setIsRefundFeeOpen(true);
-      }
+      if (editFee) setAdjustment("fee");
       return reconciliation;
     } catch (error: unknown) {
       setFinalPayment(null);
@@ -2171,7 +2169,7 @@ export default function ReservationsManagement() {
         return;
       }
       // A same-tab fragment change must not stack a QR over a different reservation.
-      if (isActionLoading || tenderBusy.current || tender || departureTarget || isRefundFeeOpen
+      if (isActionLoading || tenderBusy.current || tender || departureTarget || adjustment
         || (selectedReservation && (!finalPayment || (selectedReservation.roomTypes?.reduce((n, line) => n + line.quantity, 0) ?? 0) > 1))) {
         window.history.replaceState(null, "", "/dashboard/reservations");
         return;
@@ -2219,7 +2217,7 @@ export default function ReservationsManagement() {
     restore();
     window.addEventListener("hashchange", restore);
     return () => window.removeEventListener("hashchange", restore);
-  }, [operatorScope, isActionLoading, tender, departureTarget, isRefundFeeOpen, selectedReservation, finalPayment]);
+  }, [operatorScope, isActionLoading, tender, departureTarget, adjustment, selectedReservation, finalPayment]);
 
   const leaveDeskQr = (item?: ReservationItem, view = false) => {
     setDeskQr(null);
@@ -2389,56 +2387,36 @@ export default function ReservationsManagement() {
     }
   };
 
-  const openCheckoutAdditionalFee = () => {
-    setRefundAdditionalFee(String(finalPayment?.checkoutAdditionalFee || 0));
-    setRefundFeeReasonCode("LATE_SERVICE_CHARGE");
-    setRefundFeeReason("");
-    setRefundFeeError("");
-    setIsRefundFeeOpen(true);
-  };
-
-  const closeCheckoutFee = () => {
-    setIsRefundFeeOpen(false);
+  const openCheckoutAdditionalFee = () => setAdjustment("fee");
+  const closeAdjustment = () => {
+    setAdjustment(null);
     if (departureTarget) {
       setFinalPayment(null);
       setSelectedReservation(null);
     }
   };
 
-  const handleCheckoutAdditionalFee = async () => {
-    if (!selectedReservation || !finalPayment) return;
-    const additionalFee = Number(refundAdditionalFee.replace(/[^0-9]/g, ""));
-    if (!Number.isSafeInteger(additionalFee) || additionalFee < 0) {
-      setRefundFeeError("Phụ phí phải là số nguyên không âm.");
-      return;
-    }
-    if (!refundFeeReasonCode.trim() || !refundFeeReason.trim()) {
-      setRefundFeeError("Vui lòng chọn mã lý do và ghi chú điều chỉnh phụ phí.");
-      return;
-    }
-    const operationScope = `reservation:${selectedReservation.id}:CHECKOUT_FEE:${additionalFee}`;
-    setIsActionLoading(true);
-    try {
-      await apiClient.patch(
-        `/api/reservations/check-out/${selectedReservation.id}/additional-fee`,
-        {
-          additionalFee,
-          reasonCode: refundFeeReasonCode.trim(),
-          reason: refundFeeReason.trim(),
-        },
-        { headers: { "Idempotency-Key": getOrCreateIdempotencyKey(operationScope) } },
-      );
-      clearIdempotencyKey(operationScope);
-      showToast("Đã cập nhật phụ phí checkout", "success");
-      closeCheckoutFee();
-      await loadReservations();
-      if (!departureTarget) await openFinalPayment(selectedReservation);
-    } catch (error: unknown) {
-      setRefundFeeError(getApiErrorMessage(error, "Không thể cập nhật phụ phí"));
-    } finally {
-      setIsActionLoading(false);
-    }
+  const adjustmentSaved = async () => {
+    if (!selectedReservation) return;
+    closeAdjustment();
+    invalidateGetCache("/api/reservations");
+    const updated = departureTarget ? true : await openFinalPayment(selectedReservation);
+    await loadReservations();
+    if (!updated) return;
+    showToast(adjustment === "discount"
+      ? localize("Đã cập nhật giảm giá cho đơn", "Reservation discount updated")
+      : localize("Đã cập nhật phụ phí checkout", "Additional fee updated"), "success");
   };
+
+  const discountUnavailable = finalPayment?.paymentPending || finalPayment?.refundPending
+    || finalPayment?.roomFolioInProgress || finalPayment?.qrMismatch;
+  const discountButton = (
+    <button type="button" disabled={isActionLoading || !operatorScope || discountUnavailable}
+      onClick={() => setAdjustment("discount")}
+      className="min-h-11 rounded-lg border border-emerald-500 bg-white px-4 text-sm font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50">
+      {finalPayment?.discountAmount ? localize("Sửa giảm giá", "Edit discount") : localize("Giảm giá", "Discount")}
+    </button>
+  );
 
   const openCheckoutEscalation = () => {
     setCheckoutEscalationForm({ reasonCode: "PROVIDER_EVENT_UNMATCHED", note: "" });
@@ -4346,7 +4324,7 @@ export default function ReservationsManagement() {
             <div className="border-b border-[#0F2A43]/10 px-6 py-5 pr-16">
               <p className="text-xs font-bold uppercase tracking-[0.14em] text-[#66727C]">{localize("Đối soát trả phòng", "Checkout reconciliation")}</p>
               <h2 id="checkout-reconciliation-title" className="mt-1 text-2xl font-bold text-[#0F2A43]">{localize("Đơn đặt phòng", "Reservation")} {selectedReservation.reservationCode}</h2>
-              <p className="mt-1 text-sm text-[#66727C]">{localize("Kiểm tra tiền phòng, phụ phí và khoản đã thanh toán trước khi trả phòng.", "Review room charges, fees and payments before checkout.")}</p>
+              <p className="mt-1 text-sm text-[#66727C]">{localize("Kiểm tra tiền phòng, phụ phí, giảm giá và số tiền đã thanh toán trước khi trả phòng.", "Review room charges, fees, discounts and payments before checkout.")}</p>
             </div>
             {(selectedReservation.roomTypes?.reduce((sum,line)=>sum+line.quantity,0)??0)>1 ?
               <div>
@@ -4363,6 +4341,7 @@ export default function ReservationsManagement() {
                 <StayCheckout key={selectedReservation.id} id={selectedReservation.id} start={stayStart}
                   matched={finalPayment.reconciliationStatus==="MATCHED"} busy={isActionLoading}
                   priceDetails={()=>setIsChargeBreakdownOpen(true)} editFee={openCheckoutAdditionalFee}
+                  discountAction={discountButton} discountAmount={finalPayment.discountAmount ?? 0}
                   escalate={openCheckoutEscalation}
                   legacy={()=>{setDepartureTarget(selectedReservation);setSelectedReservation(null);setFinalPayment(null);}}
                   refresh={()=>{void loadPendingRefunds();void loadReservations();void openFinalPayment(selectedReservation,false,true);}}
@@ -4422,6 +4401,7 @@ export default function ReservationsManagement() {
                   {(finalPayment.addOnServiceAmount || 0) > 0 && <div className="flex justify-between gap-4 text-[#80632F]"><span className="font-semibold">{localize("Dịch vụ thêm", "Add-on services")}</span><span className="font-bold">+ {formatVND(finalPayment.addOnServiceAmount)}</span></div>}
                   {finalPayment.pricingVersion !== "MOTEL_PACKAGE_V2" && <div className="flex justify-between gap-4"><span className="text-[#66727C]">{localize("Phụ phí trả muộn", "Late checkout fee")}</span><span className="font-semibold">+ {formatVND(finalPayment.lateCheckoutFee || 0)}</span></div>}
                   <div className="flex justify-between gap-4"><span className="text-[#66727C]">{localize("Phụ phí khác", "Additional fee")}</span><span className="font-semibold">+ {formatVND(finalPayment.checkoutAdditionalFee || 0)}</span></div>
+                  <div className="flex justify-between gap-4 text-emerald-800"><span>{localize("Giảm giá", "Discount")}</span><span className="font-semibold">− {formatVND(finalPayment.discountAmount || 0)}</span></div>
                   <div className="flex justify-between gap-4 border-t-2 border-[#0F2A43]/15 pt-4"><span className="font-bold text-[#0F2A43]">{localize("Tổng phải trả", "Total due")}</span><span className="text-xl font-extrabold text-[#0F2A43]">{formatVND(finalPayment.totalAmount)}</span></div>
                 </div>
               </div>
@@ -4504,26 +4484,38 @@ export default function ReservationsManagement() {
                   </div>}
                   {!(finalPayment.qrMismatch && finalPayment.reservedRefundAmount > 0) && (finalPayment.refundableAmount || 0) > 0 && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4"><p className="text-sm font-bold text-emerald-800">{localize("Khi trả phòng · Cần hoàn lại", "Refund at checkout")}: {formatVND(finalPayment.refundableAmount)}</p><p className="mt-1 text-xs leading-5 text-emerald-700">{localize("Chỉ xử lý khoản dư khi khách thực sự trả phòng.", "Settle the remaining credit when the guest checks out.")}</p><button type="button" disabled={isActionLoading} onClick={handleCheckoutRefund} className="mt-3 min-h-10 rounded-lg bg-emerald-700 px-4 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">{localize("Xử lý hoàn tiền", "Process refund")}</button></div>}
                   {finalPayment.paymentPending && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm font-bold text-sky-900">{localize("Giao dịch đang chờ xác nhận", "Payment is pending")}</p><p className="mt-1 text-xs leading-5 text-sky-800">{localize("Hãy chờ hệ thống xác nhận hoặc kiểm tra giao dịch SePay trước khi thu tiếp.", "Wait for confirmation or check the pending SePay transaction before collecting again.")}</p></div>}
-                  <div className="rounded-xl border border-orange-200 bg-orange-50/60 p-4">
-                    <p className="text-sm font-bold text-orange-900">
-                      {localize("Có phụ phí phát sinh?", "Is there an additional charge?")}
-                    </p>
-                    <p className="mt-1 text-xs leading-5 text-orange-800">
-                      {localize(
-                        "Thêm khoản phí dịch vụ, hư hỏng hoặc chi phí phát sinh chưa được ghi nhận và nêu rõ lý do. Hệ thống sẽ tự đối soát lại sau khi lưu.",
-                        "Add any unrecorded service, damage, or incidental charge and document the reason. The system will reconcile again after saving.",
-                      )}
-                    </p>
-                    <button type="button" disabled={isActionLoading} onClick={()=>openCheckoutAdditionalFee()} className="mt-3 min-h-10 rounded-lg border border-orange-400 bg-white px-4 text-xs font-bold text-orange-900 hover:bg-orange-100 disabled:opacity-50">
-                      {localize("Thêm phụ phí", "Add fee")}
-                    </button>
+                  <div className="grid gap-3 sm:col-span-2 sm:grid-cols-2">
+                    <div className="flex flex-col items-start rounded-xl border border-orange-200 bg-orange-50/60 p-4">
+                      <p className="text-sm font-bold text-orange-900">{localize("Có phụ phí phát sinh?", "Is there an additional charge?")}</p>
+                      <p className="mb-3 mt-1 flex-1 text-xs leading-5 text-orange-800">
+                        {localize("Cộng phí dịch vụ, phí hư hỏng hoặc chi phí phát sinh vào tổng đơn.",
+                          "Add service, damage or incidental charges to the total.")}
+                      </p>
+                      <button type="button" disabled={isActionLoading} onClick={openCheckoutAdditionalFee}
+                        className="min-h-11 rounded-lg border border-orange-400 bg-white px-4 text-sm font-bold text-orange-900 hover:bg-orange-100 disabled:opacity-50">
+                        {localize("Thêm phụ phí", "Add fee")}
+                      </button>
+                    </div>
+                    <div className="flex flex-col items-start rounded-xl border border-emerald-200 bg-emerald-50/60 p-4">
+                      <p className="text-sm font-bold text-emerald-900">{localize("Giảm giá cho đơn?", "Apply a discount?")}</p>
+                      <p className="mb-3 mt-1 flex-1 text-xs leading-5 text-emerald-800">
+                        {discountUnavailable
+                          ? localize("Hãy xử lý giao dịch đang chờ trước khi giảm giá.", "Resolve pending transactions before discounting.")
+                          : finalPayment.discountAmount
+                            ? localize(`Đã giảm ${formatVND(finalPayment.discountAmount)}. Bạn có thể sửa hoặc bỏ khoản giảm.`,
+                              `Discounted by ${formatVND(finalPayment.discountAmount)}. Edit or remove the discount.`)
+                            : localize("Nhập số tiền muốn giảm. Hệ thống sẽ trừ khoản này khỏi tổng đơn.",
+                              "Enter the amount to deduct from the total.")}
+                      </p>
+                      {discountButton}
+                    </div>
                   </div>
                 </div>
                 <div className="mt-4 border-t border-[#0F2A43]/10 pt-3 text-right"><button type="button" disabled={isActionLoading} onClick={openCheckoutEscalation} className="min-h-10 rounded-lg px-3 text-xs font-bold text-[#66727C] underline decoration-dotted underline-offset-4 hover:bg-amber-50 hover:text-amber-900 disabled:opacity-50">{localize("Vẫn lệch do lỗi kỹ thuật? Gửi quản trị viên kiểm tra", "Still mismatched due to a technical issue? Request an administrator review")}</button></div>
               </div>
             )}
             <div className="flex flex-wrap justify-end gap-3 border-t border-[#0F2A43]/10 px-6 py-4">
-              {finalPayment.reconciliationStatus === "MATCHED" && <><button disabled={isActionLoading} onClick={()=>openCheckoutAdditionalFee()} className="min-h-11 rounded-lg border border-orange-300 bg-orange-50 px-5 py-3 text-xs font-bold uppercase tracking-wider text-orange-800 hover:bg-orange-100 disabled:opacity-50">{localize("Thêm / sửa phụ phí", "Add / edit fee")}</button><button disabled={isActionLoading} onClick={handleCheckOut} className="rounded-xl bg-rose-700 px-5 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-sm hover:bg-rose-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">{localize("Hoàn tất trả phòng", "Complete checkout")}</button></>}
+              {finalPayment.reconciliationStatus === "MATCHED" && <><button disabled={isActionLoading} onClick={()=>openCheckoutAdditionalFee()} className="min-h-11 rounded-lg border border-orange-300 bg-orange-50 px-5 py-3 text-xs font-bold uppercase tracking-wider text-orange-800 hover:bg-orange-100 disabled:opacity-50">{localize("Thêm / sửa phụ phí", "Add / edit fee")}</button>{discountButton}<button disabled={isActionLoading} onClick={handleCheckOut} className="rounded-xl bg-rose-700 px-5 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-sm hover:bg-rose-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">{localize("Hoàn tất trả phòng", "Complete checkout")}</button></>}
               {finalPayment.reconciliationStatus === "MISMATCH" && <button type="button" disabled={isActionLoading} onClick={() => void openFinalPayment(selectedReservation)} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-xs font-bold uppercase tracking-wider text-[#0F2A43] hover:bg-[#F1F0EA] disabled:opacity-50">{localize("Đối soát lại", "Recheck")}</button>}
             </div>
             </>}
@@ -4617,6 +4609,7 @@ export default function ReservationsManagement() {
                   <p className="flex justify-between gap-3"><span className="text-[#66727C]">{localize("Phụ thu khách thêm", "Extra guest charge")}</span><b>{formatVND(finalPayment.extraGuestCharge || 0)}</b></p>
                   <p className="flex justify-between gap-3"><span className="text-[#66727C]">{localize("Dịch vụ đã xác nhận", "Confirmed services")}</span><b>{formatVND(finalPayment.addOnServiceAmount || 0)}</b></p>
                   <p className="flex justify-between gap-3"><span className="text-[#66727C]">{localize("Phụ phí khác", "Other charges")}</span><b>{formatVND(finalPayment.checkoutAdditionalFee || 0)}</b></p>
+                  <p className="flex justify-between gap-3 text-emerald-800"><span>{localize("Giảm giá", "Discount")}</span><b>− {formatVND(finalPayment.discountAmount || 0)}</b></p>
                   <p className="flex justify-between gap-3 border-t border-[#0F2A43]/10 pt-3 font-bold text-[#0F2A43] sm:col-span-2"><span>{localize("Tổng phải trả", "Total due")}</span><span className="text-lg">{formatVND(finalPayment.totalAmount)}</span></p>
                 </div>
               </section>
@@ -4627,79 +4620,10 @@ export default function ReservationsManagement() {
         </ViewportModal>
       )}
 
-      {isRefundFeeOpen && selectedReservation && finalPayment && (
-        <ViewportModal open onClose={closeCheckoutFee} labelledBy="refund-fee-title" busy={isActionLoading} panelClassName="max-w-lg" testId="refund-fee-modal">
-          <section className="flex min-h-0 flex-1 flex-col">
-            <header className="border-b border-[#0F2A43]/10 px-6 py-5">
-              <p className="text-xs font-bold uppercase tracking-[0.16em] text-orange-700">{localize("Đối soát trước trả phòng", "Pre-checkout reconciliation")}</p>
-              <h2 id="refund-fee-title" className="mt-1 text-xl font-bold text-[#0F2A43]">{localize("Thêm hoặc điều chỉnh phụ phí", "Add or adjust additional fee")}</h2>
-              <p className="mt-1 text-sm text-[#66727C]">{localize("Đơn", "Reservation")} {selectedReservation.reservationCode}. {localize("Giá trị mới sẽ thay thế phụ phí hiện tại và được dùng để đối soát tổng chi phí.", "The new amount replaces the current additional fee and is used to reconcile the total charge.")}</p>
-            </header>
-
-            <div className="lux-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
-              <label className="block text-sm font-semibold text-[#0F2A43]">
-                {localize("Tổng phụ phí áp dụng", "Total additional fee")} (VND)
-                <div className="relative mt-2">
-                  <input
-                    autoFocus
-                    inputMode="numeric"
-                    value={refundAdditionalFee}
-                    onChange={(event) => {
-                      setRefundAdditionalFee(event.target.value.replace(/[^0-9]/g, ""));
-                      setRefundFeeError("");
-                    }}
-                    className="min-h-11 w-full rounded-lg border border-[#0F2A43]/15 px-4 pr-14 text-right text-lg font-bold tabular-nums outline-none focus:border-[#B8944F] focus:ring-2 focus:ring-[#B8944F]/25"
-                    aria-invalid={Boolean(refundFeeError)}
-                    aria-describedby="refund-fee-help"
-                  />
-                  <span className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-sm font-semibold text-[#66727C]">đ</span>
-                </div>
-                <span id="refund-fee-help" className="mt-1.5 block text-xs font-normal text-[#66727C]">{localize("Nhập tổng phụ phí của đơn; nhập 0 để bỏ khoản phụ phí hiện tại.", "Enter the reservation's total additional fee; enter 0 to remove the current fee.")}</span>
-              </label>
-
-              <label className="block text-sm font-semibold text-[#0F2A43]">
-                {localize("Loại điều chỉnh", "Adjustment reason")} *
-                <select value={refundFeeReasonCode} onChange={(event) => { setRefundFeeReasonCode(event.target.value); setRefundFeeError(""); }} className="mt-2 min-h-11 w-full rounded-lg border border-[#0F2A43]/15 bg-white px-3 text-sm outline-none focus:border-[#B8944F]">
-                  <option value="LATE_SERVICE_CHARGE">{localize("Phụ phí dịch vụ phát sinh", "Additional service charge")}</option>
-                  <option value="DAMAGE_CHARGE">{localize("Phí hư hỏng / thất lạc", "Damage or loss charge")}</option>
-                  <option value="CORRECT_WRONG_FEE">{localize("Sửa phụ phí nhập sai", "Correct an incorrect fee")}</option>
-                  <option value="OTHER_DOCUMENTED_FEE">{localize("Khoản phí khác có chứng từ", "Other documented fee")}</option>
-                </select>
-              </label>
-              <label className="block text-sm font-semibold text-[#0F2A43]">
-                {localize("Ghi chú điều chỉnh", "Adjustment note")} *
-                <textarea rows={3} maxLength={500} value={refundFeeReason} onChange={(event) => { setRefundFeeReason(event.target.value); setRefundFeeError(""); }} placeholder={localize("Mô tả khoản phí, căn cứ và người xác nhận", "Describe the charge, evidence, and approver")} className="mt-2 w-full resize-none rounded-lg border border-[#0F2A43]/15 px-3 py-2 text-sm outline-none focus:border-[#B8944F]" />
-              </label>
-
-              {(() => {
-                const nextTotal = finalPayment.totalAmount - (finalPayment.checkoutAdditionalFee || 0) + Number(refundAdditionalFee || 0);
-                const difference = finalPayment.paidAmount - nextTotal;
-                const privateSurplus = finalPayment.privateSurplus ?? 0;
-                const due = Math.max(0, privateSurplus - difference);
-                const surplus = Math.max(privateSurplus, difference);
-                return <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#F1F0EA] p-4">
-                  <div><p className="text-xs text-[#66727C]">Tổng sau phụ phí</p><p className="mt-1 font-bold tabular-nums text-[#0F2A43]">{formatVND(nextTotal)}</p></div>
-                  <div className="text-right"><p className="text-xs text-[#66727C]">Kết quả dự kiến</p><p className={`mt-1 font-bold tabular-nums ${difference > 0 ? "text-emerald-700" : difference < 0 ? "text-rose-700" : "text-[#0F2A43]"}`}>{finalPayment.refundPending
-                    ? localize("Chờ xử lý khoản hoàn", "Pending refund review")
-                    : privateSurplus > 0 ? <>
-                        <span className="block text-rose-700">{localize("Còn thu","Due")} {formatVND(due)}</span>
-                        <span className="block text-amber-800">{localize("Dư cần xử lý","Credit to resolve")} {formatVND(surplus)}</span>
-                      </>
-                    : difference > 0 ? localize("Hoàn", "Refund") + " " + formatVND(difference)
-                    : difference < 0 ? localize("Thu thêm", "Collect") + " " + formatVND(-difference)
-                    : localize("Đã cân bằng", "Balanced")}</p></div>
-                </div>;
-              })()}
-
-              {refundFeeError && <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700" role="alert">{refundFeeError}</p>}
-            </div>
-
-            <footer className="flex flex-col-reverse gap-3 border-t border-[#0F2A43]/10 px-6 py-4 sm:flex-row sm:justify-end">
-              <button type="button" disabled={isActionLoading} onClick={closeCheckoutFee} className="min-h-11 rounded-lg border border-[#0F2A43]/20 px-5 text-sm font-bold text-[#0F2A43] hover:bg-[#F1F0EA] disabled:opacity-50">{localize("Hủy", "Cancel")}</button>
-              <button type="button" disabled={isActionLoading} onClick={handleCheckoutAdditionalFee} className="min-h-11 rounded-lg bg-[#0F2A43] px-5 text-sm font-bold text-white hover:bg-[#091E30] disabled:opacity-50">{isActionLoading ? localize("Đang lưu...", "Saving...") : localize("Lưu và đối soát lại", "Save and reconcile")}</button>
-            </footer>
-          </section>
-        </ViewportModal>
+      {adjustment && selectedReservation && finalPayment && (
+        <CheckoutAdjustmentModal kind={adjustment} code={selectedReservation.reservationCode} bill={finalPayment}
+          operator={operatorScope} busy={isActionLoading} setBusy={setIsActionLoading}
+          close={closeAdjustment} saved={adjustmentSaved} />
       )}
 
       {isCheckoutEscalationOpen && selectedReservation && finalPayment && (
@@ -5160,7 +5084,7 @@ export default function ReservationsManagement() {
         />
       )}
       {departureTarget && <RoomDepartureModal key={departureTarget.id} id={departureTarget.id} code={departureTarget.reservationCode}
-        onEditFee={() => void openFinalPayment(departureTarget, true)} feeEditorOpen={isRefundFeeOpen}
+        onEditFee={() => void openFinalPayment(departureTarget, true)} feeEditorOpen={adjustment === "fee"}
         onClose={() => setDepartureTarget(null)} onSaved={() => void loadReservations()} />}
     </div>
   );

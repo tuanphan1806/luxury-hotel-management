@@ -83,13 +83,13 @@ public class BusinessStatisticsCsvService {
         lines.add("Loại dòng;Kỳ hoặc mã đơn;Trạng thái đơn;Phát sinh gần nhất;"
                 + "Thu tiền mặt;Thu chuyển khoản;Tổng thu;"
                 + "Hoàn tiền mặt;Hoàn chuyển khoản;Tổng hoàn;"
-                + "Thu ròng trong khoảng thời gian;Số giao dịch thu;Số khoản hoàn");
+                + "Thu ròng trong khoảng thời gian;Số giao dịch thu;Số khoản hoàn;Doanh thu ghi nhận theo kỳ");
         lines.add(moneyRow(
                 "TỔNG CỘNG",
                 report.from() + " - " + report.to(),
                 null,
                 null,
-                report.totals()));
+                report.totals(), report.invoices().recognizedRevenue()));
         for (MoneyReportResponse.Period period : report.periods()) {
             lines.add(moneyRow(
                     "THEO KỲ",
@@ -97,7 +97,7 @@ public class BusinessStatisticsCsvService {
                             + period.periodEndExclusive().minusDays(1),
                     null,
                     null,
-                    period.amounts()));
+                    period.amounts(), period.invoices().recognizedRevenue()));
         }
 
         int page = 0;
@@ -116,7 +116,7 @@ public class BusinessStatisticsCsvService {
                         reservation.reservationCode(),
                         reservation.reservationStatus(),
                         reservation.lastMovementAtUtc(),
-                        reservation.amounts()));
+                        reservation.amounts(), null)); // These are movement rows, not invoices issued in the period.
                 exported++;
             }
             page++;
@@ -136,7 +136,8 @@ public class BusinessStatisticsCsvService {
             Object periodOrReservation,
             String reservationStatus,
             Object lastMovement,
-            MoneyReportResponse.Breakdown amounts) {
+            MoneyReportResponse.Breakdown amounts,
+            BigDecimal recognizedRevenue) {
         return row(
                 rowType,
                 periodOrReservation,
@@ -150,7 +151,8 @@ public class BusinessStatisticsCsvService {
                 amounts.totalRefund(),
                 amounts.netRevenue(),
                 amounts.paymentCount(),
-                amounts.refundCount());
+                amounts.refundCount(),
+                recognizedRevenue);
     }
 
     private ExportFile revenue(

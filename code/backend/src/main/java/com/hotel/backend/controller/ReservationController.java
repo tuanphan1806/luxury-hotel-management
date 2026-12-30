@@ -6,6 +6,7 @@ import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
+import com.hotel.backend.dto.request.CheckoutDiscountRequest;
 import com.hotel.backend.dto.request.CancelReservationRequest;
 import com.hotel.backend.dto.request.RejectReservationRequest;
 import com.hotel.backend.dto.request.CreateReservationRequest;
@@ -580,6 +581,26 @@ public ApiResponse<List<AvailabilityResponse>> checkAvailability(
                 reservationId -> reservationService.getReservation(
                         Long.valueOf(reservationId), currentUser, null));
         return ApiResponse.success("Đã cập nhật phụ phí checkout", response);
+    }
+
+    @Operation(summary = "Set or remove the discount on a checked-in reservation")
+    @PatchMapping("/check-out/{id}/discount")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public ApiResponse<ReservationResponse> updateCheckoutDiscount(
+            @PathVariable Long id,
+            @Valid @RequestBody CheckoutDiscountRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @AuthenticationPrincipal com.hotel.backend.entity.User currentUser) {
+        ReservationResponse response = idempotencyService.execute(
+                idempotencyKey, "RESERVATION_CHECKOUT_DISCOUNT",
+                idempotencyService.actorScope(currentUser, null),
+                java.util.Map.of("reservationId", id, "request", request),
+                "RESERVATION",
+                () -> reservationService.updateCheckoutDiscount(id, request),
+                item -> String.valueOf(item.getId()),
+                reservationId -> reservationService.getReservation(
+                        Long.valueOf(reservationId), currentUser, null));
+        return ApiResponse.success("Đã cập nhật giảm giá cho đơn", response);
     }
 
     @Operation(summary = "Request checkout refund", description = "Create refund requests for the current checkout excess")

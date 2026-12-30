@@ -1,5 +1,6 @@
 package com.hotel.backend.migration;
 
+import com.hotel.backend.dto.response.MoneyReportResponse.Metric;
 import com.hotel.backend.statistics.BusinessStatisticsQueryRepository;
 import com.hotel.backend.statistics.StatisticsGranularity;
 import com.hotel.backend.statistics.StatisticsPeriod;
@@ -71,6 +72,40 @@ class BusinessStatisticsQueryMigrationIT {
                 20).content()).isEmpty();
         assertThat(repository.ledger(
                 period, null, null, null, 0, 25).content()).isEmpty();
+    }
+
+    @Test
+    void completedUnlinkedRefundsAppearByRefundCodeOnlyInRefundAndNetCards() {
+        var source = freshDataSource();
+        var jdbc = new JdbcTemplate(source);
+        var repository = new BusinessStatisticsQueryRepository(new NamedParameterJdbcTemplate(source));
+        var day = LocalDate.of(2026, 7, 10);
+        var period = StatisticsPeriod.resolve(day, day, Clock.systemUTC());
+        jdbc.update("""
+                INSERT INTO payment_provider_events(id, provider, provider_event_id, dedup_key, status,
+                    payload_hash, transfer_type, amount, received_at_utc, created_at)
+                VALUES ('in', 'SEPAY', 'qa-in', 'qa-in', 'PROCESSED', repeat('a',64),
+                    'in', 50000, TIMESTAMPTZ '2026-07-10 03:00:00Z', TIMESTAMP '2026-07-10 10:00:00')
+                """);
+        jdbc.update("""
+                INSERT INTO payment_refunds(id, provider_event_id, source_type, source_key, provider, channel,
+                    status, amount, requested_amount, actual_refund_amount, request_id, refund_code,
+                    completed_at_utc, created_at)
+                VALUES ('unmatched', 'in', 'UNMATCHED_TRANSFER', 'unmatched:in', 'SEPAY',
+                    'MANUAL_BANK_TRANSFER', 'SUCCEEDED', 50000, 50000, 50000, 'req-in', 'RF0000000000000001',
+                    TIMESTAMPTZ '2026-07-10 04:00:00Z', TIMESTAMP '2026-07-10 10:01:00')
+                """);
+        assertThat(repository.reservationMoney(period, null, 0, 10).content()).isEmpty();
+        assertThat(repository.reservationMoney(period, null, 0, 10, Metric.INCOME).totalElements()).isZero();
+        for (Metric metric : List.of(Metric.REFUND, Metric.NET)) {
+            var page = repository.reservationMoney(period, "rf000", 0, 10, metric);
+            assertThat(page.totalElements()).isEqualTo(1);
+            assertThat(page.content()).singleElement().satisfies(row -> {
+                assertThat(row.reservationId()).isNull();
+                assertThat(row.unlinkedRefundCode()).isEqualTo("RF0000000000000001");
+                assertThat(row.amounts().netRevenue()).isEqualByComparingTo("-50000");
+            });
+        }
     }
 
     @Test
@@ -323,6 +358,10 @@ class BusinessStatisticsQueryMigrationIT {
                         LocalDate.of(2026, 7, 10),
                         LocalDate.of(2026, 7, 11));
         assertThat(moneyFlow.get(0).cashIncome()).isZero();
+        assertThat(moneyFlow.get(0).invoices().recognizedRevenue()).isZero();
+        assertThat(moneyFlow.get(1).invoices().recognizedRevenue())
+                .isEqualByComparingTo(revenue.get(1).recognizedRevenue());
+        assertThat(moneyFlow.get(1).invoices().invoiceCount()).isEqualTo(1);
         assertThat(moneyFlow.get(0).transferIncome())
                 .isEqualByComparingTo("200000");
         assertThat(moneyFlow.get(0).unmatchedTransferCount()).isEqualTo(1);
@@ -357,6 +396,20 @@ class BusinessStatisticsQueryMigrationIT {
                     assertThat(entry.amounts().paymentCount()).isEqualTo(1);
                     assertThat(entry.amounts().refundCount()).isEqualTo(2);
                 });
+        var income = repository.reservationMoney(period, "stats-1", 0, 20, Metric.INCOME);
+        var refunds = repository.reservationMoney(period, "stats-1", 0, 20, Metric.REFUND);
+        var net = repository.reservationMoney(period, "stats-1", 0, 20, Metric.NET);
+        assertThat(income.content()).singleElement().satisfies(row ->
+                assertThat(row.lastMovementAtUtc()).isEqualTo(Instant.parse("2026-07-09T17:30:00Z")));
+        assertThat(refunds.content()).singleElement().satisfies(row ->
+                assertThat(row.lastMovementAtUtc()).isEqualTo(Instant.parse("2026-07-10T18:10:00Z")));
+        assertThat(net.content()).singleElement().satisfies(row ->
+                assertThat(row.amounts().netRevenue()).isEqualByComparingTo("165000"));
+        var refundDay = LocalDate.of(2026, 7, 11);
+        var refundRange = StatisticsPeriod.resolve(refundDay, refundDay, Clock.systemUTC());
+        assertThat(repository.reservationMoney(refundRange, null, 0, 1, Metric.INCOME).totalElements()).isZero();
+        assertThat(repository.reservationMoney(refundRange, null, 0, 1, Metric.NET).content())
+                .singleElement().satisfies(row -> assertThat(row.amounts().netRevenue()).isEqualByComparingTo("-35000"));
         assertThat(repository.reservationMoneyByPeriod(
                 period, StatisticsGranularity.DAY, "stats-1", 0, 20)
                 .content())
@@ -497,6 +550,31 @@ class BusinessStatisticsQueryMigrationIT {
             assertThat(row.soldHours()).isEqualByComparingTo("11");
             assertThat(row.recognizedRoomRevenue()).isEqualByComparingTo("170000");
         });
+    }
+
+    @Test
+    void reopenedRoomStillExcludesFullSuspendedDaysFromBothOccupancyReports() {
+        var source = freshDataSource();
+        var jdbc = new JdbcTemplate(source);
+        var repository = new BusinessStatisticsQueryRepository(new NamedParameterJdbcTemplate(source));
+        var period = StatisticsPeriod.resolve(LocalDate.of(2026, 7, 1), LocalDate.of(2026, 7, 4), Clock.systemUTC());
+        jdbc.update("INSERT INTO room_types(type_name, code, max_guests) VALUES ('Sale', 'SALE', 2)");
+        jdbc.update("""
+                INSERT INTO rooms(room_name, room_type_id, status, sellable, cleaning_status, created_at)
+                SELECT '106', id, 'AVAILABLE', TRUE, 'CLEAN', TIMESTAMP '2026-01-01' FROM room_types WHERE code='SALE'
+                """);
+        jdbc.update("""
+                INSERT INTO reservation_audit_logs(target_type, target_id, action, actor_name, actor_role,
+                    detail_json, old_value_json, occurred_at_utc)
+                SELECT 'ROOM', id::text, 'ROOM_UPDATED', 'Admin', 'ADMIN',
+                       '{"operation":"RESUME_ROOM_SALES"}', '{"decommissionedAt":"2026-07-01T14:00"}',
+                       TIMESTAMPTZ '2026-07-03 18:00:00+00'
+                FROM rooms WHERE room_name='106'
+                """);
+        assertThat(repository.dailyOccupancy(period)).extracting(row -> row.availableHours().intValueExact())
+                .containsExactly(24, 0, 0, 24);
+        assertThat(repository.roomTypePerformance(period)).singleElement()
+                .satisfies(row -> assertThat(row.availableHours()).isEqualByComparingTo("48"));
     }
 
     private DriverManagerDataSource freshDataSource() {

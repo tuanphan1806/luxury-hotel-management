@@ -56,6 +56,7 @@ const ACTION_LABELS: Record<string, string> = {
   MARK_NO_SHOW: "Ghi nhận khách không đến",
   RESERVATION_CORRECTED: "Sửa thao tác đặt phòng",
   UPDATE_CHECKOUT_FEE: "Điều chỉnh phụ phí checkout",
+  UPDATE_CHECKOUT_DISCOUNT: "Điều chỉnh giảm giá cho đơn",
   REFUND: "Xử lý hoàn tiền",
   PAYMENT_RECEIVED: "Ghi nhận tiền vào",
   PAYMENT_SESSION_CREATED: "Tạo phiên thanh toán",

@@ -8,6 +8,35 @@ export function formatVND(value?: number | null) {
   return typeof value === "number" && Number.isFinite(value) ? vnd.format(value) : "-";
 }
 
+export type CheckoutAdjustment = "fee" | "discount";
+
+export type CheckoutAmounts = {
+  totalAmount: number;
+  paidAmount: number;
+  privateSurplus?: number;
+  checkoutAdditionalFee?: number;
+  discountAmount?: number;
+  maxDiscountAmount?: number;
+};
+
+export function previewCheckoutAdjustment(kind: CheckoutAdjustment, bill: CheckoutAmounts, input: string) {
+  // Accept plain digits or a pasted Vietnamese amount with valid thousands grouping.
+  if (!/^(?:\d+|\d{1,3}(?:\.\d{3})+)$/.test(input.trim())) return { error: "invalid" } as const;
+  const amount = Number(input.replaceAll(".", ""));
+  if (!Number.isSafeInteger(amount) || amount > 9_999_999_999) return { error: "invalid" } as const;
+  const currentDiscount = bill.discountAmount ?? 0;
+  const maximum = bill.maxDiscountAmount ?? bill.totalAmount + currentDiscount;
+  const total = kind === "discount"
+    ? bill.totalAmount + currentDiscount - amount
+    : bill.totalAmount - (bill.checkoutAdditionalFee ?? 0) + amount;
+  if (total < 0 || (kind === "discount" ? amount > maximum : total < bill.totalAmount + currentDiscount - maximum)) {
+    return { error: "limit" } as const;
+  }
+  const credit = bill.paidAmount - total;
+  const privateSurplus = bill.privateSurplus ?? 0;
+  return { amount, total, due: Math.max(0, privateSurplus - credit), surplus: Math.max(privateSurplus, credit) };
+}
+
 // The API and historical snapshots both contain the original blocker text.
 // Translate only complete, known messages. Keep unknown evidence verbatim.
 export function checkoutReason(reason: string, localize: Localize): string {

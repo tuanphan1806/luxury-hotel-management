@@ -4,7 +4,9 @@ import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.AssignStatus;
 import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.constant.ReservationAuditAction;
+import com.hotel.backend.dto.request.CleanDirtyRoomsRequest;
 import com.hotel.backend.dto.request.RoomRequest;
+import com.hotel.backend.dto.request.RoomSaleRequest;
 import com.hotel.backend.dto.request.RoomMaintenanceRequest;
 import com.hotel.backend.dto.response.RoomPageResponse;
 import com.hotel.backend.dto.response.RoomResponse;
@@ -20,6 +22,8 @@ import com.hotel.backend.repository.ReservationRoomRepository;
 import com.hotel.backend.repository.RoomRepository;
 import com.hotel.backend.repository.RoomTypeRepository;
 import com.hotel.backend.service.RoomService;
+import com.hotel.backend.service.RoomInventoryService;
+import com.hotel.backend.util.PaymentUtil;
 import com.hotel.backend.service.ReservationAuditService;
 import com.hotel.backend.service.RoomPageableFactory;
 import com.hotel.backend.service.RoomViewMapper;
@@ -36,6 +40,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 @Slf4j(topic = "ROOM-SERVICE")
@@ -47,6 +52,7 @@ public class RoomServiceImpl implements RoomService {
     private final ReservationRepository reservationRepository;
     private final ReservationRoomRepository reservationRoomRepository;
     private final ReservationAuditService auditService;
+    private final RoomInventoryService roomInventory;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -128,6 +134,7 @@ public class RoomServiceImpl implements RoomService {
         log.info("Searching rooms keyword={}, status={}, cleaningStatus={}", keyword, status, cleaningStatus);
         List<RoomResponse> result = roomRepository.search(keyword, status, cleaningStatus)
                 .stream()
+                .filter(room -> status != RoomStatus.AVAILABLE || room.isInService())
                 .map(RoomResponse::summary)
                 .toList();
         log.info("Search found {} rooms", result.size());
@@ -200,6 +207,56 @@ public class RoomServiceImpl implements RoomService {
         log.info("Delete room successfully roomId={}", id);
     }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public RoomResponse setSellable(Long id, RoomSaleRequest request, Long expectedVersion) {
+        // Keep the same type -> room lock order as a walk-in. A QR hold locks
+        // the type too, so it cannot claim the last slot during this check.
+        Long typeId = roomRepository.findAssignmentKeys(Set.of(id)).stream()
+                .findFirst().map(RoomRepository.AssignmentKey::getTypeId)
+                .orElseThrow(() -> new ResourceNotFoundException("Room not found"));
+        roomTypeRepository.findByIdForUpdate(typeId)
+                .orElseThrow(() -> new ResourceNotFoundException("Room type not found"));
+        Room room = getRoomByIdForUpdate(id);
+        if (expectedVersion == null || room.getRoomType() == null || !typeId.equals(room.getRoomType().getId())) {
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Hãy kiểm tra lại thông tin phòng trước khi tiếp tục.");
+        }
+        checkVersion(room, expectedVersion);
+        boolean sellable = request.sellable();
+        if (room.isInService() == sellable) return RoomResponse.from(room);
+
+        var now = PaymentUtil.hotelNow();
+        if (!sellable) {
+            ensureRoomHasNoActiveStay(room, "Không thể ngừng kinh doanh phòng đã được phân cho khách hoặc đang có khách.");
+            if (room.getStatus() == RoomStatus.BOOKED) {
+                throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                        "Không thể ngừng kinh doanh phòng đang được đặt.");
+            }
+            // A room under maintenance is already excluded from capacity.
+            if (room.getStatus() != RoomStatus.MAINTENANCE) {
+                int remaining = roomTypeRepository.countAvailableRoomsByType(typeId, false) - 1;
+                int needed = roomInventory.peakCommittedRooms(typeId, now);
+                if (remaining < needed) {
+                    throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                            "Nếu ngừng kinh doanh phòng này, chỉ còn " + remaining
+                            + " phòng cùng loại. Các đơn đặt và lượt giữ chỗ còn hiệu lực cần đến "
+                            + needed + " phòng cùng lúc.");
+                }
+            }
+        }
+
+        var before = RoomViewMapper.auditSnapshot(room);
+        room.setSellable(sellable);
+        room.setDecommissionedAt(sellable ? null : now);
+        roomRepository.saveAndFlush(room);
+        auditRoom(room, ReservationAuditAction.ROOM_UPDATED,
+                sellable ? "Kích hoạt lại phòng" : "Ngừng kinh doanh phòng",
+                before, RoomViewMapper.auditSnapshot(room),
+                Map.of("operation", sellable ? "RESUME_ROOM_SALES" : "SUSPEND_ROOM_SALES",
+                        "reason", request.reason() == null ? "" : request.reason().trim()));
+        return RoomResponse.from(room);
+    }
+
     private void checkVersion(Room room, Long expectedVersion) {
         if (expectedVersion != null && !expectedVersion.equals(room.getVersion())) {
             throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
@@ -252,6 +309,33 @@ public class RoomServiceImpl implements RoomService {
         log.info("Update cleaning status successfully roomId={}", id);
         roomRepository.flush();
         return RoomResponse.from(room);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int cleanDirtyRooms(CleanDirtyRoomsRequest request) {
+        // Compare the entire selection under lock before updating any of it.
+        // A newly vacated room must never be marked clean by an older confirmation.
+        var dirty = roomRepository.findDirtyRoomsForUpdate();
+        var expected = request.rooms().stream()
+                .sorted(java.util.Comparator.comparing(CleanDirtyRoomsRequest.RoomVersion::id))
+                .toList();
+        var actual = dirty.stream()
+                .map(room -> new CleanDirtyRoomsRequest.RoomVersion(room.getId(), room.getVersion()))
+                .toList();
+        if (!actual.equals(expected)) {
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                    "Danh sách phòng bẩn đã thay đổi. Hãy kiểm tra lại trước khi xác nhận.");
+        }
+        for (Room room : dirty) {
+            var before = RoomViewMapper.auditSnapshot(room);
+            room.setCleaningStatus(CleaningStatus.CLEAN);
+            auditRoom(room, ReservationAuditAction.ROOM_UPDATED, "Đánh dấu phòng sạch hàng loạt",
+                    before, RoomViewMapper.auditSnapshot(room),
+                    Map.of("operation", "CLEAN_ALL_DIRTY_ROOMS", "roomCount", dirty.size()));
+        }
+        roomRepository.flush();
+        return dirty.size();
     }
 
     @Override

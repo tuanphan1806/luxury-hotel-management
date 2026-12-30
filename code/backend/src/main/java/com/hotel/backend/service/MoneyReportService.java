@@ -24,9 +24,8 @@ import java.util.stream.Collectors;
 /**
  * Single read model for operational money reporting.
  *
- * <p>It never posts, adjusts, or closes accounting data. All values come from
- * completed reservation payments/refunds, making the same calculation usable
- * by the ADMIN report and cashier-shift window.</p>
+ * <p>The admin report adds issued invoices alongside completed money movements.
+ * Cashier shifts still use only payments and refunds inside their exact window.</p>
  */
 @Service
 public class MoneyReportService {
@@ -65,6 +64,7 @@ public class MoneyReportService {
 
         List<MoneyReportResponse.Period> periods = new ArrayList<>();
         MoneyAccumulator total = new MoneyAccumulator();
+        var invoices = MoneyReportResponse.InvoiceSummary.EMPTY;
         long unmatchedCount = 0L;
         BigDecimal unmatchedAmount = BigDecimal.ZERO;
         LocalDate bucket = granularity.bucketStart(range.from());
@@ -81,13 +81,15 @@ public class MoneyReportService {
                             row.paymentCount(),
                             row.refundCount());
             LocalDate bucketEndExclusive = granularity.nextBucket(bucket);
+            var bucketInvoices = row == null ? MoneyReportResponse.InvoiceSummary.EMPTY : row.invoices();
             periods.add(new MoneyReportResponse.Period(
                     bucket.isBefore(range.from()) ? range.from() : bucket,
                     bucketEndExclusive.isAfter(rangeEndExclusive)
                             ? rangeEndExclusive
                             : bucketEndExclusive,
-                    amounts));
+                    amounts, bucketInvoices));
             total.add(amounts);
+            invoices = invoices.plus(bucketInvoices);
             if (row != null) {
                 unmatchedCount += row.unmatchedTransferCount();
                 unmatchedAmount = unmatchedAmount.add(
@@ -102,6 +104,7 @@ public class MoneyReportService {
                 StatisticsPeriod.HOTEL_ZONE.getId(),
                 granularity.name().toLowerCase(),
                 total.toBreakdown(),
+                invoices,
                 List.copyOf(periods),
                 unmatchedCount,
                 unmatchedAmount,
@@ -136,11 +139,8 @@ public class MoneyReportService {
             String query,
             int requestedPage,
             int requestedSize) {
-        StatisticsPeriod range = StatisticsPeriod.resolve(
-                requestedFrom, requestedTo, clock);
-        int page = Math.max(requestedPage, 0);
-        int size = Math.min(Math.max(requestedSize, 1), 100);
-        return queryRepository.reservationMoney(range, query, page, size);
+        return reservationMoney(requestedFrom, requestedTo, query,
+                requestedPage, requestedSize, null, null);
     }
 
     @Transactional(readOnly = true)
@@ -151,21 +151,36 @@ public class MoneyReportService {
             int requestedPage,
             int requestedSize,
             String requestedGranularity) {
-        if (requestedGranularity == null
-                || requestedGranularity.isBlank()) {
-            return reservationMoney(
-                    requestedFrom,
-                    requestedTo,
-                    query,
-                    requestedPage,
-                    requestedSize);
-        }
-        StatisticsPeriod range = StatisticsPeriod.resolve(
-                requestedFrom, requestedTo, clock);
-        StatisticsGranularity granularity =
-                StatisticsGranularity.parse(requestedGranularity);
+        return reservationMoney(requestedFrom, requestedTo, query,
+                requestedPage, requestedSize, requestedGranularity, null);
+    }
+
+    @Transactional(readOnly = true)
+    public MoneyReportResponse.ReservationMoneyPage reservationMoney(
+            LocalDate requestedFrom,
+            LocalDate requestedTo,
+            String query,
+            int requestedPage,
+            int requestedSize,
+            String requestedGranularity,
+            MoneyReportResponse.Metric metric) {
+        StatisticsPeriod range = StatisticsPeriod.resolve(requestedFrom, requestedTo, clock);
         int page = Math.max(requestedPage, 0);
         int size = Math.min(Math.max(requestedSize, 1), 100);
+        boolean grouped = requestedGranularity != null && !requestedGranularity.isBlank();
+        // The summary cards group each booking once across the whole range.
+        if (metric != null) {
+            if (grouped) {
+                throw new AppException(ErrorCode.INVALID_REQUEST,
+                        "Chi tiết chỉ số thu chi sử dụng toàn bộ khoảng ngày đã chọn.");
+            }
+            return queryRepository.reservationMoney(range, query, page, size, metric);
+        }
+        if (!grouped) {
+            return queryRepository.reservationMoney(range, query, page, size);
+        }
+        StatisticsGranularity granularity =
+                StatisticsGranularity.parse(requestedGranularity);
         return queryRepository.reservationMoneyByPeriod(
                 range, granularity, query, page, size);
     }

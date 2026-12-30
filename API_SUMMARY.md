@@ -153,13 +153,17 @@ Base path: `/api/rooms`
 | POST | `/api/rooms` | Body `RoomRequest` | Tao phong |
 | PUT | `/api/rooms/{id}` | Body `RoomRequest` | Cap nhat phong |
 | GET | `/api/rooms/{id}` | Path `id` | Lay chi tiet phong |
-| GET | `/api/rooms` | Khong co | Lay tat ca phong |
+| GET | `/api/rooms` | Không có | Danh sách tất cả phòng, gồm `version`, `sellable` và `decommissionedAt`. Sơ đồ tầng ẩn phòng đã ngừng kinh doanh. |
 | GET | `/api/rooms/list` | Query `keyword?`, `sort?`, `page=0`, `size=20` | Lay danh sach phong co phan trang |
 | GET | `/api/rooms/search` | Query `keyword?`, `status?`, `cleaningStatus?` | Tim phong |
 | GET | `/api/rooms/available-for-reservation` | Query `reservationId`, `roomTypeId?` | Lay phong trong de gan cho dat phong, yeu cau `ADMIN`/`STAFF` |
-| DELETE | `/api/rooms/{id}` | Path `id` | Xoa phong |
-| PATCH | `/api/rooms/{id}/status` | Query `status` | Cap nhat trang thai phong |
-| PATCH | `/api/rooms/{id}/cleaning-status` | Query `cleaningStatus` | Cap nhat trang thai don dep |
+| DELETE | `/api/rooms/{id}` | Path `id` | Chỉ Admin được xóa phòng chưa có lịch sử đặt hoặc bảo trì. |
+| PATCH | `/api/rooms/{id}/sellable` | Query `expectedVersion`, body `{"sellable":false,"reason":"Cải tạo"}` | Admin ngừng kinh doanh hoặc kích hoạt lại (`true`). Lý do không bắt buộc. Giữ lịch sử và bảo vệ các đơn đặt, lượt giữ chỗ còn hiệu lực. |
+| PATCH | `/api/rooms/{id}/status` | Query `status`, `expectedVersion` | Cập nhật trạng thái phòng. |
+| PATCH | `/api/rooms/{id}/cleaning-status` | Query `cleaningStatus`, `expectedVersion` | Cập nhật trạng thái vệ sinh. |
+| PATCH | `/api/rooms/cleaning-status/clean-all` | Body `{"rooms":[{"id":19,"version":3}]}` | Admin và nhân viên chuyển tất cả phòng có trạng thái `DIRTY` trên sơ đồ sang `CLEAN`. Trả về `updatedCount`. |
+
+Các lệnh PATCH trên yêu cầu header `Idempotency-Key`. Nút **Đánh dấu sạch tất cả** gửi một yêu cầu ngay khi bấm, kèm mã và phiên bản của các phòng bẩn trên mọi tầng, kể cả phòng ngoài bộ lọc. Các phòng đã ngừng kinh doanh không nằm trong yêu cầu. Nếu danh sách hoặc phiên bản thay đổi, API trả HTTP 409 và không cập nhật phòng nào.
 
 ## Facility
 
@@ -203,6 +207,7 @@ Base path: `/api/reservations`
 | PATCH | `/api/reservations/confirm/{id}` | Path `id`, header `Idempotency-Key` | Xac nhan dat phong, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/check-in/{id}` | Body `List<AssignRoomRequest>`, header `Idempotency-Key` | Gan du Room dung RoomType/quantity, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/check-out/{id}` | Path `id`, header `Idempotency-Key` | Check-out, yeu cau `ADMIN`/`STAFF` |
+| PATCH | `/api/reservations/check-out/{id}/discount` | `Idempotency-Key`, body `discountAmount` (VND), `expectedTotalAmount`, `reservationVersion`, `paymentRevision` từ đối soát | `ADMIN`/`STAFF` đặt lại mức giảm cho cả đơn đang ở, 0 để bỏ. Đối soát trả về `discountAmount` và `maxDiscountAmount`. |
 | GET | `/api/reservations/{id}/final-payment` | Path `id` | Tinh so tien thanh toan cuoi |
 | GET | `/api/reservations` | Khong co | Lay tat ca dat phong, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/{id}` | Body `UpdateReservationRequest` | Cap nhat dat phong |

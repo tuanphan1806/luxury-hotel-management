@@ -19,6 +19,8 @@ public class RoomResponse {
     private String roomName;
     private Integer floor;
     private RoomStatus status;
+    private boolean sellable;
+    private LocalDateTime decommissionedAt;
     private CleaningStatus cleaningStatus;
     private String description;
     private LocalDateTime createdAt;
@@ -62,6 +64,8 @@ public class RoomResponse {
                 .roomName(room.getRoomName())
                 .floor(room.getFloor())
                 .status(room.getStatus())
+                .sellable(room.isInService())
+                .decommissionedAt(room.getDecommissionedAt())
                 .cleaningStatus(room.getCleaningStatus())
                 .description(room.getDescription())
                 .createdAt(room.getCreatedAt())

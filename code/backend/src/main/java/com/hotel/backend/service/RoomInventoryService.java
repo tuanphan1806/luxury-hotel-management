@@ -51,6 +51,25 @@ public class RoomInventoryService {
         return result;
     }
 
+    /** Peak commitments from now on, while the caller holds the room type lock. */
+    public int peakCommittedRooms(Long typeId, LocalDateTime now) {
+        var periods = reservationLines.findInventoryPeriods(Set.of(typeId), null, now,
+                LocalDateTime.of(9999, 12, 31, 23, 59, 59), now, now);
+        Calendar calendar = new Calendar();
+        for (RoomDemandPeriod period : periods) {
+            // A line can appear once per assigned room. Count its quantity once
+            // over its own dates, not as a permanent assignment across all years.
+            if (!calendar.seenLines.add(period.getLineId())) continue;
+            LocalDateTime start = period.getStartsAt().isBefore(now) ? now : period.getStartsAt();
+            LocalDateTime end = period.getEndsAt();
+            if (period.getReservationStatus() == ReservationStatus.CHECKED_IN && !end.isAfter(now)) {
+                end = now.toLocalDate().plusDays(1).atStartOfDay();
+            }
+            if (start.isBefore(end)) calendar.addQuantity(period, start, end, period.getQuantity());
+        }
+        return calendar.peak().total();
+    }
+
     private static final class Calendar {
         private final TreeMap<LocalDateTime, Demand> changes = new TreeMap<>();
         private final Set<Long> seenLines = new HashSet<>();
@@ -64,6 +83,10 @@ public class RoomInventoryService {
                 preassignedRooms.add(period.getAssignedRoomId());
                 quantity--;
             }
+            addQuantity(period, start, end, quantity);
+        }
+
+        void addQuantity(RoomDemandPeriod period, LocalDateTime start, LocalDateTime end, int quantity) {
             boolean held = period.getReservationStatus() == ReservationStatus.PAYMENT_PENDING;
             changes.merge(start, held ? new Demand(0, quantity) : new Demand(quantity, 0), Demand::plus);
             changes.merge(end, held ? new Demand(0, -quantity) : new Demand(-quantity, 0), Demand::plus);

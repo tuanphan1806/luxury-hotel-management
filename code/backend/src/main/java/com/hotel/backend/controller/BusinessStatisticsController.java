@@ -50,11 +50,12 @@ public class BusinessStatisticsController {
             @RequestParam(required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
             @RequestParam(required = false) String granularity,
+            @RequestParam(required = false) MoneyReportResponse.Metric metric,
             @RequestParam(required = false, name = "q") String query,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
         return ApiResponse.success(moneyReportService.reservationMoney(
-                from, to, query, page, size, granularity));
+                from, to, query, page, size, granularity, metric));
     }
 
     @GetMapping("/overview")

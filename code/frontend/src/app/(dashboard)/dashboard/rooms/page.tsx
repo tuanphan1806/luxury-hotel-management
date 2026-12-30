@@ -13,9 +13,14 @@ import ViewportModal from "@/components/UI/ViewportModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { useDashboardRole } from "@/hooks/use-dashboard-role";
 import { getPublicRoomTypes } from "@/lib/public-catalog";
+import RoomSaleDialog from "./RoomSaleDialog";
+import CleanAllRooms from "./CleanAllRooms";
 import {
   getEffectiveRoomCleaningStatus,
   getRoomOperationalState,
+  isRoomReady,
+  isRoomSuspended,
+  roomsForView,
   summarizeRoomOperations,
   type RoomOperationalState,
 } from "@/lib/room-operational-state";
@@ -42,6 +47,8 @@ interface RoomType {
 
 interface RoomItem {
   version?: number;
+  sellable?: boolean;
+  decommissionedAt?: string | null;
   id: number;
   roomName: string;
   floor: number;
@@ -143,6 +150,13 @@ const ROOM_OPERATIONAL_STYLES: Record<RoomOperationalState, {
     dot: "bg-rose-500",
     control: "border-rose-300 bg-rose-50 text-rose-800",
   },
+  SUSPENDED: {
+    tile: "border-slate-300 bg-slate-100 text-slate-700",
+    card: "border-slate-300 bg-slate-50",
+    badge: "border-slate-300 bg-white text-slate-700",
+    dot: "bg-slate-500",
+    control: "border-slate-300 bg-white text-slate-700",
+  },
 };
 
 export default function RoomsManagement() {
@@ -154,7 +168,7 @@ export default function RoomsManagement() {
   const [confirmedReservations, setConfirmedReservations] = useState<ConfirmedReservation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedStatus, setSelectedStatus] = useState<"All" | "AVAILABLE" | "BOOKED" | "CHECKED_IN" | "MAINTENANCE">("All");
+  const [selectedStatus, setSelectedStatus] = useState<"All" | RoomItem["status"] | "SUSPENDED">("All");
   const [selectedType, setSelectedType] = useState<string>("All");
 
   // US4.4 Sơ đồ tầng & Trạng thái buồng phòng
@@ -219,7 +233,8 @@ export default function RoomsManagement() {
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
-  const [roomMutation, setRoomMutation] = useState<"create" | "edit" | "delete" | null>(null);
+  const [saleRoom, setSaleRoom] = useState<RoomItem | null>(null);
+  const [roomMutation, setRoomMutation] = useState<"create" | "edit" | "delete" | "sale" | null>(null);
   const [roomFormError, setRoomFormError] = useState("");
 
   // Form states
@@ -308,12 +323,15 @@ export default function RoomsManagement() {
   }, []);
 
   // Filter & Search Logic
+  const visibleRooms = useMemo(() => roomsForView(rooms, viewMode), [rooms, viewMode]);
   const filteredRooms = useMemo(() => {
     const matchesText = createSearchMatcher(searchQuery);
-    return rooms.filter((room) => {
+    return visibleRooms.filter((room) => {
       const matchesSearch = matchesText(room.roomName, room.description, room.roomTypeName);
 
-      const matchesStatus = selectedStatus === "All" || room.status === selectedStatus;
+      const matchesStatus = selectedStatus === "All" || (isRoomSuspended(room)
+        ? selectedStatus === "SUSPENDED"
+        : room.status === selectedStatus);
       const matchesType = selectedType === "All" || String(room.roomTypeId) === selectedType;
 
       // AC-GRID-02: filter by cleaning status
@@ -321,7 +339,7 @@ export default function RoomsManagement() {
 
       return matchesSearch && matchesStatus && matchesType && matchesCleaning;
     });
-  }, [rooms, searchQuery, selectedStatus, selectedType, cleaningFilter]);
+  }, [visibleRooms, searchQuery, selectedStatus, selectedType, cleaningFilter]);
 
   const roomTypeById = useMemo(
     () => new Map(roomTypes.map((roomType) => [roomType.id, roomType])),
@@ -478,8 +496,11 @@ export default function RoomsManagement() {
     }
   };
 
-  // Update Status directly
-  const changeRoom = async (room: RoomItem, path: string, target?: RoomItem) => {
+  const changeRoom = async (
+    room: RoomItem,
+    path: string,
+    { target, sale }: { target?: RoomItem; sale?: { sellable: boolean; reason: string } } = {},
+  ) => {
     if (!Number.isSafeInteger(room.version) || (target && !Number.isSafeInteger(target.version))) {
       invalidateGetCache("/api/rooms");
       await fetchData();
@@ -487,10 +508,10 @@ export default function RoomsManagement() {
       setConfirmCleanOpen(false);
       throw new Error("Thiếu phiên bản phòng. Hãy tải lại trang và kiểm tra phiên bản ứng dụng.");
     }
-    const scope = [operatorScope, room.id, room.version, path, target?.id, target?.version].join(":");
+    const scope = [operatorScope, room.id, room.version, path, sale?.sellable ?? target?.id, target?.version].join(":");
     try {
       const result = await apiClient.patch<RoomItem>(`/api/rooms/${room.id}/${path}`,
-        target ? { targetRoomId: target.id } : undefined, {
+        target ? { targetRoomId: target.id } : sale, {
           params: { expectedVersion: room.version, targetVersion: target?.version },
           headers: { "Idempotency-Key": getOrCreateIdempotencyKey(scope) },
         });
@@ -508,6 +529,28 @@ export default function RoomsManagement() {
         }
       }
       throw error;
+    }
+  };
+
+  const handleSaleChange = async (reason: string) => {
+    if (!isAdmin || !saleRoom || roomMutation) return;
+    const sellable = isRoomSuspended(saleRoom);
+    setRoomMutation("sale");
+    setRoomFormError("");
+    try {
+      const updated = await changeRoom(saleRoom, "sellable", { sale: { sellable, reason } });
+      const live = (await fetchData())?.find(room => room.id === saleRoom.id);
+      if (!live || live.version !== updated.version || live.sellable !== sellable) {
+        throw new Error(localize("Hãy kiểm tra lại trạng thái phòng trong danh sách.", "Review the current status in the room list."));
+      }
+      setSaleRoom(null);
+      showToast(sellable
+        ? localize(`Đã kích hoạt lại phòng ${live.roomName}.`, `Room ${live.roomName} reactivated.`)
+        : localize(`Đã ngừng kinh doanh phòng ${live.roomName}.`, `Sales suspended for room ${live.roomName}.`), "success");
+    } catch (error) {
+      setRoomFormError(getApiErrorMessage(error, localize("Không thể cập nhật phòng.", "Could not update this room.")));
+    } finally {
+      setRoomMutation(null);
     }
   };
 
@@ -535,7 +578,7 @@ export default function RoomsManagement() {
 
     setIsSwapLoading(true);
     try {
-      const moved = await changeRoom(swapSourceRoom, "transfer", targetRoom);
+      const moved = await changeRoom(swapSourceRoom, "transfer", { target: targetRoom });
       setIsSwapOpen(false);
       setSwapTargetRoomName("");
       invalidateGetCache("/api/rooms");
@@ -666,11 +709,12 @@ export default function RoomsManagement() {
 
   // Operational metrics combine physical status and housekeeping. A vacant
   // dirty room is intentionally not counted as ready for assignment.
-  const roomSummary = useMemo(() => summarizeRoomOperations(rooms), [rooms]);
+  const roomSummary = useMemo(() => summarizeRoomOperations(visibleRooms), [visibleRooms]);
   const activeRoomCount = roomSummary.reserved + roomSummary.occupied;
 
-  const getRoomStatusLabel = (status: RoomItem["status"] | "All") => ({
+  const getRoomStatusLabel = (status: typeof selectedStatus) => ({
     All: localize("Tất cả", "All"),
+    SUSPENDED: localize("Ngừng kinh doanh", "Sales suspended"),
     AVAILABLE: localize("Trống", "Vacant"),
     BOOKED: localize("Đã đặt", "Booked"),
     CHECKED_IN: localize("Đang có khách", "Occupied"),
@@ -684,6 +728,7 @@ export default function RoomsManagement() {
   }[status]);
 
   const getOperationalStateLabel = (state: RoomOperationalState) => ({
+    SUSPENDED: getRoomStatusLabel("SUSPENDED"),
     READY: localize("Sẵn sàng", "Ready"),
     NEEDS_CLEANING: localize("Cần dọn", "Needs cleaning"),
     CLEANING: localize("Đang dọn", "Cleaning"),
@@ -693,6 +738,7 @@ export default function RoomsManagement() {
   }[state]);
 
   const getOperationalStateDescription = (state: RoomOperationalState) => ({
+    SUSPENDED: localize("Phòng không được tính vào số lượng có thể bán.", "Excluded from inventory until reactivated."),
     READY: localize("Phòng trống, sạch và có thể gán cho khách.", "Vacant, clean and ready for assignment."),
     NEEDS_CLEANING: localize("Phòng đang trống nhưng phải dọn trước khi gán.", "Vacant but must be cleaned before assignment."),
     CLEANING: localize("Buồng phòng đang xử lý vệ sinh.", "Housekeeping is cleaning this room."),
@@ -700,6 +746,28 @@ export default function RoomsManagement() {
     OCCUPIED: localize("Phòng đang được sử dụng trong một đơn lưu trú.", "The room is assigned to an active stay."),
     MAINTENANCE: localize("Phòng ngừng bán trong thời gian bảo trì.", "The room is out of service for maintenance."),
   }[state]);
+
+  const renderListSaleAction = (room: RoomItem) => {
+    if (!isAdmin || room.status === "CHECKED_IN" || room.status === "BOOKED") return null;
+    const resuming = isRoomSuspended(room);
+    const label = resuming ? localize("Kích hoạt lại", "Reactivate") : localize("Ngừng kinh doanh", "Suspend sales");
+    return (
+      <button
+        type="button"
+        aria-label={localize(`${label} phòng ${room.roomName}`, `${label} for room ${room.roomName}`)}
+        aria-haspopup="dialog"
+        onClick={() => {
+          setRoomFormError("");
+          setSaleRoom(room);
+        }}
+        className={`min-h-11 rounded-lg border px-2 text-[11px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] ${resuming
+          ? "border-[#0F2A43] bg-[#0F2A43] text-white hover:bg-[#173A58]"
+          : "border-[#0F2A43]/15 bg-white/80 text-[#27445F] hover:border-[#B8944F] hover:bg-white"}`}
+      >
+        {label}
+      </button>
+    );
+  };
 
   const hasActiveRoomFilters = Boolean(
     searchQuery
@@ -720,7 +788,7 @@ export default function RoomsManagement() {
   return (
     <div className="ops-page mx-auto w-full max-w-[1440px] space-y-7 p-4 sm:p-6 lg:p-8">
       {/* Header */}
-      <div className="flex flex-col gap-4 border-b border-[#0F2A43]/10 pb-6 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#0F2A43]/10 pb-6">
         <div>
           <div className="flex items-center gap-3"><p className="text-xs font-bold uppercase tracking-[0.2em] text-[#80632F]">{localize("Vận hành buồng phòng", "Room operations")}</p>
           <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-250 rounded-md text-[10px] font-bold flex items-center gap-1 shrink-0">
@@ -729,21 +797,28 @@ export default function RoomsManagement() {
           </span>
           </div><h1 className="mt-2 font-serif text-3xl font-bold tracking-tight text-[#0F2A43] md:text-4xl">{localize("Quản lý phòng", "Room management")}</h1><p className="mt-2 text-sm font-medium text-[#66727C]">{localize("Theo dõi trạng thái phòng, vệ sinh và bảo trì theo từng tầng.", "Track room status, housekeeping and maintenance by floor.")}</p>
         </div>
-        {isAdmin && (
-          <button
-            onClick={openCreateModal}
-            className="self-start sm:self-auto px-5 py-2.5 bg-[#0F2A43] hover:bg-[#091E30] text-white font-semibold text-sm rounded-lg shadow-sm transition-all duration-300 flex items-center gap-2"
-          >
-            <span>+</span> {localize("Thêm phòng", "Add room")}
-          </button>
-        )}
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          {operatorScope && viewMode === "floor" && (
+            <CleanAllRooms
+              rooms={rooms}
+              operatorScope={operatorScope}
+              reload={fetchData}
+              notify={(message) => showToast(message, "success")}
+            />
+          )}
+          {isAdmin && (
+            <Button onClick={openCreateModal} className="grow sm:grow-0">
+              <span>+</span> {localize("Thêm phòng", "Add room")}
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Metrics Cards Grid */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
         <div className="rounded-2xl border border-[#0F2A43]/10 bg-white p-4 shadow-sm sm:p-5">
           <div className="flex items-center gap-4">
-            <div className="p-3 bg-[#F0EADF] text-[#B8944F] rounded-lg">
+            <div className="hidden rounded-lg bg-[#F0EADF] p-3 text-[#B8944F] sm:block">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-5 h-5">
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <path d="M9 17v-5h6v5" />
@@ -751,14 +826,20 @@ export default function RoomsManagement() {
             </div>
             <div>
               <span className="block text-2xl font-serif font-bold text-[#0F2A43]">{roomSummary.total}</span>
-              <span className="mt-1 block text-[11px] font-bold uppercase tracking-wider text-[#66727C]">{localize("Tổng số phòng", "Total rooms")}</span>
+              <span className="mt-1 block text-[11px] font-bold uppercase tracking-wider text-[#66727C]">
+                {viewMode === "floor" ? localize("Phòng trên sơ đồ", "Rooms on plan") : localize("Tổng số phòng", "Total rooms")}
+              </span>
+              <span className="mt-1 block text-[11px] font-medium text-[#425568]">
+                {localize(`${roomSummary.sellable} phòng kinh doanh`, `${roomSummary.sellable} in inventory`)}
+                {roomSummary.suspended > 0 && localize(` · ${roomSummary.suspended} ngừng kinh doanh`, ` · ${roomSummary.suspended} suspended`)}
+              </span>
             </div>
           </div>
         </div>
 
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50/35 p-4 shadow-sm sm:p-5">
           <div className="flex items-center gap-4">
-            <div className="p-3 bg-emerald-50 text-emerald-600 rounded-lg">
+            <div className="hidden rounded-lg bg-emerald-50 p-3 text-emerald-600 sm:block">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-5 h-5">
                 <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
                 <polyline points="22 4 12 14.01 9 11.01" />
@@ -774,7 +855,7 @@ export default function RoomsManagement() {
 
         <div className="rounded-2xl border border-blue-200 bg-blue-50/35 p-4 shadow-sm sm:p-5">
           <div className="flex items-center gap-4">
-            <div className="p-3 bg-blue-50 text-blue-600 rounded-lg">
+            <div className="hidden rounded-lg bg-blue-50 p-3 text-blue-600 sm:block">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-5 h-5">
                 <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
                 <circle cx="9" cy="7" r="4" />
@@ -792,7 +873,7 @@ export default function RoomsManagement() {
 
         <div className="rounded-2xl border border-rose-200 bg-rose-50/35 p-4 shadow-sm sm:p-5">
           <div className="flex items-center gap-4">
-            <div className="p-3 bg-red-50 text-red-600 rounded-lg">
+            <div className="hidden rounded-lg bg-red-50 p-3 text-red-600 sm:block">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-5 h-5">
                 <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
                 <line x1="12" y1="9" x2="12" y2="13" />
@@ -877,7 +958,7 @@ export default function RoomsManagement() {
       {/* Filter and Cards Section */}
       <div className="space-y-6">
         <DashboardFilterPanel
-          title={localize("Tìm phòng trên sơ đồ", "Find rooms")}
+          title={viewMode === "floor" ? localize("Tìm phòng trên sơ đồ", "Find rooms on the floor plan") : localize("Tìm phòng trong danh sách", "Find rooms in the list")}
           description={localize("Lọc theo trạng thái phòng, loại phòng và tiến độ vệ sinh", "Filter by room status, room type and housekeeping progress")}
           resultCount={filteredRooms.length}
           resultLabel={localize("phòng phù hợp", "matching rooms")}
@@ -889,7 +970,10 @@ export default function RoomsManagement() {
           resetLabel={localize("Xóa toàn bộ bộ lọc", "Clear all filters")}
           actions={(
             <>
-              <FilterQuickButton active={viewMode === "floor"} onClick={() => setViewMode("floor")}>
+              <FilterQuickButton active={viewMode === "floor"} onClick={() => {
+                if (selectedStatus === "SUSPENDED") setSelectedStatus("All");
+                setViewMode("floor");
+              }}>
                 {localize("Sơ đồ tầng", "Floor plan")}
               </FilterQuickButton>
               <FilterQuickButton active={viewMode === "list"} onClick={() => setViewMode("list")}>
@@ -916,6 +1000,7 @@ export default function RoomsManagement() {
               {(["All", "AVAILABLE", "BOOKED", "CHECKED_IN", "MAINTENANCE"] as const).map((status) => (
                 <option key={status} value={status}>{getRoomStatusLabel(status)}</option>
               ))}
+              {viewMode === "list" && <option value="SUSPENDED">{getRoomStatusLabel("SUSPENDED")}</option>}
             </DashboardSelectField>
             <DashboardSelectField
               id="room-type"
@@ -963,7 +1048,12 @@ export default function RoomsManagement() {
               {getOperationalStateLabel(state)}
             </span>
           ))}
-          <span className="ml-auto hidden text-[11px] font-medium text-[#66727C] lg:inline">{localize("Nhấp chuột phải vào ô phòng để mở thao tác nhanh", "Right-click a room tile for quick actions")}</span>
+          {viewMode === "list" ? (
+            <span className="flex items-center gap-2">
+              <i className={`h-2.5 w-2.5 rounded-full ${ROOM_OPERATIONAL_STYLES.SUSPENDED.dot}`} aria-hidden="true" />
+              {getOperationalStateLabel("SUSPENDED")}
+            </span>
+          ) : <span className="ml-auto hidden text-[11px] font-medium text-[#66727C] lg:inline">{localize("Nhấp chuột phải vào ô phòng để mở thao tác nhanh", "Right-click a room tile for quick actions")}</span>}
         </div>
 
         {isLoading ? (
@@ -973,6 +1063,15 @@ export default function RoomsManagement() {
         ) : filteredRooms.length === 0 ? (
           <div className="rounded-xl border-2 border-dashed border-[#0F2A43]/10 bg-white px-5 py-12 text-center text-sm font-semibold text-[#66727C]">
             <p>{localize("Không có phòng phù hợp với bộ lọc hiện tại.", "No rooms match the current filters.")}</p>
+            {viewMode === "floor" && rooms.length > visibleRooms.length && (
+              <button type="button" onClick={() => {
+                resetRoomFilters();
+                setSelectedStatus("SUSPENDED");
+                setViewMode("list");
+              }} className="mt-4 min-h-11 rounded-lg px-3 text-[#0F2A43] underline underline-offset-4 focus-visible:ring-2 focus-visible:ring-[#B8944F]">
+                {localize("Tìm trong danh sách phòng đã ngừng bán", "View suspended rooms in the list")}
+              </button>
+            )}
             {hasActiveRoomFilters && (
               <button type="button" onClick={resetRoomFilters} className="mt-4 min-h-10 rounded-lg border border-[#0F2A43]/20 bg-[#F1F0EA] px-4 text-xs font-bold text-[#0F2A43] transition hover:border-[#B8944F] hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F]">
                 {localize("Xóa bộ lọc", "Clear filters")}
@@ -989,7 +1088,7 @@ export default function RoomsManagement() {
                   <span className="rounded-lg bg-[#E5E9ED] px-3 py-1.5 text-xs font-bold text-[#66727C]">{rooms.length} {localize("phòng", "rooms")}</span>
                 </div>
                 
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,156px),1fr))]">
                   {rooms.map((room) => {
                     const operationalState = getRoomOperationalState(room);
                     const effectiveCleaningStatus = getEffectiveRoomCleaningStatus(room);
@@ -1047,7 +1146,7 @@ export default function RoomsManagement() {
                           });
                         }}
                         data-operational-state={operationalState}
-                        className={`relative flex min-h-40 cursor-pointer flex-col items-center justify-center rounded-xl border p-4 text-center shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${operationalStyle.tile}`}
+                        className={`relative flex min-h-40 min-w-0 flex-col items-center rounded-xl border px-2 py-3 text-center shadow-sm transition-shadow hover:shadow-md ${operationalStyle.tile}`}
                       >
                         {isAdmin && (
                           <button
@@ -1067,8 +1166,10 @@ export default function RoomsManagement() {
                             </svg>
                           </button>
                         )}
-                        <span className="max-w-full truncate text-[11px] font-bold uppercase tracking-wider opacity-70">{localize(room.roomTypeName, room.roomTypeNameEn)}</span>
-                        <span className="mt-1 font-serif text-2xl font-bold">#{room.roomName}</span>
+                        <span className={`flex min-h-8 w-full items-center justify-center break-all font-bold tabular-nums ${isAdmin ? "px-9" : ""} ${room.roomName.length > 4 ? "text-sm" : "text-2xl"}`}>
+                          {/^\d+$/.test(room.roomName) ? `#${room.roomName}` : room.roomName}
+                        </span>
+                        <span className="mt-1 w-full truncate text-xs font-semibold">{localize(room.roomTypeName, room.roomTypeNameEn)}</span>
                         <span className={`mt-2 inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 text-[10px] font-extrabold ${operationalStyle.badge}`}>
                           <i className={`h-1.5 w-1.5 rounded-full ${operationalStyle.dot}`} aria-hidden="true" />
                           {operationalLabel}
@@ -1184,6 +1285,12 @@ export default function RoomsManagement() {
                         {getCleaningStatusLabel(effectiveCleaningStatus)}
                       </span>
                     </div>
+                    {room.decommissionedAt && (
+                      <div className="flex flex-wrap justify-between gap-1">
+                        <span>{localize("Ngừng kinh doanh từ", "Sales suspended since")}</span>
+                        <time className="font-bold text-[#0F2A43]" dateTime={room.decommissionedAt}>{formatReservationTime(room.decommissionedAt, localeTag)}</time>
+                      </div>
+                    )}
                     {room.description && (
                       <p className="mt-3 pt-3 border-t border-gray-100 text-gray-400 font-light italic">
                         &quot;{room.description}&quot;
@@ -1193,13 +1300,13 @@ export default function RoomsManagement() {
                 </div>
 
                 {/* Footer Controls */}
-                <div className="mt-6 flex flex-col gap-3 border-t border-[#0F2A43]/5 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[#0F2A43]/5 pt-4">
                   <div className="flex min-w-0 flex-wrap gap-2">
                     {room.status === "CHECKED_IN" ? (
                       <button type="button" onClick={() => void openRoomCheckout(room.id)} className="min-h-9 rounded-lg border border-rose-200 bg-rose-50 px-3 text-[10px] font-bold text-rose-700">{localize("Trả phòng", "Check out")}</button>
                     ) : room.status === "MAINTENANCE" ? (
                       <button type="button" onClick={() => handleOpenMaintenanceDetail(room)} className="min-h-9 rounded-lg border border-rose-200 bg-rose-50 px-3 text-[10px] font-bold text-rose-700">{localize("Chi tiết bảo trì", "Maintenance details")}</button>
-                    ) : (
+                    ) : operationalState === "SUSPENDED" ? null : (
                       <select
                         value={room.status}
                         onChange={(event) => {
@@ -1230,6 +1337,7 @@ export default function RoomsManagement() {
 
                   {isAdmin && (
                     <div className="flex flex-wrap gap-2 sm:justify-end">
+                      {renderListSaleAction(room)}
                       <button
                         disabled={room.status === "CHECKED_IN"}
                         onClick={() => openEditModal(room)}
@@ -1423,6 +1531,18 @@ export default function RoomsManagement() {
         </ViewportModal>
       )}
 
+      {isAdmin && saleRoom && (
+        <RoomSaleDialog
+          room={saleRoom}
+          capacity={summarizeRoomOperations(rooms.filter(room => room.roomTypeId === saleRoom.roomTypeId)).sellable}
+          stale={!rooms.some(room => room.id === saleRoom.id && room.version === saleRoom.version)}
+          error={roomFormError}
+          busy={roomMutation === "sale"}
+          onClose={() => setSaleRoom(null)}
+          onConfirm={handleSaleChange}
+        />
+      )}
+
       {/* DELETE CONFIRM */}
       {isAdmin && selectedRoom && (
         <ViewportModal
@@ -1488,7 +1608,7 @@ export default function RoomsManagement() {
           </div>
           
           {/* Check-in / Walk-in via reservation flow */}
-          {contextMenu.status === "AVAILABLE" && contextMenu.cleaningStatus === "CLEAN" && (
+          {rooms.some(room => room.id === contextMenu.roomId && isRoomReady(room)) && (
             <button
               onClick={() => {
                 setContextMenu(null);
@@ -1634,14 +1754,14 @@ export default function RoomsManagement() {
               >
                 <option value="">-- {localize("Chọn phòng sạch đang sẵn sàng", "Select a clean available room")} --</option>
                 {rooms
-                  .filter((room) => room.status === "AVAILABLE" && room.cleaningStatus === "CLEAN" && room.roomTypeId === swapSourceRoom.roomTypeId)
+                  .filter((room) => isRoomReady(room) && room.roomTypeId === swapSourceRoom.roomTypeId)
                   .map((room) => (
                     <option key={room.roomName} value={room.roomName}>
                       {localize("Phòng", "Room")} #{room.roomName} ({localize(room.roomTypeName, room.roomTypeNameEn)})
                     </option>
                   ))}
               </select>
-              {rooms.filter((room) => room.status === "AVAILABLE" && room.cleaningStatus === "CLEAN" && room.roomTypeId === swapSourceRoom.roomTypeId).length === 0 && (
+              {!rooms.some((room) => isRoomReady(room) && room.roomTypeId === swapSourceRoom.roomTypeId) && (
                 <p className="text-[10px] text-red-650 font-bold flex items-center gap-1">
                   <svg className="w-3.5 h-3.5 text-red-650 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />

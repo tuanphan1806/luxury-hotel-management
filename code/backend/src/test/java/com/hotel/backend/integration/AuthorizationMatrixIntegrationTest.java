@@ -1,8 +1,15 @@
 package com.hotel.backend.integration;
 
+import com.hotel.backend.constant.CleaningStatus;
+import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.entity.User;
+import com.hotel.backend.entity.Room;
+import com.hotel.backend.entity.RoomType;
+import com.hotel.backend.repository.RoomRepository;
+import com.hotel.backend.repository.RoomTypeRepository;
+import com.hotel.backend.repository.ReservationAuditLogRepository;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
@@ -22,6 +29,7 @@ import java.util.List;
 import java.util.UUID;
 import java.time.LocalDateTime;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -46,6 +54,9 @@ class AuthorizationMatrixIntegrationTest {
     @Autowired UserRepository userRepository;
     @Autowired UserTokenRepository userTokenRepository;
     @Autowired JwtService jwtService;
+    @Autowired RoomRepository rooms;
+    @Autowired RoomTypeRepository types;
+    @Autowired ReservationAuditLogRepository audits;
 
     private String adminToken;
     private String staffToken;
@@ -120,6 +131,115 @@ class AuthorizationMatrixIntegrationTest {
         mockMvc.perform(get("/api/room-types"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").isArray());
+    }
+
+    @Test
+    void checkoutDiscountRequiresAnOperatorAndWholeNonNegativeVnd() throws Exception {
+        String url = "/api/reservations/check-out/9999999/discount";
+        String body = """
+                {"discountAmount":20000,"expectedTotalAmount":120000,"reservationVersion":1,"paymentRevision":"test"}
+                """;
+        mockMvc.perform(patch(url).header("Idempotency-Key", UUID.randomUUID())
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        mockMvc.perform(patch(url).header("Authorization", bearer(customerToken)).header("Idempotency-Key", UUID.randomUUID())
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+        for (String token : List.of(staffToken, adminToken)) {
+            for (String value : List.of("-1", "1.5", "null", "10000000000")) {
+                mockMvc.perform(patch(url).header("Authorization", bearer(token)).header("Idempotency-Key", UUID.randomUUID())
+                                .contentType(MediaType.APPLICATION_JSON).content(body.replace(":20000,", ":" + value + ",")))
+                        .andExpect(status().isBadRequest());
+            }
+        }
+    }
+
+    @Test
+    void onlyAdminCanChangeRoomSalesAndRetryWithoutDuplicatingHistory() throws Exception {
+        var type = types.save(RoomType.builder().typeName("Sale status test").build());
+        var room = rooms.saveAndFlush(Room.builder().roomName("SALE-106").roomType(type).floor(1).build());
+        String path = "/api/rooms/" + room.getId() + "/sellable?expectedVersion=" + room.getVersion();
+        String body = "{\"sellable\":false,\"reason\":\"Cải tạo tầng 1\"}";
+        String key = UUID.randomUUID().toString();
+        mockMvc.perform(patch(path).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        for (String token : List.of(staffToken, customerToken)) {
+            mockMvc.perform(patch(path).header("Authorization", bearer(token))
+                            .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isForbidden());
+        }
+        long initial = audits.count();
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(patch(path).header("Authorization", bearer(adminToken))
+                            .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.sellable").value(false))
+                    .andExpect(jsonPath("$.decommissionedAt").isNotEmpty())
+                    .andExpect(jsonPath("$.roomName").value("SALE-106"));
+        }
+        assertEquals(initial + 1, audits.count());
+        mockMvc.perform(patch(path).header("Authorization", bearer(adminToken))
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sellable\":true}"))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void housekeepingCleansOnlyExplicitDirtyRoomsOnPlanOnceAcrossFloors() throws Exception {
+        var type = types.save(RoomType.builder().typeName("Housekeeping test").build());
+        var vacant = rooms.save(Room.builder().roomName("CLEAN-101").floor(1).roomType(type)
+                .cleaningStatus(CleaningStatus.DIRTY).build());
+        var occupied = rooms.save(Room.builder().roomName("CLEAN-201").floor(2).roomType(type)
+                .status(RoomStatus.CHECKED_IN).cleaningStatus(CleaningStatus.DIRTY).build());
+        var maintenance = rooms.save(Room.builder().roomName("CLEAN-301").floor(3).roomType(type)
+                .status(RoomStatus.MAINTENANCE).cleaningStatus(CleaningStatus.DIRTY).build());
+        var suspended = rooms.save(Room.builder().roomName("CLEAN-106").floor(1).roomType(type)
+                .sellable(false).decommissionedAt(LocalDateTime.now()).cleaningStatus(CleaningStatus.DIRTY).build());
+        var cleaning = rooms.saveAndFlush(Room.builder().roomName("CLEAN-202").floor(2).roomType(type)
+                .cleaningStatus(CleaningStatus.IN_PROGRESS).build());
+        var path = "/api/rooms/cleaning-status/clean-all";
+        var key = UUID.randomUUID().toString();
+        var body = """
+                {"rooms":[{"id":%d,"version":0},{"id":%d,"version":0},{"id":%d,"version":0}]}
+                """.formatted(maintenance.getId(), vacant.getId(), occupied.getId());
+        mockMvc.perform(patch(path).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(patch(path).header("Authorization", bearer(customerToken))
+                        .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+        long initial = audits.count();
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(patch(path).header("Authorization", bearer(staffToken))
+                            .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.updatedCount").value(3));
+        }
+        assertEquals(initial + 3, audits.count());
+        for (Room room : List.of(vacant, occupied, maintenance)) {
+            assertEquals(CleaningStatus.CLEAN, room.getCleaningStatus());
+            assertEquals(1L, room.getVersion());
+        }
+        assertEquals(RoomStatus.CHECKED_IN, occupied.getStatus());
+        assertEquals(RoomStatus.MAINTENANCE, maintenance.getStatus());
+        assertEquals(CleaningStatus.IN_PROGRESS, cleaning.getCleaningStatus());
+        assertEquals(CleaningStatus.DIRTY, suspended.getCleaningStatus());
+    }
+
+    @Test
+    void staleHousekeepingSnapshotCannotCleanAnyRoom() throws Exception {
+        var type = types.save(RoomType.builder().typeName("Stale housekeeping").build());
+        var first = rooms.save(Room.builder().roomName("OLD-101").floor(1).roomType(type)
+                .cleaningStatus(CleaningStatus.DIRTY).build());
+        var second = rooms.saveAndFlush(Room.builder().roomName("OLD-102").floor(1).roomType(type)
+                .cleaningStatus(CleaningStatus.DIRTY).build());
+        long initial = audits.count();
+        mockMvc.perform(patch("/api/rooms/cleaning-status/clean-all")
+                        .header("Authorization", bearer(adminToken))
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"rooms":[{"id":%d,"version":0},{"id":%d,"version":99}]}
+                            """.formatted(first.getId(), second.getId())))
+                .andExpect(status().isConflict());
+        assertEquals(initial, audits.count());
+        assertEquals(CleaningStatus.DIRTY, first.getCleaningStatus());
+        assertEquals(CleaningStatus.DIRTY, second.getCleaningStatus());
     }
 
     /** STAFF chỉ xem cấu hình phòng, không được xóa phòng thuộc management. */

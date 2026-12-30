@@ -1347,6 +1347,23 @@ html.hotel-reduce-motion *::after {
   }
   .invoice-print-root .overflow-hidden:has(> table) { overflow: visible !important; }
   .invoice-print-root :is(td, th) { overflow-wrap: anywhere; }
+  .dashboard-shell:has(.finance-report-print-root) > aside,
+  .dashboard-shell:has(.finance-report-print-root) header.dashboard-sidebar {
+    display: none !important;
+  }
+  .finance-report-totals {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .finance-report-totals > article {
+    padding: 10px;
+    font-size: 8pt;
+    line-height: 1.4;
+  }
+  .finance-report-totals > article > p:first-child {
+    font-size: 7.5pt;
+    letter-spacing: 0.05em;
+  }
   .finance-report-print-root {
     padding: 0 !important;
     color: #0F2A43 !important;

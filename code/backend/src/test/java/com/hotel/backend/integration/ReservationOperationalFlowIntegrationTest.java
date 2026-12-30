@@ -11,6 +11,7 @@ import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.Room;
 import com.hotel.backend.entity.RoomType;
 import com.hotel.backend.entity.User;
+import com.hotel.backend.exception.AppException;
 import com.hotel.backend.repository.*;
 import com.hotel.backend.service.PaymentService;
 import com.hotel.backend.service.PaymentSessionExpiryService;
@@ -730,6 +731,82 @@ class ReservationOperationalFlowIntegrationTest {
                 .paidAt(LocalDateTime.now())
                 .message("Operational test payment")
                 .build());
+    }
+
+    private CheckoutDiscountRequest discountQuote(Long id, long amount) {
+        var checkout = reservationService.getCheckoutReconciliation(id, staff());
+        return new CheckoutDiscountRequest(BigDecimal.valueOf(amount), checkout.getRequiredAmount(),
+                checkout.getReservationVersion(), checkout.getPaymentRevision(), null, null);
+    }
+
+    @Test
+    void discountReplacesPreviousAmountAndFlowsThroughPaymentAndInvoice() {
+        try (MockedStatic<LocalDateTime> ignored = freezeAtDaytime()) {
+            Fixture fixture = confirmedHourlyFixture(3);
+            checkIn(fixture);
+            Long id = fixture.reservationId();
+            updateAdditionalFee(id, 20_000L);
+            var original = reservationService.getCheckoutReconciliation(id, staff());
+            assertEquals(120_000L, original.getRequiredAmount());
+            assertEquals(120_000L, original.getMaxDiscountAmount());
+            reservationService.updateCheckoutDiscount(id, discountQuote(id, 20_000));
+            assertEquals(100_000L, reservationService.calculateFinalPayment(id, staff()).getTotalAmount());
+            reservationService.updateCheckoutDiscount(id, discountQuote(id, 30_000));
+            assertEquals(90_000L, reservationService.getCheckoutReconciliation(id, staff()).getRequiredAmount());
+            reservationService.updateCheckoutDiscount(id, discountQuote(id, 0));
+            assertEquals(120_000L, reservationService.getCheckoutReconciliation(id, staff()).getRequiredAmount());
+            reservationService.updateCheckoutDiscount(id, discountQuote(id, 20_000));
+            updateAdditionalFee(id, 25_000L);
+            reload();
+            var current = reservationService.getCheckoutReconciliation(id, staff());
+            assertEquals(105_000L, current.getRequiredAmount());
+            assertEquals(25_000L, current.getCheckoutAdditionalFee());
+            assertEquals(20_000L, current.getDiscountAmount());
+            assertEquals(100_000L, current.getActualRoomCharge());
+            assertEquals(original.getAcceptedAmount(), current.getAcceptedAmount());
+            assertEquals(105_000L - current.getAcceptedAmount(), current.getOutstandingAmount());
+            assertEquals(current.getOutstandingAmount(), createCashFinalPayment(id, PaymentPurpose.FINAL_PAYMENT).getAmount());
+            var lastQuote = discountQuote(id, 10_000);
+            reservationService.checkOut(id);
+            var invoice = reservationService.getInvoice(id, staff());
+            assertEquals(105_000L, invoice.getTotalAmount().longValueExact());
+            assertEquals(20_000L, invoice.getDiscountAmount().longValueExact());
+            assertEquals(4, auditLogRepository.findByReservationIdOrderByCreatedAtDesc(id).stream()
+                    .filter(log -> log.getAction() == ReservationAuditAction.UPDATE_CHECKOUT_DISCOUNT).count());
+            assertThrows(AppException.class, () -> reservationService.updateCheckoutDiscount(id, lastQuote));
+        }
+    }
+
+    @Test
+    void discountCannotMakeInvoiceNegativeOrInvalidateAPendingPayment() {
+        Fixture fixture = confirmedFixture(LocalDateTime.now().plusMinutes(30), 3);
+        checkIn(fixture);
+        Long id = fixture.reservationId();
+        var tooMuch = discountQuote(id, 99_999_999L);
+        assertThrows(AppException.class, () -> reservationService.updateCheckoutDiscount(id, tooMuch));
+        var before = discountQuote(id, 1_000);
+        paymentTransactionRepository.saveAndFlush(PaymentTransaction.builder()
+                .reservation(reservationRepository.findById(id).orElseThrow()).txnRef("QR-" + suffix())
+                .provider(PaymentProvider.SEPAY).purpose(PaymentPurpose.FINAL_PAYMENT)
+                .status(PaymentStatus.PENDING).amount(35_000L).currency("VND").build());
+        assertThrows(AppException.class, () -> reservationService.updateCheckoutDiscount(id, before));
+        assertEquals(0L, reservationService.getCheckoutReconciliation(id, staff()).getDiscountAmount());
+    }
+
+    @Test
+    void discountAfterPrepaymentLeavesAnExplicitRefundAndBlocksCheckout() {
+        Fixture fixture = confirmedFixture(LocalDateTime.now().plusMinutes(30), 3);
+        checkIn(fixture);
+        Long id = fixture.reservationId();
+        var stale = discountQuote(id, 1_000);
+        createCashFinalPayment(id, PaymentPurpose.FINAL_PAYMENT);
+        assertThrows(AppException.class, () -> reservationService.updateCheckoutDiscount(id, stale));
+        reservationService.updateCheckoutDiscount(id, discountQuote(id, 1_000));
+        var result = reservationService.getCheckoutReconciliation(id, staff());
+        assertEquals(1_000L, result.getDeltaAmount());
+        assertEquals(0L, result.getOutstandingAmount());
+        assertEquals(CheckoutReconciliationStatus.MISMATCH, result.getStatus());
+        assertThrows(AppException.class, () -> reservationService.checkOut(id));
     }
 
     private void updateAdditionalFee(Long reservationId, long amount) {

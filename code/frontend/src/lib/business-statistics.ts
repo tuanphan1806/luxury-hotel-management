@@ -13,10 +13,16 @@ export type MoneyBreakdown = {
   refundCount: number;
 };
 
+export type InvoiceSummary = {
+  recognizedRevenue: number;
+  invoiceCount: number;
+};
+
 export type MoneyPeriod = {
   period: string;
   periodEndExclusive: string;
   amounts: MoneyBreakdown;
+  invoices?: InvoiceSummary;
 };
 
 export type MoneyReport = {
@@ -25,6 +31,7 @@ export type MoneyReport = {
   timezone: string;
   granularity: StatisticsGranularity;
   totals: MoneyBreakdown;
+  invoices?: InvoiceSummary;
   periods: MoneyPeriod[];
   unmatchedTransferCount: number;
   unmatchedTransferAmount: number;
@@ -48,6 +55,28 @@ export type ReservationMoneyPage = {
   totalElements: number;
   totalPages: number;
 };
+
+export type MoneyMetric = "INCOME" | "REFUND" | "NET";
+export type ReportMetric = MoneyMetric | "REVENUE";
+
+// A completed refund of an unmatched transfer has no booking to open.
+export type MovementEntry = ReservationMoneyEntry | {
+  reservationId: null;
+  unlinkedRefundCode: string;
+  amounts: MoneyBreakdown;
+  lastMovementAtUtc: string;
+};
+
+export function movementValues(metric: MoneyMetric, amounts: MoneyBreakdown) {
+  switch (metric) {
+    case "INCOME":
+      return { first: amounts.cashIncome, second: amounts.transferIncome, total: amounts.totalIncome };
+    case "REFUND":
+      return { first: amounts.cashRefund, second: amounts.transferRefund, total: amounts.totalRefund };
+    case "NET":
+      return { first: amounts.totalIncome, second: amounts.totalRefund, total: amounts.netRevenue };
+  }
+}
 
 export type StatisticsKpi = {
   current: number;

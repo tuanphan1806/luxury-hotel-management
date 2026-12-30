@@ -43,6 +43,7 @@ class BusinessStatisticsCsvServiceTest {
                         BigDecimal.valueOf(250_000),
                         3,
                         2);
+        var invoices = new MoneyReportResponse.InvoiceSummary(BigDecimal.valueOf(110_000), 1);
         when(moneyReportService.report(from, to, "month"))
                 .thenReturn(new MoneyReportResponse.Report(
                         from,
@@ -50,10 +51,11 @@ class BusinessStatisticsCsvServiceTest {
                         "Asia/Ho_Chi_Minh",
                         "month",
                         totals,
+                        invoices,
                         List.of(new MoneyReportResponse.Period(
                                 from,
                                 LocalDate.of(2026, 8, 1),
-                                totals)),
+                                totals, invoices)),
                         0,
                         BigDecimal.ZERO,
                         Instant.parse("2026-07-31T17:00:00Z")));
@@ -90,7 +92,10 @@ class BusinessStatisticsCsvServiceTest {
                 .contains("TỔNG CỘNG;2026-07-01 - 2026-07-31")
                 .contains("THEO KỲ;2026-07-01 - 2026-07-31")
                 .contains("THEO ĐƠN;RES-1;CHECKED_OUT")
-                .contains("100000;200000;300000;20000;30000;50000;250000;3;2");
+                .contains("Doanh thu ghi nhận theo kỳ")
+                .doesNotContain("Phụ phí", "Giảm giá")
+                .contains("100000;200000;300000;20000;30000;50000;250000;3;2;110000");
+        assertThat(csv.lines().filter(line -> line.endsWith(";110000"))).hasSize(2);
         assertThat(export.truncated()).isFalse();
     }
 

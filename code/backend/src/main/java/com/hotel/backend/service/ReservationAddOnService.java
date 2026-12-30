@@ -296,6 +296,11 @@ public class ReservationAddOnService {
                 if (previous == ReservationServiceStatus.CONFIRMED) {
                     reservation.setTotalAmount(safeMoney(reservation.getTotalAmount())
                             .subtract(order.getTotalPrice()));
+                    if (safeMoney(reservation.getDiscountAmount()).signum() > 0
+                            && reservation.getTotalAmount().compareTo(reservation.protectedCheckoutAmount()) < 0) {
+                        throw new AppException(ErrorCode.INVALID_REQUEST,
+                                "Hãy giảm mức giảm giá của đơn trước khi hủy dịch vụ.");
+                    }
                     financialChanged = true;
                 }
             }

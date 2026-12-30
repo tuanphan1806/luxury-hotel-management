@@ -4,6 +4,7 @@ import com.hotel.backend.dto.response.ExtensionPreview;
 import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
+import com.hotel.backend.dto.request.CheckoutDiscountRequest;
 import com.hotel.backend.dto.request.ExtendReservationRequest;
 import com.hotel.backend.dto.request.MoveStayGuestRequest;
 import com.hotel.backend.dto.request.ReservationRefundRequest;
@@ -35,6 +36,8 @@ public interface StayLifecycleUseCases {
     ReservationResponse updateCheckoutAdditionalFee(
             Long reservationId,
             CheckoutRefundRequest request);
+
+    ReservationResponse updateCheckoutDiscount(Long reservationId, CheckoutDiscountRequest request);
 
     ReservationResponse requestCheckoutRefund(
             Long reservationId,

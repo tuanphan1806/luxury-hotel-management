@@ -1,10 +1,8 @@
 package com.hotel.backend.service;
 
-import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.ContactMessageStatus;
 import com.hotel.backend.constant.ReservationServiceStatus;
 import com.hotel.backend.constant.ReservationStatus;
-import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.dto.response.OperationsDashboardResponse;
 import com.hotel.backend.repository.ContactMessageRepository;
@@ -33,6 +31,7 @@ class OperationsDashboardServiceTest {
 
     @Mock ReservationRepository reservationRepository;
     @Mock RoomRepository roomRepository;
+    @Mock RoomRepository.BoardCounts rooms;
     @Mock UserRepository userRepository;
     @Mock CustomerProfileRepository customerProfileRepository;
     @Mock ReservationServiceOrderRepository reservationServiceOrderRepository;
@@ -41,16 +40,14 @@ class OperationsDashboardServiceTest {
 
     @Test
     void summaryIncludesCurrentOperationalQueuesAndRoomReadiness() {
-        when(roomRepository.count()).thenReturn(12L);
-        when(roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.CLEAN)).thenReturn(4L);
-        when(roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.DIRTY)).thenReturn(2L);
-        when(roomRepository.countByStatusAndCleaningStatusIsNull(RoomStatus.AVAILABLE)).thenReturn(1L);
-        when(roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.IN_PROGRESS)).thenReturn(1L);
-        when(roomRepository.countByStatus(RoomStatus.CHECKED_IN)).thenReturn(6L);
-        when(roomRepository.countByStatus(RoomStatus.MAINTENANCE)).thenReturn(2L);
+        when(roomRepository.boardCounts()).thenReturn(rooms);
+        when(rooms.getTotal()).thenReturn(17L);
+        when(rooms.getSuspended()).thenReturn(1L);
+        when(rooms.getReady()).thenReturn(4L);
+        when(rooms.getDirty()).thenReturn(3L);
+        when(rooms.getCleaning()).thenReturn(1L);
+        when(rooms.getOccupied()).thenReturn(6L);
+        when(rooms.getMaintenance()).thenReturn(2L);
 
         when(reservationRepository.countByCheckInWindowAndStatuses(
                 any(LocalDateTime.class), any(LocalDateTime.class), anyList())).thenReturn(5L);
@@ -85,7 +82,9 @@ class OperationsDashboardServiceTest {
         assertEquals(1L, result.getCancellationRequests());
         assertEquals(3L, result.getPendingServiceRequests());
         assertEquals(4L, result.getOpenContactMessages());
-        assertEquals(60, result.getOccupancyRate());
+        assertEquals(43, result.getOccupancyRate());
+        assertEquals(14, result.getSellableRooms());
+        assertEquals(1, result.getSuspendedRooms());
         assertEquals(4L, result.getAvailableRooms());
         assertEquals(3L, result.getDirtyRooms());
         assertEquals(1L, result.getCleaningRooms());

@@ -20,6 +20,8 @@ public class OperationsDashboardResponse {
     private long openContactMessages;
 
     private long totalRooms;
+    private long suspendedRooms;
+    private long sellableRooms;
     private long availableRooms;
     private long occupiedRooms;
     private long maintenanceRooms;

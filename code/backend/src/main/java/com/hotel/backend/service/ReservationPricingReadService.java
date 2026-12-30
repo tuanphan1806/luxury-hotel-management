@@ -169,6 +169,8 @@ public class ReservationPricingReadService {
                 money(reservation.getCheckoutAdditionalFee());
         BigDecimal services = money(response.getAddOnServiceAmount());
         BigDecimal currentRoom = money(reservation.getTotalAmount())
+                .add(money(reservation.getDiscountAmount()))
+                .subtract(money(reservation.getTaxAmount()))
                 .subtract(late)
                 .subtract(additional)
                 .subtract(services)
