@@ -1,10 +1,8 @@
 package com.hotel.backend.service;
 
-import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.ContactMessageStatus;
 import com.hotel.backend.constant.ReservationStatus;
 import com.hotel.backend.constant.ReservationServiceStatus;
-import com.hotel.backend.constant.RoomStatus;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.dto.response.OperationsDashboardResponse;
 import com.hotel.backend.repository.ContactMessageRepository;
@@ -37,20 +35,11 @@ public class OperationsDashboardService {
         LocalDateTime startOfDay = LocalDate.now().atStartOfDay();
         LocalDateTime startOfTomorrow = startOfDay.plusDays(1);
 
-        long totalRooms = roomRepository.count();
-        long availableRooms = roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
-        long dirtyRooms = roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.DIRTY)
-                + roomRepository.countByStatusAndCleaningStatusIsNull(RoomStatus.AVAILABLE);
-        long cleaningRooms = roomRepository.countByStatusAndCleaningStatus(
-                RoomStatus.AVAILABLE, CleaningStatus.IN_PROGRESS);
-        long occupiedRooms = roomRepository.countByStatus(RoomStatus.CHECKED_IN);
-        long maintenanceRooms = roomRepository.countByStatus(RoomStatus.MAINTENANCE);
-        long sellableRooms = Math.max(0, totalRooms - maintenanceRooms);
+        var rooms = roomRepository.boardCounts();
+        long sellableRooms = rooms.getTotal() - rooms.getMaintenance() - rooms.getSuspended();
         int occupancyRate = sellableRooms == 0
                 ? 0
-                : (int) Math.round(occupiedRooms * 100.0 / sellableRooms);
+                : (int) Math.round(rooms.getOccupied() * 100.0 / sellableRooms);
 
         return OperationsDashboardResponse.builder()
                 .generatedAt(now)
@@ -75,12 +64,14 @@ public class OperationsDashboardService {
                 .openContactMessages(contactMessageRepository.countByStatusIn(List.of(
                         ContactMessageStatus.NEW,
                         ContactMessageStatus.READ)))
-                .totalRooms(totalRooms)
-                .availableRooms(availableRooms)
-                .occupiedRooms(occupiedRooms)
-                .maintenanceRooms(maintenanceRooms)
-                .dirtyRooms(dirtyRooms)
-                .cleaningRooms(cleaningRooms)
+                .totalRooms(rooms.getTotal())
+                .suspendedRooms(rooms.getSuspended())
+                .sellableRooms(sellableRooms)
+                .availableRooms(rooms.getReady())
+                .occupiedRooms(rooms.getOccupied())
+                .maintenanceRooms(rooms.getMaintenance())
+                .dirtyRooms(rooms.getDirty())
+                .cleaningRooms(rooms.getCleaning())
                 .occupancyRate(occupancyRate)
                 .customerAccounts(userRepository.countByType(UserType.CUSTOMER))
                 .customerProfiles(customerProfileRepository.count())

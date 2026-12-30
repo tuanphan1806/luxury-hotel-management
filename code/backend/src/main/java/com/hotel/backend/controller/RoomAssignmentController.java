@@ -2,6 +2,8 @@ package com.hotel.backend.controller;
 
 import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.RoomStatus;
+import com.hotel.backend.dto.request.CleanDirtyRoomsRequest;
+import com.hotel.backend.dto.request.RoomSaleRequest;
 import com.hotel.backend.dto.request.TransferRoomRequest;
 import com.hotel.backend.dto.response.RoomResponse;
 import com.hotel.backend.entity.User;
@@ -54,6 +56,11 @@ public class RoomAssignmentController {
         return ResponseEntity.ok(idempotency.execute(key, operation, idempotency.actorScope(user, null),
                 command, "ROOM", action, room -> room.getId().toString(), id -> {
                     RoomResponse live = roomCatalog.getById(Long.valueOf(id));
+                    if (command.value() instanceof RoomSaleRequest sale
+                            && live.isSellable() != sale.sellable()) {
+                        throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                                "Trạng thái kinh doanh của phòng đã thay đổi. Hãy kiểm tra lại sơ đồ phòng.");
+                    }
                     // A transfer always changes the target from AVAILABLE to CHECKED_IN.
                     // The same room could now be empty or occupied by a different stay.
                     if (transfer && (live.getStatus() != RoomStatus.CHECKED_IN
@@ -72,6 +79,20 @@ public class RoomAssignmentController {
             @RequestParam Long reservationId,
             @RequestParam(required = false) Long roomTypeId) {
         return ResponseEntity.ok(roomAssignment.getAvailableRoomsForReservation(reservationId, roomTypeId));
+    }
+
+    @Operation(summary = "Suspend or restore sales of a physical room without removing its history")
+    @PatchMapping("/{id}/sellable")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<RoomResponse> setSellable(
+            @PathVariable Long id,
+            @Valid @RequestBody RoomSaleRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @AuthenticationPrincipal User user,
+            @RequestParam(required = false) Long expectedVersion) {
+        return change(user, key, "ROOM_SELLABLE",
+                new RoomChange(id, request, expectedVersion, null),
+                () -> roomCatalog.setSellable(id, request, expectedVersion));
     }
 
     @Operation(summary = "Update Room status", description = "API update room status by id")
@@ -100,6 +121,18 @@ public class RoomAssignmentController {
         return change(user, key, "ROOM_CLEANING",
                 new RoomChange(id, cleaningStatus, expectedVersion, null),
                 () -> roomAssignment.updateCleaningStatus(id, cleaningStatus, expectedVersion));
+    }
+
+    @Operation(summary = "Mark all confirmed dirty rooms on the floor plan clean")
+    @PatchMapping("/cleaning-status/clean-all")
+    @PreAuthorize("hasAnyRole('ADMIN', 'STAFF')")
+    public Map<String, Integer> cleanDirtyRooms(
+            @Valid @RequestBody CleanDirtyRoomsRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @AuthenticationPrincipal User user) {
+        int count = idempotency.executeSnapshot(key, "ROOM_CLEAN_ALL", idempotency.actorScope(user, null),
+                request, "ROOM", "FLOOR_PLAN", () -> roomAssignment.cleanDirtyRooms(request), Integer.class);
+        return Map.of("updatedCount", count);
     }
 
     @Operation(summary = "Transfer checked-in room", description = "Move the active stay and its guests to another available clean room")

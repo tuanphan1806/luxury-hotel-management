@@ -56,7 +56,7 @@ class MoneyReportServiceTest {
                                 4,
                                 2,
                                 1,
-                                bd(2_000))));
+                                bd(2_000), MoneyReportResponse.InvoiceSummary.EMPTY)));
 
         var report = service.report(
                 LocalDate.of(2026, 7, 28),
@@ -78,6 +78,30 @@ class MoneyReportServiceTest {
                 .isEqualByComparingTo("2000");
         assertThat(report.totals().transferIncome())
                 .isEqualByComparingTo("500000");
+    }
+
+    @Test
+    void invoiceRecognitionUsesTheIssueDayEvenIfPaymentWasCollectedEarlier() {
+        var paid = LocalDate.of(2026, 7, 28);
+        var issued = paid.plusDays(1);
+        var invoice = new MoneyReportResponse.InvoiceSummary(bd(110_000), 1);
+        var freeStay = new MoneyReportResponse.InvoiceSummary(bd(0), 1);
+        when(queryRepository.moneyFlow(any(StatisticsPeriod.class), eq(StatisticsGranularity.DAY)))
+                .thenReturn(List.of(
+                        new BusinessStatisticsQueryRepository.MoneyFlowRow(paid, bd(110_000), bd(0), bd(0), bd(0),
+                                1, 0, 0, bd(0), MoneyReportResponse.InvoiceSummary.EMPTY),
+                        new BusinessStatisticsQueryRepository.MoneyFlowRow(issued, bd(0), bd(0), bd(0), bd(0),
+                                0, 0, 0, bd(0), invoice),
+                        new BusinessStatisticsQueryRepository.MoneyFlowRow(issued.plusDays(1), bd(0), bd(0), bd(0), bd(0),
+                                0, 0, 0, bd(0), freeStay)));
+
+        var report = service.report(paid, issued.plusDays(1), "day");
+        assertThat(report.periods().get(0).invoices().recognizedRevenue()).isZero();
+        assertThat(report.periods().get(0).amounts().netRevenue()).isEqualByComparingTo("110000");
+        assertThat(report.periods().get(1).amounts().netRevenue()).isZero();
+        assertThat(report.periods().get(1).invoices()).isEqualTo(invoice);
+        assertThat(report.invoices().recognizedRevenue()).isEqualByComparingTo("110000");
+        assertThat(report.invoices().invoiceCount()).isEqualTo(2);
     }
 
     @Test
@@ -175,6 +199,22 @@ class MoneyReportServiceTest {
                 500);
 
         assertThat(result).isSameAs(expected);
+    }
+
+    @Test
+    void cardsUseOneRowPerBookingAndFilterBeforePagination() {
+        var from = LocalDate.of(2026, 7, 1);
+        var to = LocalDate.of(2026, 7, 30);
+        for (var metric : MoneyReportResponse.Metric.values()) {
+            var expected = new MoneyReportResponse.ReservationMoneyPage(List.of(), 1, 20, 0, 0);
+            when(queryRepository.reservationMoney(
+                    any(StatisticsPeriod.class), eq("res-01"), eq(1), eq(20), eq(metric)))
+                    .thenReturn(expected);
+            assertThat(service.reservationMoney(from, to, "res-01", 1, 20, null, metric))
+                    .isSameAs(expected);
+            assertThatThrownBy(() -> service.reservationMoney(from, to, null, 0, 20, "day", metric))
+                    .isInstanceOf(AppException.class);
+        }
     }
 
     @Test

@@ -153,4 +153,12 @@ public class Reservation extends AbstractEntity<Long> implements Serializable {
     @Builder.Default
     @OneToMany(mappedBy = "reservation", cascade = CascadeType.ALL, orphanRemoval = true)
     private Set<ReservationRoomType> roomTypes = new HashSet<>();
+
+    /** A group discount must leave tax and already issued separate room bills intact. */
+    public BigDecimal protectedCheckoutAmount() {
+        return roomTypes.stream().flatMap(line -> line.getRooms().stream())
+                .map(ReservationRoom::getDeparture).filter(java.util.Objects::nonNull)
+                .map(RoomDeparture::getAllocatedPayment).filter(java.util.Objects::nonNull)
+                .reduce(taxAmount == null ? BigDecimal.ZERO : taxAmount, BigDecimal::add);
+    }
 }

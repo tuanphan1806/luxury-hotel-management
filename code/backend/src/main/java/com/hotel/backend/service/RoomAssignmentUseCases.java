@@ -2,6 +2,7 @@ package com.hotel.backend.service;
 
 import com.hotel.backend.constant.CleaningStatus;
 import com.hotel.backend.constant.RoomStatus;
+import com.hotel.backend.dto.request.CleanDirtyRoomsRequest;
 import com.hotel.backend.dto.response.RoomResponse;
 
 import java.util.List;
@@ -21,6 +22,8 @@ public interface RoomAssignmentUseCases {
     }
 
     RoomResponse updateCleaningStatus(Long id, CleaningStatus cleaningStatus, Long expectedVersion);
+
+    int cleanDirtyRooms(CleanDirtyRoomsRequest request);
 
     default RoomResponse transferCheckedInRoom(Long sourceRoomId, Long targetRoomId) {
         return transferCheckedInRoom(sourceRoomId, targetRoomId, null, null);

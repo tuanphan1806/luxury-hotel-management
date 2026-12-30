@@ -14,6 +14,9 @@ import com.hotel.backend.repository.*;
 import com.hotel.backend.service.PaymentService;
 import com.hotel.backend.service.PaymentRefundService;
 import com.hotel.backend.service.ReservationService;
+import com.hotel.backend.service.RoomService;
+import com.hotel.backend.service.OperationsDashboardService;
+import com.hotel.backend.exception.AppException;
 import com.hotel.backend.service.CashierShiftService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -58,6 +61,8 @@ class ReservationLifecycleIntegrationTest {
     @Autowired RoomRateProfileRepository roomRateProfileRepository;
     @Autowired StayPolicyVersionRepository stayPolicyVersionRepository;
     @Autowired RoomRepository roomRepository;
+    @Autowired RoomService roomService;
+    @Autowired OperationsDashboardService dashboard;
     @Autowired ReservationRepository reservationRepository;
     @Autowired PaymentTransactionRepository paymentTransactionRepository;
     @Autowired PaymentRefundRepository paymentRefundRepository;
@@ -179,6 +184,17 @@ class ReservationLifecycleIntegrationTest {
         assertEquals(auditCountBeforeInvoice, auditCountAfterInvoice,
                 "Mở hoặc in hóa đơn không được tạo thêm audit log vận hành");
         assertTrue(auditCountAfterInvoice >= 5);
+
+        var current = roomService.getById(room101.getId());
+        var stopped = roomService.setSellable(room101.getId(),
+                new RoomSaleRequest(false, "Sửa lại tầng 1"), current.getVersion());
+        assertFalse(stopped.isSellable());
+        assertTrue(reservationRoomRepository.existsByRoomId(room101.getId()));
+        assertThrows(AppException.class, () -> roomService.delete(room101.getId()));
+        var reopened = roomService.setSellable(room101.getId(), new RoomSaleRequest(true, null), stopped.getVersion());
+        assertEquals(current.getCleaningStatus(), reopened.getCleaningStatus());
+        assertEquals(invoice.getIssuedAtUtc(), reservationService.getInvoice(reservation.getId(), staff).getIssuedAtUtc());
+        assertTrue(reservationRoomRepository.existsByRoomId(room101.getId()));
     }
 
     @Test
@@ -349,6 +365,91 @@ class ReservationLifecycleIntegrationTest {
         assertEquals(0, reservationService.checkAvailability(from, to).stream()
                 .filter(row -> type.getId().equals(row.getRoomTypeId()))
                 .findFirst().orElseThrow().getAvailableRooms());
+    }
+
+    @Test
+    void suspendAndRestoreChangeAvailabilityAndKeepMaintenanceHistory() {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Sale " + suffix).build());
+        Room room = roomRepository.save(readyRoom("106-" + suffix, type));
+        var maintenance = new RoomMaintenanceRequest();
+        maintenance.setReason("Kiểm tra đèn");
+        maintenance.setExpectedCompletedDate(PaymentUtil.hotelNow().toLocalDate().plusDays(1));
+        var repairing = roomService.startMaintenance(room.getId(), maintenance);
+        var off = roomService.setSellable(room.getId(), new RoomSaleRequest(false, "Cải tạo"), repairing.getVersion());
+        assertEquals(RoomStatus.MAINTENANCE, off.getStatus());
+        var repaired = roomService.completeMaintenance(room.getId());
+        assertFalse(repaired.isSellable());
+        var clean = roomService.updateCleaningStatus(room.getId(), CleaningStatus.CLEAN, repaired.getVersion());
+        var on = roomService.setSellable(room.getId(), new RoomSaleRequest(true, null), clean.getVersion());
+        assertEquals(2, on.getMaintenanceHistory().size());
+        var before = dashboard.getSummary();
+        var arrival = PaymentUtil.hotelNow().plusDays(3);
+        var departure = arrival.plusHours(2);
+        var suspended = roomService.setSellable(room.getId(), new RoomSaleRequest(false, null), on.getVersion());
+        assertNotNull(suspended.getDecommissionedAt());
+        assertEquals(0, roomTypeRepository.countAvailableRoomsByType(type.getId(), true));
+        var inventory = reservationService.checkAvailability(arrival, departure).stream()
+                .filter(row -> type.getId().equals(row.getRoomTypeId())).findFirst().orElseThrow();
+        assertEquals(0, inventory.getTotalRooms());
+        assertEquals(0, inventory.getAvailableRooms());
+        var after = dashboard.getSummary();
+        assertEquals(before.getTotalRooms(), after.getTotalRooms());
+        assertEquals(before.getAvailableRooms() - 1, after.getAvailableRooms());
+        assertEquals(before.getSellableRooms() - 1, after.getSellableRooms());
+        assertEquals(before.getSuspendedRooms() + 1, after.getSuspendedRooms());
+        assertTrue(roomService.search(room.getRoomName(), RoomStatus.AVAILABLE, CleaningStatus.CLEAN).isEmpty());
+        assertTrue(roomService.getAll().stream().anyMatch(r -> r.getId().equals(room.getId()) && !r.isSellable()));
+        assertThrows(AppException.class, () -> roomService.setSellable(room.getId(),
+                new RoomSaleRequest(true, null), on.getVersion()));
+        var restored = roomService.setSellable(room.getId(), new RoomSaleRequest(true, null), suspended.getVersion());
+        assertNull(restored.getDecommissionedAt());
+        assertEquals(on.getId(), restored.getId());
+        assertEquals(2, restored.getMaintenanceHistory().size());
+        assertEquals(before.getAvailableRooms(), dashboard.getSummary().getAvailableRooms());
+        assertEquals(1, reservationService.checkAvailability(arrival, departure).stream()
+                .filter(row -> type.getId().equals(row.getRoomTypeId())).findFirst().orElseThrow().getAvailableRooms());
+    }
+
+    @Test
+    void suspensionProtectsFutureHoldsAndConfirmedStaysButAllowsSpareCapacity() {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Reserved " + suffix).build());
+        Room room = roomRepository.save(readyRoom("106-" + suffix, type));
+        var start = PaymentUtil.hotelNow().plusDays(5);
+        var future = pendingReservation(type, "future-" + suffix, start, start.plusHours(2));
+        reservationService.activatePaymentHolds(future.getId(), PaymentUtil.hotelNow().plusMinutes(5));
+        var stop = new RoomSaleRequest(false, null);
+        assertThrows(AppException.class, () -> roomService.setSellable(room.getId(), stop, room.getVersion()));
+        Room spare = roomRepository.save(readyRoom("107-" + suffix, type));
+        Reservation confirmed = confirmedReservation(type, "now-" + suffix);
+        assertFalse(roomService.setSellable(spare.getId(), stop, spare.getVersion()).isSellable());
+        var hold = roomHoldRepository.findByReservationId(future.getId()).get(0);
+        hold.setExpiresAt(PaymentUtil.hotelNow().minusMinutes(1));
+        roomHoldRepository.saveAndFlush(hold);
+        assertThrows(AppException.class, () -> roomService.setSellable(room.getId(), stop, room.getVersion()));
+        assertEquals(List.of(room.getId()), roomService.getAvailableRoomsForReservation(confirmed.getId(), type.getId())
+                .stream().map(r -> r.getId()).toList());
+        reservationService.checkIn(confirmed.getId(), List.of(assignment(room.getId(), "Khách")));
+        var occupied = roomService.getById(room.getId());
+        assertThrows(AppException.class, () -> roomService.setSellable(room.getId(), stop, occupied.getVersion()));
+    }
+
+    @Test
+    void suspensionAndDepositQrCannotBothTakeTheLastRoom() throws Exception {
+        String suffix = shortSuffix();
+        RoomType type = pricedRoomType(RoomType.builder().typeName("Race " + suffix).build());
+        Room room = roomRepository.save(readyRoom("106-" + suffix, type));
+        var start = PaymentUtil.hotelNow().plusDays(2);
+        var pending = pendingReservation(type, "race-" + suffix, start, start.plusHours(2));
+        var result = runConcurrently(
+                () -> roomService.setSellable(room.getId(), new RoomSaleRequest(false, null), room.getVersion()),
+                () -> reservationService.activatePaymentHolds(pending.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
+        assertEquals(1, result.successes());
+        assertInstanceOf(AppException.class, result.failures().get(0));
+        boolean held = roomHoldRepository.findByReservationId(pending.getId()).stream()
+                .anyMatch(hold -> hold.getStatus() == HoldStatus.ACTIVE);
+        assertEquals(held, roomService.getById(room.getId()).isSellable());
     }
 
     @Test
@@ -599,6 +700,28 @@ class ReservationLifecycleIntegrationTest {
         reservationService.cancelByStaff(id, CancelReservationRequest.builder().cancellationReason("Chọn nhầm đặt phòng")
                 .refundPayment(true).refundChannel(RefundChannel.MANUAL_BANK_TRANSFER).build());
         return recovery.request(id, recovery.details(id).cancellationId(), "Khách muốn giữ phòng", "Điện thoại", true, "staff");
+    }
+
+    @Test
+    void simultaneousDiscountsRequireAFreshCheckoutQuote() throws Exception {
+        String suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Discount " + suffix).maxGuests(2).build());
+        var room = roomRepository.save(readyRoom("DISC-" + suffix, type));
+        var id = confirmedReservation(type, "disc-" + suffix).getId();
+        reservationService.checkIn(id, List.of(assignment(room.getId(), "Discount guest")));
+        User operator = staff("disc-" + suffix);
+        var quote = reservationService.getCheckoutReconciliation(id, operator);
+        var first = new CheckoutDiscountRequest(BigDecimal.valueOf(1_000), quote.getRequiredAmount(),
+                quote.getReservationVersion(), quote.getPaymentRevision(), null, null);
+        var second = new CheckoutDiscountRequest(BigDecimal.valueOf(2_000), quote.getRequiredAmount(),
+                quote.getReservationVersion(), quote.getPaymentRevision(), null, null);
+        var result = runConcurrently(() -> reservationService.updateCheckoutDiscount(id, first),
+                () -> reservationService.updateCheckoutDiscount(id, second));
+        assertEquals(1, result.successes());
+        assertInstanceOf(AppException.class, result.failures().get(0));
+        var after = reservationService.getCheckoutReconciliation(id, operator);
+        assertTrue(after.getDiscountAmount() == 1_000L || after.getDiscountAmount() == 2_000L);
+        assertEquals(quote.getRequiredAmount(), after.getRequiredAmount() + after.getDiscountAmount());
     }
 
     @Test

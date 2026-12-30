@@ -37,6 +37,7 @@ type View = {
 type Props = {
   id: number; start?: {slot:number; purpose?:number; depart?:"GROUP"|"SEPARATE"}; matched: boolean; busy: boolean; priceDetails: () => void;
   editFee: () => void; legacy: () => void; refresh: () => void;
+  discountAction: ReactNode; discountAmount: number;
   completed: () => void; claim: (id: string) => ReactNode; escalate: () => void;
 };
 const button = "min-h-11 rounded-lg border border-[#0F2A43]/25 bg-white px-3 py-2 text-sm font-bold hover:border-[#80632F] disabled:opacity-50";
@@ -122,7 +123,7 @@ export default function StayCheckout(props: Props) {
     const timer=window.setInterval(update,5000);
     window.addEventListener("focus",update);
     return ()=>{ canceled=true; window.clearInterval(timer); window.removeEventListener("focus",update); };
-  },[load,scope,purpose,relevant,tender,depart,credit,decision,t,operator,shift,revision]);
+  },[load,scope,purpose,relevant,tender,depart,credit,decision,t,operator,shift,revision,props.discountAmount]);
   function select(slot:number, target=0) {
     setScope(slot); setPurpose(target); setTender(undefined); setPayer(undefined);
     setCredit(undefined); setDepart(undefined); setDecision(undefined);
@@ -355,6 +356,9 @@ export default function StayCheckout(props: Props) {
         "The transferred credit cannot be traced. Ask a manager to reconcile the receipt before refunding or closing the booking."
       )}</p> : view.blocked && <p>{t("Đang chờ thu, hoàn hoặc đối soát. Kiểm tra lịch sử trước khi tiếp tục.","Payment, refund or reconciliation pending. Check history.")}</p>}
       {whole && <>
+        {props.discountAmount > 0 && <div className="flex justify-between gap-2 text-emerald-800">
+          <span>{t("Đã giảm trên toàn đơn", "Whole stay discount applied")}</span><b>− {money(props.discountAmount)}</b>
+        </div>}
         {row(t("Chi phí chưa lập hóa đơn","Unbilled charges"),view.total)}
         {row(t("Tiền đã thu","Accepted receipts"),view.sources.reduce((sum,p)=>sum+p.accepted,0))}
         {view.sources.some(p=>p.received!==p.accepted) && row(t("Thực nhận trước hoàn","Received before refunds"),view.gross)}
@@ -485,6 +489,7 @@ export default function StayCheckout(props: Props) {
       <button className={button} type="button" disabled={busy} onClick={()=>void retry()}>{t("Đối soát lại","Refresh")}</button>
       <button className={button} type="button" onClick={props.priceDetails}>{t("Xem cách tính","View calculation")}</button>
       <button className={button} type="button" onClick={props.editFee}>{t("Thêm phụ phí","Add fee")}</button>
+      {whole && props.discountAction}
       <button className={button} type="button" onClick={props.escalate}>{t("Báo quản trị viên","Request review")}</button>
       {whole && <button className={primary} type="button" disabled={busy||!ready||!props.matched||review||!!error}
         onClick={()=>void write("CLOSE")}>{t("Hoàn tất trả phòng","Complete checkout")}</button>}

@@ -289,20 +289,29 @@ public class BusinessStatisticsQueryRepository {
 
     /**
      * Canonical money movements linked to reservations, split by collection
-     * and refund channel. Unmatched SePay events are reported separately and
-     * never included in revenue totals.
+     * and refund channel. Aggregate invoices independently so deposits, refunds,
+     * or a day with no money movement cannot multiply or hide an invoice.
      */
     public List<MoneyFlowRow> moneyFlow(
             StatisticsPeriod period,
             StatisticsGranularity granularity) {
         String unit = granularity.postgresUnit();
+        String invoiceBucket = bucketUtc("invoice.issued_at_utc", unit);
         String paymentBucket = bucketUtc("payment.paid_at_utc", unit);
         String refundBucket = bucketUtc("refund.completed_at_utc", unit);
         String providerEventBucket = bucketUtc(
                 "COALESCE(provider_event.provider_occurred_at_utc, "
                         + "provider_event.received_at_utc)", unit);
         String sql = """
-                WITH payment_totals AS (
+                WITH invoice_totals AS (
+                    SELECT %s AS bucket,
+                           SUM(invoice.total_amount) AS recognized_revenue,
+                           COUNT(*) AS invoice_count
+                    FROM reservation_invoices invoice
+                    WHERE invoice.issued_at_utc >= :fromUtc
+                      AND invoice.issued_at_utc < :toUtc
+                    GROUP BY 1
+                ), payment_totals AS (
                     SELECT %s AS bucket,
                            SUM(COALESCE(payment.received_amount,
                                         payment.amount, 0))
@@ -359,8 +368,11 @@ public class BusinessStatisticsQueryRepository {
                     SELECT bucket FROM payment_totals
                     UNION SELECT bucket FROM refund_totals
                     UNION SELECT bucket FROM unmatched_totals
+                    UNION SELECT bucket FROM invoice_totals
                 )
                 SELECT period_keys.bucket,
+                       COALESCE(invoice_totals.recognized_revenue, 0) AS recognized_revenue,
+                       COALESCE(invoice_totals.invoice_count, 0) AS invoice_count,
                        COALESCE(payment_totals.cash_income, 0)
                            AS cash_income,
                        COALESCE(payment_totals.transfer_income, 0)
@@ -381,8 +393,10 @@ public class BusinessStatisticsQueryRepository {
                 LEFT JOIN payment_totals USING (bucket)
                 LEFT JOIN refund_totals USING (bucket)
                 LEFT JOIN unmatched_totals USING (bucket)
+                LEFT JOIN invoice_totals USING (bucket)
                 ORDER BY period_keys.bucket
                 """.formatted(
+                invoiceBucket,
                 paymentBucket,
                 PAID_STATUSES,
                 refundBucket,
@@ -397,7 +411,10 @@ public class BusinessStatisticsQueryRepository {
                         resultSet.getLong("payment_count"),
                         resultSet.getLong("refund_count"),
                         resultSet.getLong("unmatched_count"),
-                        decimal(resultSet, "unmatched_amount")));
+                        decimal(resultSet, "unmatched_amount"),
+                        new MoneyReportResponse.InvoiceSummary(
+                                decimal(resultSet, "recognized_revenue"),
+                                resultSet.getLong("invoice_count"))));
     }
 
     /**
@@ -477,6 +494,22 @@ public class BusinessStatisticsQueryRepository {
             String query,
             int page,
             int size) {
+        return reservationMoney(period, query, page, size, null);
+    }
+
+    public MoneyReportResponse.ReservationMoneyPage reservationMoney(
+            StatisticsPeriod period,
+            String query,
+            int page,
+            int size,
+            MoneyReportResponse.Metric metric) {
+        // Keep both amounts for the booking detail, but sort and filter by the
+        // selected movement. A later refund must not change a receipt's date.
+        String lastMovement = metric == MoneyReportResponse.Metric.INCOME
+                ? "payment_totals.last_payment_at_utc"
+                : metric == MoneyReportResponse.Metric.REFUND
+                ? "refund_totals.last_refund_at_utc"
+                : "GREATEST(payment_totals.last_payment_at_utc, refund_totals.last_refund_at_utc)";
         String aggregates = """
                 WITH payment_totals AS (
                     SELECT payment.reservation_id,
@@ -500,6 +533,9 @@ public class BusinessStatisticsQueryRepository {
                                refund.reservation_id,
                                refund_payment.reservation_id)
                                AS reservation_id,
+                           CASE WHEN refund.reservation_id IS NULL
+                                     AND refund_payment.reservation_id IS NULL
+                                THEN refund.refund_code END AS unlinked_refund_code,
                            SUM(COALESCE(
                                    refund.actual_refund_amount,
                                    refund.requested_amount,
@@ -524,14 +560,13 @@ public class BusinessStatisticsQueryRepository {
                     WHERE refund.completed_at_utc >= :fromUtc
                       AND refund.completed_at_utc < :toUtc
                       AND refund.status = 'SUCCEEDED'
-                    GROUP BY COALESCE(
-                        refund.reservation_id,
-                        refund_payment.reservation_id)
+                    GROUP BY 1, 2
                 ), money_by_reservation AS (
                     SELECT COALESCE(
                                payment_totals.reservation_id,
                                refund_totals.reservation_id)
                                AS reservation_id,
+                           refund_totals.unlinked_refund_code,
                            COALESCE(payment_totals.cash_income, 0)
                                AS cash_income,
                            COALESCE(payment_totals.transfer_income, 0)
@@ -544,27 +579,27 @@ public class BusinessStatisticsQueryRepository {
                                AS payment_count,
                            COALESCE(refund_totals.refund_count, 0)
                                AS refund_count,
-                           COALESCE(
-                               GREATEST(
-                                   payment_totals.last_payment_at_utc,
-                                   refund_totals.last_refund_at_utc),
-                               payment_totals.last_payment_at_utc,
-                               refund_totals.last_refund_at_utc)
-                               AS last_movement_at_utc
+                           %s AS last_movement_at_utc
                     FROM payment_totals
                     FULL OUTER JOIN refund_totals
                       ON refund_totals.reservation_id =
                          payment_totals.reservation_id
-                    WHERE COALESCE(
-                              payment_totals.reservation_id,
-                              refund_totals.reservation_id) IS NOT NULL
                 )
-                """.formatted(PAID_STATUSES);
+                """.formatted(PAID_STATUSES, lastMovement);
+        // Existing reservation lists/exports stay booking-only. The refund
+        // and net cards also include completed refunds without a booking.
+        String condition = metric == null ? "reservation.id IS NOT NULL" : switch (metric) {
+            case INCOME -> "money.payment_count > 0";
+            case REFUND -> "money.refund_count > 0";
+            case NET -> "money.payment_count > 0 OR money.refund_count > 0";
+        };
         String filters = """
-                WHERE (:query IS NULL
-                       OR POSITION(
-                           :query IN UPPER(reservation.reservation_code)) > 0)
-                """;
+                FROM money_by_reservation money
+                LEFT JOIN reservations reservation ON reservation.id = money.reservation_id
+                WHERE (%s)
+                  AND (:query IS NULL OR POSITION(:query IN UPPER(COALESCE(
+                       reservation.reservation_code, money.unlinked_refund_code))) > 0)
+                """.formatted(condition);
         MapSqlParameterSource parameters = utcParameters(period)
                 .addValue("query", normalizeFilter(query), Types.VARCHAR)
                 .addValue("limit", size)
@@ -574,6 +609,7 @@ public class BusinessStatisticsQueryRepository {
                 SELECT reservation.id AS reservation_id,
                        reservation.reservation_code,
                        reservation.status AS reservation_status,
+                       money.unlinked_refund_code,
                        money.cash_income,
                        money.transfer_income,
                        money.cash_refund,
@@ -581,12 +617,9 @@ public class BusinessStatisticsQueryRepository {
                        money.payment_count,
                        money.refund_count,
                        money.last_movement_at_utc
-                FROM money_by_reservation money
-                JOIN reservations reservation
-                  ON reservation.id = money.reservation_id
                 %s
                 ORDER BY money.last_movement_at_utc DESC,
-                         reservation.id DESC
+                         reservation.id DESC, money.unlinked_refund_code
                 LIMIT :limit OFFSET :offset
                 """.formatted(aggregates, filters);
         List<MoneyReportResponse.ReservationMoney> content = jdbc.query(
@@ -606,7 +639,7 @@ public class BusinessStatisticsQueryRepository {
                     BigDecimal totalRefund =
                             cashRefund.add(transferRefund);
                     return new MoneyReportResponse.ReservationMoney(
-                            resultSet.getLong("reservation_id"),
+                            resultSet.getObject("reservation_id", Long.class),
                             resultSet.getString("reservation_code"),
                             resultSet.getString("reservation_status"),
                             new MoneyReportResponse.Breakdown(
@@ -619,14 +652,12 @@ public class BusinessStatisticsQueryRepository {
                                     totalIncome.subtract(totalRefund),
                                     resultSet.getLong("payment_count"),
                                     resultSet.getLong("refund_count")),
-                            instant(resultSet, "last_movement_at_utc"));
+                            instant(resultSet, "last_movement_at_utc"),
+                            null, null, resultSet.getString("unlinked_refund_code"));
                 });
         String countSql = """
                 %s
                 SELECT COUNT(*)
-                FROM money_by_reservation money
-                JOIN reservations reservation
-                  ON reservation.id = money.reservation_id
                 %s
                 """.formatted(aggregates, filters);
         Long total = jdbc.queryForObject(
@@ -818,7 +849,8 @@ public class BusinessStatisticsQueryRepository {
                                     resultSet.getLong("refund_count")),
                             instant(resultSet, "last_movement_at_utc"),
                             bucketStart,
-                            bucketEndExclusive);
+                            bucketEndExclusive,
+                            null);
                 });
         String countSql = """
                 %s
@@ -909,6 +941,23 @@ public class BusinessStatisticsQueryRepository {
             )
             """.formatted(HOTEL_TIMEZONE);
 
+    // A room contributes a day if it was in service for any part of that day.
+    // Reopening clears the live timestamp, so retain full closed days from the
+    // immutable before-image recorded for each reopening.
+    private static final String ROOM_ON_DAY = """
+            ON (room.created_at IS NULL OR room.created_at < days.day + INTERVAL '1 day')
+            AND (room.decommissioned_at IS NULL OR room.decommissioned_at > days.day::timestamp)
+            AND (room.sellable OR room.decommissioned_at > days.day::timestamp)
+            AND NOT EXISTS (
+                SELECT 1 FROM reservation_audit_logs a
+                WHERE a.target_type = 'ROOM' AND a.target_id = room.id::text
+                  AND a.detail_json ->> 'operation' = 'RESUME_ROOM_SALES'
+                  AND (a.old_value_json ->> 'decommissionedAt')::timestamp <= days.day::timestamp
+                  AND (a.occurred_at_utc AT TIME ZONE '%s') >= days.day + INTERVAL '1 day')
+            AND NOT (days.day >= (CURRENT_TIMESTAMP AT TIME ZONE '%s')::date
+                     AND room.status = 'MAINTENANCE')
+            """.formatted(HOTEL_TIMEZONE, HOTEL_TIMEZONE);
+
     public List<DailyOccupancyRow> dailyOccupancy(StatisticsPeriod period) {
         String sql = """
                 WITH days AS (
@@ -932,17 +981,7 @@ public class BusinessStatisticsQueryRepository {
                     SELECT days.day,
                            COUNT(room.id) * 24.0 AS available_hours
                     FROM days
-                    LEFT JOIN rooms room
-                      ON (room.created_at IS NULL
-                          OR room.created_at < days.day + INTERVAL '1 day')
-                     AND (room.decommissioned_at IS NULL
-                          OR room.decommissioned_at > days.day::timestamp)
-                     AND (room.sellable = TRUE
-                          OR (room.decommissioned_at IS NOT NULL
-                              AND room.decommissioned_at > days.day::timestamp))
-                     AND NOT (
-                         days.day >= (CURRENT_TIMESTAMP AT TIME ZONE '%s')::date
-                         AND room.status = 'MAINTENANCE')
+                    LEFT JOIN rooms room %s
                     GROUP BY days.day
                 ), revenue_intervals AS (
                     SELECT gone.room_revenue + gone.extra_guest_revenue AS room_revenue, gone.stay_start, gone.stay_end
@@ -1000,7 +1039,7 @@ public class BusinessStatisticsQueryRepository {
                 LEFT JOIN available USING (day)
                 LEFT JOIN allocated_revenue USING (day)
                 ORDER BY days.day
-                """.formatted(SOLD_INTERVALS, HOTEL_TIMEZONE);
+                """.formatted(SOLD_INTERVALS, ROOM_ON_DAY);
         MapSqlParameterSource parameters = localParameters(period)
                 .addValue("fromDate", Date.valueOf(period.from()))
                 .addValue("toDate", Date.valueOf(period.to()));
@@ -1028,17 +1067,7 @@ public class BusinessStatisticsQueryRepository {
                     SELECT room.room_type_id,
                            COUNT(room.id) * 24.0 AS available_hours
                     FROM days
-                    JOIN rooms room
-                      ON (room.created_at IS NULL
-                          OR room.created_at < days.day + INTERVAL '1 day')
-                     AND (room.decommissioned_at IS NULL
-                          OR room.decommissioned_at > days.day::timestamp)
-                     AND (room.sellable = TRUE
-                          OR (room.decommissioned_at IS NOT NULL
-                              AND room.decommissioned_at > days.day::timestamp))
-                     AND NOT (
-                         days.day >= (CURRENT_TIMESTAMP AT TIME ZONE '%s')::date
-                         AND room.status = 'MAINTENANCE')
+                    JOIN rooms room %s
                     GROUP BY room.room_type_id
                 ), invoice_room_lines AS (
                     SELECT gone.room_type_id, gone.room_revenue, gone.extra_guest_revenue, gone.stay_start, gone.stay_end
@@ -1120,7 +1149,7 @@ public class BusinessStatisticsQueryRepository {
                    OR invoice_lines.room_type_id IS NOT NULL
                 ORDER BY recognized_room_revenue DESC,
                          room_type.type_name ASC
-                """.formatted(SOLD_INTERVALS, HOTEL_TIMEZONE);
+                """.formatted(SOLD_INTERVALS, ROOM_ON_DAY);
         MapSqlParameterSource parameters = localParameters(period)
                 .addValue("fromDate", Date.valueOf(period.from()))
                 .addValue("toDate", Date.valueOf(period.to()));
@@ -1757,7 +1786,8 @@ public class BusinessStatisticsQueryRepository {
             long paymentCount,
             long refundCount,
             long unmatchedTransferCount,
-            BigDecimal unmatchedTransferAmount) {
+            BigDecimal unmatchedTransferAmount,
+            MoneyReportResponse.InvoiceSummary invoices) {
     }
 
     public record MoneyWindowRow(

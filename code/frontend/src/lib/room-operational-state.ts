@@ -7,15 +7,20 @@ export type RoomOperationalState =
   | "CLEANING"
   | "RESERVED"
   | "OCCUPIED"
+  | "SUSPENDED"
   | "MAINTENANCE";
 
 export interface RoomOperationalSource {
   status: RoomPhysicalStatus;
+  sellable?: boolean;
+  decommissionedAt?: string | null;
   cleaningStatus?: RoomCleaningStatus | null;
 }
 
 export interface RoomOperationalSummary {
   total: number;
+  suspended: number;
+  sellable: number;
   ready: number;
   needsCleaning: number;
   cleaning: number;
@@ -37,15 +42,24 @@ export function getEffectiveRoomCleaningStatus(
   return room.cleaningStatus ?? "DIRTY";
 }
 
-/**
- * Combines the physical room state and housekeeping state into the single
- * operational state staff need when reading the room board.
- *
- * The backend remains the source of truth for both independent fields. This
- * helper only prevents AVAILABLE + DIRTY/IN_PROGRESS from being presented as
- * a room that is ready for assignment.
- */
+export function isRoomSuspended(room: RoomOperationalSource): boolean {
+  return room.sellable === false || !!room.decommissionedAt;
+}
+
+export function roomsForView<T extends RoomOperationalSource>(rooms: T[], view: "floor" | "list"): T[] {
+  return view === "floor" ? rooms.filter(room => !isRoomSuspended(room)) : rooms;
+}
+
+/** Unknown housekeeping needs inspection and must not be certified clean in bulk. */
+export function dirtyRoomsOnPlan<T extends RoomOperationalSource & { id: number }>(rooms: T[]): T[] {
+  return roomsForView(rooms, "floor")
+    .filter(room => room.cleaningStatus === "DIRTY")
+    .sort((a, b) => a.id - b.id);
+}
+
+/** Sales, occupancy and housekeeping are independent. Only a room passing all three is ready. */
 export function getRoomOperationalState(room: RoomOperationalSource): RoomOperationalState {
+  if (isRoomSuspended(room)) return "SUSPENDED";
   if (room.status === "MAINTENANCE") return "MAINTENANCE";
   if (room.status === "CHECKED_IN") return "OCCUPIED";
   if (room.status === "BOOKED") return "RESERVED";
@@ -66,6 +80,8 @@ export function isRoomReady(room: RoomOperationalSource): boolean {
 export function summarizeRoomOperations(rooms: RoomOperationalSource[]): RoomOperationalSummary {
   const summary: RoomOperationalSummary = {
     total: rooms.length,
+    suspended: 0,
+    sellable: 0,
     ready: 0,
     needsCleaning: 0,
     cleaning: 0,
@@ -78,6 +94,9 @@ export function summarizeRoomOperations(rooms: RoomOperationalSource[]): RoomOpe
   for (const room of rooms) {
     const state = getRoomOperationalState(room);
     switch (state) {
+      case "SUSPENDED":
+        summary.suspended += 1;
+        break;
       case "READY":
         summary.ready += 1;
         break;
@@ -102,5 +121,6 @@ export function summarizeRoomOperations(rooms: RoomOperationalSource[]): RoomOpe
     }
   }
 
+  summary.sellable = summary.total - summary.maintenance - summary.suspended;
   return summary;
 }

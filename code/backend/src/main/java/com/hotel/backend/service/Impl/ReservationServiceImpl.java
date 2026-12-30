@@ -22,6 +22,7 @@ import com.hotel.backend.dto.request.AssignRoomRequest;
 import com.hotel.backend.dto.request.AddStayGuestRequest;
 import com.hotel.backend.dto.request.CancelReservationRequest;
 import com.hotel.backend.dto.request.CheckoutRefundRequest;
+import com.hotel.backend.dto.request.CheckoutDiscountRequest;
 import com.hotel.backend.dto.request.CreateReservationRequest;
 import com.hotel.backend.dto.request.CreateWalkInReservationRequest;
 import com.hotel.backend.dto.request.CreateWalkInCheckedInRequest;
@@ -2656,6 +2657,11 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         reservation.setTotalAmount(reservation.getTotalAmount()
                 .subtract(currentAdditionalFee)
                 .add(BigDecimal.valueOf(additionalFee)));
+        if (amountOrZero(reservation.getDiscountAmount()).signum() > 0
+                && reservation.getTotalAmount().compareTo(reservation.protectedCheckoutAmount()) < 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Hãy giảm mức giảm giá của đơn trước khi bớt phụ phí.");
+        }
         reservation.setCheckoutAdditionalFee(BigDecimal.valueOf(additionalFee));
         reservation.setRefundableAmount(BigDecimal.ZERO);
         reservationRepository.save(reservation);
@@ -2680,6 +2686,58 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 reservationId, "CHECKOUT_FEE_UPDATED"));
         return responseAssembler
                 .withRoomTypeDetailsAndRefundSummary(reservation);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ReservationResponse updateCheckoutDiscount(Long reservationId, CheckoutDiscountRequest request) {
+        Reservation reservation = reservationRepository.findByIdForUpdate(reservationId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        if (reservation.getStatus() != ReservationStatus.CHECKED_IN) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Chỉ được giảm giá cho đơn đang lưu trú.");
+        }
+        ensureNoPendingSettlementPayment(reservationId);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        if (funds.blocked() || funds.qrMismatch()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Hãy xử lý khoản thanh toán hoặc hoàn tiền đang chờ trước khi giảm giá.");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        var checkout = buildCheckoutReconciliation(reservation, now, funds);
+        if (!Objects.equals(request.reservationVersion(), checkout.getReservationVersion())
+                || !Objects.equals(request.paymentRevision(), checkout.getPaymentRevision())
+                || !Objects.equals(request.expectedTotalAmount(), checkout.getRequiredAmount())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Đơn hoặc thanh toán đã thay đổi. Hãy đối soát lại trước khi giảm giá.");
+        }
+        BigDecimal discount = request.discountAmount();
+        if (discount.signum() < 0 || discount.stripTrailingZeros().scale() > 0
+                || discount.compareTo(BigDecimal.valueOf(checkout.getMaxDiscountAmount())) > 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Số tiền giảm phải là số nguyên từ 0 đến " + checkout.getMaxDiscountAmount() + " VND.");
+        }
+        BigDecimal previous = amountOrZero(reservation.getDiscountAmount());
+        if (previous.compareTo(discount) == 0) {
+            return responseAssembler.withRoomTypeDetailsAndRefundSummary(reservation);
+        }
+        // Reprice once at the quoted instant. The stored total already includes the old discount.
+        applyCheckoutPricing(reservation, now, false);
+        BigDecimal oldTotal = reservation.getTotalAmount();
+        BigDecimal newTotal = oldTotal.add(previous).subtract(discount);
+        reservation.setDiscountAmount(discount);
+        reservation.setTotalAmount(newTotal);
+        reservationRepository.saveAndFlush(reservation);
+        var reasonCode = request.reasonCode() == null ? CheckoutDiscountRequest.Reason.AT_COUNTER : request.reasonCode();
+        String note = request.reason() == null ? "" : request.reason().trim();
+        auditService.record(reservation, "RESERVATION", reservationId.toString(),
+                ReservationAuditAction.UPDATE_CHECKOUT_DISCOUNT,
+                "Điều chỉnh giảm giá từ " + previous.longValueExact() + " thành " + discount.longValueExact() + " VND",
+                Map.of("discountAmount", previous, "totalAmount", oldTotal),
+                Map.of("discountAmount", discount, "totalAmount", newTotal),
+                Map.of("reasonCode", reasonCode.name(), "reason", note),
+                UUID.randomUUID().toString(), null);
+        eventPublisher.publishEvent(new CheckoutReconciliationChangedEvent(reservationId, "CHECKOUT_DISCOUNT_UPDATED"));
+        return responseAssembler.withRoomTypeDetailsAndRefundSummary(reservation);
     }
 
     @Override
@@ -2881,6 +2939,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .refundableAmount(refundable)
                 .earlyCheckoutAdjustment(earlyCheckoutAdjustment)
                 .checkoutAdditionalFee(checkoutAdditionalFee)
+                .discountAmount(amountOrZero(reservation.getDiscountAmount()).longValueExact())
                 .refundPending(funds.blocked())
                 .fullyPaid(remaining <= 0 && !funds.blocked())
                 .build();
@@ -3166,6 +3225,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         long actualRoomCharge = Math.max(
                 0L,
                 projectedTotal.longValue()
+                        + amountOrZero(reservation.getDiscountAmount()).longValueExact()
+                        - amountOrZero(reservation.getTaxAmount()).longValueExact()
                         - projectedLate.longValue()
                         - additionalFee.longValue()
                         - addOnServiceAmount.longValue() - guestCharge);
@@ -3288,6 +3349,13 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         long deltaAmount = acceptedAmount - projected.totalAmount();
         var scoped = settlements == null ? null : settlements.current(reservation);
         if (scoped != null) outstandingAmount = scoped.due();
+        long discount = amountOrZero(reservation.getDiscountAmount()).longValueExact();
+        long protectedAmount = reservation.protectedCheckoutAmount().longValueExact();
+        if (scoped != null) {
+            // Shared discounts cannot make money allocated to individual rooms refundable as group funds.
+            long privateSurplus = scoped.surplus() - scoped.groupSurplus();
+            protectedAmount = Math.max(protectedAmount, acceptedAmount - scoped.free() - privateSurplus);
+        }
         List<String> blockers = new ArrayList<>();
         if (scoped != null && scoped.unresolvedTransfer()) {
             blockers.add("Chưa xác định được nguồn tiền chuyển chung. Hãy đối soát trước khi chốt đơn.");
@@ -3341,6 +3409,8 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .lateCheckoutFee(projected.lateCheckoutFee())
                 .earlyCheckoutAdjustment(projected.earlyCheckoutAdjustment())
                 .checkoutAdditionalFee(projected.checkoutAdditionalFee())
+                .discountAmount(discount)
+                .maxDiscountAmount(Math.max(0L, projected.totalAmount() + discount - protectedAmount))
                 .addOnServiceAmount(projected.addOnServiceAmount())
                 .paymentPending(paymentPending)
                 .pendingWholeStayAmount(funds.pendingWholeStayAmount())

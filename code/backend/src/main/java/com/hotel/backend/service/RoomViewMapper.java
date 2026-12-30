@@ -38,6 +38,9 @@ public final class RoomViewMapper {
         value.put("roomTypeId", room.getRoomType() != null ? room.getRoomType().getId() : null);
         value.put("floor", room.getFloor());
         value.put("status", room.getStatus() != null ? room.getStatus().name() : null);
+        value.put("sellable", room.getSellable());
+        value.put("decommissionedAt", room.getDecommissionedAt() == null
+                ? null : room.getDecommissionedAt().toString());
         value.put("cleaningStatus", room.getCleaningStatus() != null
                 ? room.getCleaningStatus().name() : null);
         value.put("maintenanceReason", room.getMaintenanceReason());

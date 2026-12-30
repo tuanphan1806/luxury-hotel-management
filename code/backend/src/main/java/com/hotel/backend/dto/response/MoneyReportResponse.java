@@ -1,5 +1,7 @@
 package com.hotel.backend.dto.response;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -8,7 +10,7 @@ import java.util.List;
 /**
  * Simple, operation-facing view of money received and refunded.
  *
- * <p>The report is calculated from completed reservation payments and refunds.
+ * <p>Receipts and refunds use transaction dates. Invoice totals use issue dates.
  * Unmatched provider events are deliberately excluded from revenue totals and
  * surfaced separately for reconciliation.</p>
  */
@@ -28,10 +30,20 @@ public final class MoneyReportResponse {
             long refundCount) {
     }
 
+    public record InvoiceSummary(BigDecimal recognizedRevenue, long invoiceCount) {
+        public static final InvoiceSummary EMPTY = new InvoiceSummary(BigDecimal.ZERO, 0);
+
+        public InvoiceSummary plus(InvoiceSummary other) {
+            return new InvoiceSummary(recognizedRevenue.add(other.recognizedRevenue),
+                    invoiceCount + other.invoiceCount);
+        }
+    }
+
     public record Period(
             LocalDate period,
             LocalDate periodEndExclusive,
-            Breakdown amounts) {
+            Breakdown amounts,
+            InvoiceSummary invoices) {
     }
 
     public record Report(
@@ -40,11 +52,14 @@ public final class MoneyReportResponse {
             String timezone,
             String granularity,
             Breakdown totals,
+            InvoiceSummary invoices,
             List<Period> periods,
             long unmatchedTransferCount,
             BigDecimal unmatchedTransferAmount,
             Instant generatedAtUtc) {
     }
+
+    public enum Metric { INCOME, REFUND, NET }
 
     public record ReservationMoney(
             Long reservationId,
@@ -53,7 +68,8 @@ public final class MoneyReportResponse {
             Breakdown amounts,
             Instant lastMovementAtUtc,
             LocalDate period,
-            LocalDate periodEndExclusive) {
+            LocalDate periodEndExclusive,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String unlinkedRefundCode) {
 
         public ReservationMoney(
                 Long reservationId,
@@ -67,6 +83,7 @@ public final class MoneyReportResponse {
                     reservationStatus,
                     amounts,
                     lastMovementAtUtc,
+                    null,
                     null,
                     null);
         }
