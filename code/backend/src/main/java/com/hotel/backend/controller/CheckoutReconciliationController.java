@@ -68,6 +68,13 @@ public class CheckoutReconciliationController {
                 currentUser));
     }
 
+    @GetMapping("/api/admin/checkout-reconciliation-requests/{id}/links")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<java.util.List<com.hotel.backend.service.SePayService.CheckoutLink>> links(
+            @PathVariable Long id, @AuthenticationPrincipal User currentUser) {
+        return ApiResponse.success(requestService.checkoutLinks(id, currentUser));
+    }
+
     @PatchMapping("/api/admin/checkout-reconciliation-requests/{id}/resolve")
     @PreAuthorize("hasRole('ADMIN')")
     public ApiResponse<CheckoutReconciliationRequestResponse> resolve(

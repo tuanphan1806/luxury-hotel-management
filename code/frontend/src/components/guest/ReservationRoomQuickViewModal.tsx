@@ -62,25 +62,31 @@ export default function ReservationRoomQuickViewModal({
   const [portalRoot, setPortalRoot] = useState<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const roomId = room?.id;
   const titleId = useId();
 
   useEffect(() => {
     setPortalRoot(document.body);
   }, []);
 
+  // Quantity changes recreate the parent's callback without reopening the dialog.
   useEffect(() => {
-    if (!room) return;
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    if (roomId == null || !portalRoot) return;
 
     const previousOverflow = document.body.style.overflow;
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.style.overflow = "hidden";
     const focusTimer = window.setTimeout(() => closeButtonRef.current?.focus(), 0);
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab" || !dialogRef.current) return;
@@ -102,9 +108,9 @@ export default function ReservationRoomQuickViewModal({
       window.clearTimeout(focusTimer);
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", handleKeyDown);
-      previousFocusRef.current?.focus();
+      previousFocus?.focus();
     };
-  }, [room, onClose]);
+  }, [roomId, portalRoot]);
 
   if (!room || !portalRoot) return null;
 
@@ -129,12 +135,22 @@ export default function ReservationRoomQuickViewModal({
     room.imageUrl,
     GALLERY_HERO_IMAGES.rooms,
   ].filter((image): image is string => Boolean(image)))).slice(0, 3);
+  const splitGallery = galleryImages.length === 3;
+  const galleryLayout = splitGallery
+    ? "min-h-min grid-cols-2 grid-rows-[14rem_7rem] md:grid-cols-[1.45fr_0.85fr] md:grid-rows-2"
+    : galleryImages.length === 2
+      ? "min-h-min grid-rows-[12rem_9rem] md:grid-rows-2"
+      : "min-h-[14rem] grid-rows-1";
+
   return createPortal(
     <div
       data-testid="reservation-room-modal-backdrop"
       className="ux-modal-backdrop fixed inset-0 z-[9999] grid place-items-center overflow-y-auto bg-[#091E30]/76 p-3 backdrop-blur-sm sm:p-6"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target !== event.currentTarget) return;
+        // Keep the mouse's default focus change from undoing focus restoration.
+        event.preventDefault();
+        onClose();
       }}
     >
       <section
@@ -155,7 +171,7 @@ export default function ReservationRoomQuickViewModal({
           ×
         </button>
 
-        <div className="grid min-h-[21rem] grid-cols-2 grid-rows-[14rem_7rem] gap-2 overflow-hidden bg-[#E5E9ED] p-2 md:min-h-[31rem] md:grid-cols-[1.45fr_0.85fr] md:grid-rows-2 md:p-3">
+        <div className={`grid gap-2 overflow-hidden bg-[#E5E9ED] p-2 md:min-h-[31rem] md:p-3 ${galleryLayout}`}>
           {galleryImages.map((image, index) => {
             const caption = index === 0
               ? localize("Toàn cảnh", "Overview")
@@ -166,18 +182,20 @@ export default function ReservationRoomQuickViewModal({
             return (
               <figure
                 key={image}
-                className={`group relative overflow-hidden rounded-[1.15rem] bg-[#DDE3E8] shadow-sm ${featured ? "col-span-2 md:col-span-1 md:row-span-2" : ""}`}
+                className={`group relative overflow-hidden rounded-[1.15rem] bg-[#DDE3E8] shadow-sm ${splitGallery && featured ? "col-span-2 md:col-span-1 md:row-span-2" : ""}`}
               >
                 <ProgressiveImage
                   src={image}
                   fallbackSrc={room.imageUrl || GALLERY_HERO_IMAGES.rooms}
                   alt={`${roomName} — ${caption}`}
                   fill
-                  sizes={featured ? "(min-width: 768px) 34vw, 100vw" : "(min-width: 768px) 18vw, 50vw"}
+                  sizes={!splitGallery
+                    ? "(min-width: 1280px) 36rem, (min-width: 768px) 46vw, 100vw"
+                    : featured ? "(min-width: 768px) 34vw, 100vw" : "(min-width: 768px) 18vw, 50vw"}
                   className="object-cover transition duration-500 ease-out group-hover:scale-[1.025]"
                   priority={featured}
                 />
-                <figcaption className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#071A2A]/82 via-[#071A2A]/28 to-transparent px-3 pb-2.5 pt-9 text-[10px] font-bold uppercase tracking-[0.12em] text-white sm:text-xs">
+                <figcaption className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#071A2A]/82 via-[#071A2A]/28 to-transparent px-2 pb-2.5 pt-9 text-[10px] font-bold uppercase tracking-[0.08em] text-white lg:px-3 lg:text-xs lg:tracking-[0.12em]">
                   {caption}
                 </figcaption>
               </figure>
@@ -188,31 +206,31 @@ export default function ReservationRoomQuickViewModal({
         <div className="flex flex-col justify-center p-5 sm:p-6 lg:p-7">
           <p className="pr-12 text-[10px] font-bold uppercase tracking-[0.22em] text-[#80632F]">{localize("Xem nhanh hạng phòng", "Room quick view")}</p>
           <h2 id={titleId} className="mt-2 font-serif text-3xl font-bold leading-tight text-[#0F2A43] sm:text-[2.15rem]">{roomName}</h2>
-          <p className="mt-3 line-clamp-2 text-sm font-medium leading-6 text-[#66727C]">
+          <p className="mt-3 line-clamp-2 text-sm font-medium leading-6 text-[#465867]">
             {localize(room.description, room.descriptionEn) || localize("Không gian nghỉ dưỡng yên tĩnh với đầy đủ tiện nghi cần thiết cho chuyến đi.", "A calm room with the essential facilities for your stay.")}
           </p>
 
-          <dl className="mt-5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          <dl className="mt-5 grid gap-2.5 [overflow-wrap:anywhere] sm:grid-cols-2 md:max-lg:[&>div]:px-2">
             <div className="rounded-xl border border-[#B8944F]/28 bg-[#F4ECDD] p-3.5">
               <dt className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">
                 {localize("Giá qua đêm", "Overnight rate")}
               </dt>
               <dd className="mt-1.5 font-sans text-xl font-extrabold tabular-nums tracking-[-0.02em] text-[#0F2A43]">{formatVND(room.overnightPrice)}</dd>
-              <dd className="mt-1 text-xs font-semibold text-[#66727C]">
+              <dd className="mt-1 text-xs font-semibold text-[#465867]">
                 {localize("20:00–08:00 · trả trước 10:00", "20:00–08:00 · checkout by 10:00")}
               </dd>
             </div>
             <div className="rounded-xl border border-[#B8944F]/28 bg-[#F7F1E6] p-3.5">
               <dt className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#80632F]">{localize("Giá ngày đêm", "Daily rate")}</dt>
               <dd className="mt-1.5 font-sans text-xl font-extrabold tabular-nums tracking-[-0.02em] text-[#0F2A43]">{formatVND(room.dailyPrice)}</dd>
-              <dd className="mt-1 text-xs font-semibold text-[#66727C]">24 {localize("giờ", "hours")}</dd>
+              <dd className="mt-1 text-xs font-semibold text-[#465867]">24 {localize("giờ", "hours")}</dd>
             </div>
             <div className="rounded-xl border border-[#527060]/16 bg-[#E5EEE9] p-3.5">
               <dt className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#527060]">{localize("Còn trống", "Available")}</dt>
               <dd className="mt-1.5 text-sm font-bold leading-5 text-[#0F2A43]">{localize(`${room.availableRooms ?? 0} phòng trong khung giờ này`, `${room.availableRooms ?? 0} rooms for this time window`)}</dd>
             </div>
             <div className="rounded-xl border border-[#0F2A43]/10 bg-[#F1F0EA] p-3.5">
-              <dt className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#66727C]">{localize("Số khách", "Guests")}</dt>
+              <dt className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#465867]">{localize("Số khách", "Guests")}</dt>
               <dd className="mt-1.5 text-sm font-extrabold leading-5 text-[#0F2A43]">{localize(`Phù hợp ${includedGuests} · tối đa ${maxGuests}`, `Suitable for ${includedGuests} · max ${maxGuests}`)}</dd>
               {maxGuests > includedGuests && typeof room.extraGuestPrice === "number" && (
                 <dd className="mt-1 text-[11px] font-semibold leading-5 text-[#80632F]">
@@ -246,10 +264,10 @@ export default function ReservationRoomQuickViewModal({
                 })}
               </ul>
             ) : (
-              <p className="mt-3 text-sm font-medium leading-6 text-[#66727C]">{localize("Danh sách tiện nghi của hạng phòng đang được cập nhật.", "Amenities for this room type are being updated.")}</p>
+              <p className="mt-3 text-sm font-medium leading-6 text-[#465867]">{localize("Danh sách tiện nghi của hạng phòng đang được cập nhật.", "Amenities for this room type are being updated.")}</p>
             )}
             {facilities.length > 6 && (
-              <p className="mt-3 text-xs font-semibold text-[#66727C]">{localize(`Và ${facilities.length - 6} tiện nghi khác trong trang chi tiết.`, `Plus ${facilities.length - 6} more amenities on the full details page.`)}</p>
+              <p className="mt-3 text-xs font-semibold text-[#465867]">{localize(`Và ${facilities.length - 6} tiện nghi khác trong trang chi tiết.`, `Plus ${facilities.length - 6} more amenities on the full details page.`)}</p>
             )}
           </div>
 

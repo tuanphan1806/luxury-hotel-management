@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiClient } from "@/lib/api";
 import ViewportModal from "@/components/UI/ViewportModal";
+import AuditReservationCorrection from "@/components/reservations/AuditReservationCorrection";
+import CancellationOperationsModal, { type CancellationBooking } from "@/components/reservations/CancellationOperationsModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { useDashboardRole } from "@/hooks/use-dashboard-role";
 import {
@@ -52,6 +54,7 @@ const ACTION_LABELS: Record<string, string> = {
   CHECK_OUT: "Hoàn tất trả phòng",
   CANCEL: "Hủy đặt phòng",
   MARK_NO_SHOW: "Ghi nhận khách không đến",
+  RESERVATION_CORRECTED: "Sửa thao tác đặt phòng",
   UPDATE_CHECKOUT_FEE: "Điều chỉnh phụ phí checkout",
   REFUND: "Xử lý hoàn tiền",
   PAYMENT_RECEIVED: "Ghi nhận tiền vào",
@@ -206,6 +209,10 @@ const RISK_LABELS: Record<AuditRisk, string> = {
 };
 
 const FIELD_LABELS: Record<string, string> = {
+  sourceAuditId: "Dòng nhật ký đã sửa",
+  cancellationId: "Mã lần hủy",
+  netPaid: "Tiền đang tính vào đơn",
+  reservationVersion: "Phiên bản đơn",
   status: "Trạng thái",
   role: "Vai trò",
   eventStatus: "Trạng thái event",
@@ -294,6 +301,7 @@ export default function AuditLogsPage() {
   const { role, isAdmin } = useDashboardRole();
   const [logs, setLogs] = useState<PageResult<AuditLog> | null>(null);
   const [selected, setSelected] = useState<AuditLog | null>(null);
+  const [caseFile, setCaseFile] = useState<{ booking: CancellationBooking; id: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [page, setPage] = useState(0);
@@ -484,9 +492,18 @@ export default function AuditLogsPage() {
         {logs && logs.totalPages > 1 && <div className="flex items-center justify-between border-t border-[#0F2A43]/10 px-5 py-4"><span className="text-xs font-semibold text-[#66727C]">{localize("Trang", "Page")} {logs.number + 1}/{logs.totalPages}</span><div className="flex gap-2"><button type="button" disabled={logs.first || loading} onClick={() => setPage((value) => Math.max(0, value - 1))} className="min-h-9 rounded-lg border px-3 text-xs font-bold disabled:opacity-40">{localize("Trước", "Previous")}</button><button type="button" disabled={logs.last || loading} onClick={() => setPage((value) => value + 1)} className="min-h-9 rounded-lg border px-3 text-xs font-bold disabled:opacity-40">{localize("Sau", "Next")}</button></div></div>}
       </section>
 
-      <ViewportModal open={Boolean(selected)} onClose={() => setSelected(null)} labelledBy="audit-detail-title" panelClassName="max-w-3xl">
-        {selected && <section className="min-h-0 overflow-y-auto p-5 sm:p-6"><div className="flex items-start justify-between gap-4 border-b border-[#0F2A43]/10 pb-4"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#80632F]">{CATEGORY_LABELS[selected.category || ""] || selected.category || "AUDIT"}</p><h2 id="audit-detail-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">{ACTION_LABELS[selected.action] || selected.action}</h2><p className="mt-1 text-sm text-[#66727C]">{selected.actorName || localize("Hệ thống", "System")} · {selected.actorRole} · {formatTime(selected.occurredAtUtc)}</p><p className="mt-1 text-xs font-semibold text-[#27445F]">{entityLabel(selected)}</p></div><button type="button" onClick={() => setSelected(null)} aria-label={localize("Đóng", "Close")} className="flex h-10 w-10 items-center justify-center rounded-full border text-lg text-[#66727C] hover:bg-[#F1F0EA]">×</button></div><div className="mt-5 grid gap-4"><div className="rounded-xl border border-[#0F2A43]/10 bg-[#F1F0EA] p-4"><p className="text-xs font-bold uppercase text-[#80632F]">{localize("Nội dung thao tác", "Activity summary")}</p><p className="mt-2 text-sm leading-6 text-[#0F2A43]">{selected.details || "—"}</p></div>{changeKeys.length > 0 && <div className="overflow-hidden rounded-xl border border-[#0F2A43]/10"><div className="bg-[#0F2A43] px-4 py-3 text-xs font-bold uppercase tracking-wider text-white">{localize("Trước và sau thay đổi", "Before and after")}</div><div className="divide-y divide-[#0F2A43]/10">{changeKeys.map((key) => <div key={key} className="grid gap-1 px-4 py-3 sm:grid-cols-[10rem_1fr]"><span className="text-xs font-bold text-[#66727C]">{FIELD_LABELS[key] || key}</span><span className="text-sm text-[#0F2A43]">{formatValue(key, selected.oldValue?.[key])} <span className="px-2 text-[#B8944F]">→</span> {formatValue(key, selected.newValue?.[key])}</span></div>)}</div></div>}{selected.detail && Object.keys(selected.detail).length > 0 && <div className="rounded-xl border border-[#0F2A43]/10 p-4"><p className="mb-3 text-xs font-bold uppercase text-[#80632F]">{localize("Thông tin nghiệp vụ", "Business context")}</p><dl className="grid gap-3 sm:grid-cols-2">{Object.entries(selected.detail).map(([key, value]) => <div key={key}><dt className="text-[10px] font-bold uppercase text-[#66727C]">{FIELD_LABELS[key] || key}</dt><dd className="mt-1 break-words text-sm font-semibold text-[#0F2A43]">{formatValue(key, value)}</dd></div>)}</dl></div>}{selected.correlationId && <p className="font-mono text-[11px] text-[#66727C]">Correlation: {selected.correlationId}</p>}</div></section>}
+      <ViewportModal open={Boolean(selected) && !caseFile} onClose={() => setSelected(null)} labelledBy="audit-detail-title" panelClassName="max-w-3xl">
+        {selected && <section className="min-h-0 overflow-y-auto p-5 sm:p-6"><div className="flex items-start justify-between gap-4 border-b border-[#0F2A43]/10 pb-4"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#80632F]">{CATEGORY_LABELS[selected.category || ""] || selected.category || "AUDIT"}</p><h2 id="audit-detail-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">{ACTION_LABELS[selected.action] || selected.action}</h2><p className="mt-1 text-sm text-[#66727C]">{selected.actorName || localize("Hệ thống", "System")} · {selected.actorRole} · {formatTime(selected.occurredAtUtc)}</p><p className="mt-1 text-xs font-semibold text-[#27445F]">{entityLabel(selected)}</p></div><button type="button" onClick={() => setSelected(null)} aria-label={localize("Đóng", "Close")} className="flex h-10 w-10 items-center justify-center rounded-full border text-lg text-[#66727C] hover:bg-[#F1F0EA]">×</button></div><div className="mt-5 grid gap-4"><div className="rounded-xl border border-[#0F2A43]/10 bg-[#F1F0EA] p-4"><p className="text-xs font-bold uppercase text-[#80632F]">{localize("Nội dung thao tác", "Activity summary")}</p><p className="mt-2 text-sm leading-6 text-[#0F2A43]">{selected.details || "—"}</p></div>{changeKeys.length > 0 && <div className="overflow-hidden rounded-xl border border-[#0F2A43]/10"><div className="bg-[#0F2A43] px-4 py-3 text-xs font-bold uppercase tracking-wider text-white">{localize("Trước và sau thay đổi", "Before and after")}</div><div className="divide-y divide-[#0F2A43]/10">{changeKeys.map((key) => <div key={key} className="grid gap-1 px-4 py-3 sm:grid-cols-[10rem_1fr]"><span className="text-xs font-bold text-[#66727C]">{FIELD_LABELS[key] || key}</span><span className="text-sm text-[#0F2A43]">{formatValue(key, selected.oldValue?.[key])} <span className="px-2 text-[#B8944F]">→</span> {formatValue(key, selected.newValue?.[key])}</span></div>)}</div></div>}{selected.detail && Object.keys(selected.detail).length > 0 && <div className="rounded-xl border border-[#0F2A43]/10 p-4"><p className="mb-3 text-xs font-bold uppercase text-[#80632F]">{localize("Thông tin nghiệp vụ", "Business context")}</p><dl className="grid gap-3 sm:grid-cols-2">{Object.entries(selected.detail).map(([key, value]) => <div key={key}><dt className="text-[10px] font-bold uppercase text-[#66727C]">{FIELD_LABELS[key] || key}</dt><dd className="mt-1 break-words text-sm font-semibold text-[#0F2A43]">{formatValue(key, value)}</dd></div>)}</dl></div>}{selected.correlationId && <p className="font-mono text-[11px] text-[#66727C]">Correlation: {selected.correlationId}</p>}</div>{selected.reservationId && selected.targetType === "RESERVATION" && ["CANCEL", "MARK_NO_SHOW", "CONFIRM"].includes(selected.action) && (
+            <AuditReservationCorrection key={selected.id} auditId={selected.id} onChanged={loadLogs}
+              onOpen={(booking, id) => setCaseFile({ booking, id })} />
+          )}</section>}
       </ViewportModal>
+      {caseFile && <CancellationOperationsModal booking={caseFile.booking} expectedCancellationId={caseFile.id} admin
+        onClose={() => setCaseFile(null)} onChanged={async () => {
+          const booking = unwrap<CancellationBooking>(await apiClient.get("/api/reservations/" + caseFile.booking.id));
+          setCaseFile(current => current && current.id === caseFile.id ? { ...current, booking } : current);
+          await loadLogs();
+        }} />}
     </main>
   );
 }

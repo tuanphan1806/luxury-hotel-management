@@ -43,7 +43,7 @@ public class PasswordResetService {
     @Transactional
     public void requestReset(String email) {
         String normalizedEmail = email.trim().toLowerCase();
-        User user = userRepository.findByEmailIgnoreCase(normalizedEmail).orElse(null);
+        User user = userRepository.findLockedByEmailIgnoreCase(normalizedEmail).orElse(null);
 
         // Luôn trả cùng một phản hồi ở controller để tránh dò tài khoản bằng email.
         if (user == null || user.getStatus() != UserStatus.ACTIVE) {

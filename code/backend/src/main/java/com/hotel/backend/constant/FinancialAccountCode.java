@@ -10,5 +10,6 @@ public enum FinancialAccountCode {
     SERVICE_REVENUE,
     DISCOUNT,
     TAX_PAYABLE,
-    UNRECONCILED_FUNDS
+    UNRECONCILED_FUNDS,
+    BANK_RETURN_CLEARING
 }

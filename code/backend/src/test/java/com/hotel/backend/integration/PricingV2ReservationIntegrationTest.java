@@ -32,6 +32,7 @@ import com.hotel.backend.dto.response.WalkInReservationResponse;
 import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.ReservationRateSnapshot;
 import com.hotel.backend.entity.ReservationRoom;
+import com.hotel.backend.service.StaySettlementService;
 import com.hotel.backend.entity.ReservationRoomType;
 import com.hotel.backend.entity.Guest;
 import com.hotel.backend.entity.Room;
@@ -46,6 +47,8 @@ import com.hotel.backend.service.ReservationInvoiceSnapshotService;
 import com.hotel.backend.service.ReservationService;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
@@ -104,6 +107,63 @@ class PricingV2ReservationIntegrationTest {
     private ReservationRoomRepository reservationRoomRepository;
     @Autowired
     private EntityManager entityManager;
+
+    @Autowired
+    private StaySettlementService staySettlement;
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ADD_LOCKED", "MOVE_IN", "MOVE_OUT", "ADD_OPEN"})
+    void handedOverStayDoesNotMoveGuestChargesToTheOtherRoom(String action) {
+        try (var ignored = freezeGuestAdjustmentTime()) {
+            RoomType standard = roomTypeRepository.findByCode("STANDARD").orElseThrow();
+            var pair = roomRepository.findByRoomTypeId(standard.getId()).stream()
+                    .filter(room -> room.getStatus() == RoomStatus.AVAILABLE
+                            && room.getCleaningStatus() == CleaningStatus.CLEAN
+                            && Boolean.TRUE.equals(room.getSellable()) && room.getDecommissionedAt() == null)
+                    .limit(2).toList();
+            assertEquals(2, pair.size());
+            User actor = staff();
+            actor.setType(UserType.ADMIN);
+            userRepository.saveAndFlush(actor);
+            var request = CreateWalkInCheckedInRequest.builder().customer(walkInCustomer("V2 handover"))
+                    .checkOut(LocalDateTime.now().plusHours(2)).guestCount(4)
+                    .rooms(pair.stream().map(r -> AssignRoomRequest.builder().roomId(r.getId())
+                            .guests(checkInGuests("Primary " + r.getId(), "Movable " + r.getId())).build()).toList())
+                    .paymentOption(WalkInPaymentOption.UNPAID).build();
+            Long id = reservationService.createWalkInCheckedIn(request, actor, "127.0.0.1").getReservation().getId();
+            entityManager.flush();
+            var v = staySettlement.read(id, actor);
+            var first = v.rooms().get(0);
+            var second = v.rooms().get(1);
+            staySettlement.execute(id, new StaySettlementService.Command(StaySettlementService.Action.HANDOVER,
+                    first.slotId(), first.revision(), v.operator(), v.shiftId(), null, null, null, true,
+                    null, null, null, null, null, null), actor, null);
+            entityManager.flush();
+            assertNotNull(staySettlement.read(id, actor).rooms().get(0).handedOverAt());
+            if (action.equals("ADD_OPEN")) {
+                reservationService.addStayGuest(id, stayGuest(second.slotId(), "Extra in open room"));
+                var updated = staySettlement.read(id, actor);
+                assertEquals(first.cost(), updated.rooms().get(0).cost());
+                assertEquals(second.cost() + 50000, updated.rooms().get(1).cost());
+                return;
+            }
+            var error = assertThrows(AppException.class, () -> {
+                if (action.equals("ADD_LOCKED")) {
+                    reservationService.addStayGuest(id, stayGuest(first.slotId(), "Extra after handover"));
+                } else {
+                    var from = action.equals("MOVE_IN") ? second : first;
+                    var to = action.equals("MOVE_IN") ? first : second;
+                    var guest = from.guests().stream().filter(g -> g.name().startsWith("Movable")).findFirst().orElseThrow();
+                    reservationService.moveStayGuest(id, guest.id(), MoveStayGuestRequest.builder()
+                            .targetReservationRoomId(to.slotId()).reason("QA correction").build());
+                }
+            });
+            assertEquals(ErrorCode.INVALID_REQUEST, error.getErrorCode());
+            assertTrue(error.getMessage().contains("bàn giao"));
+            assertEquals(2L, guestRepository.countByReservationRoomIdAndCheckedOutAtIsNull(first.slotId()));
+            assertEquals(2L, guestRepository.countByReservationRoomIdAndCheckedOutAtIsNull(second.slotId()));
+        }
+    }
 
     @Test
     void staffWalkInReservationUsesV2RateAndSnapshotWhenCanaryIsEnabled() {
@@ -289,6 +349,12 @@ class PricingV2ReservationIntegrationTest {
 
     @Test
     void checkInAcceptsActualExtraGuestOnChosenRoomTypeAndCheckoutExplainsCharge() {
+        try (MockedStatic<LocalDateTime> ignored = freezeGuestAdjustmentTime()) {
+            assertCheckInExtraGuestCharge();
+        }
+    }
+
+    private void assertCheckInExtraGuestCharge() {
         RoomType standard = roomTypeRepository.findByCode("STANDARD")
                 .orElseThrow();
         RoomType deluxe = roomTypeRepository.findByCode("DELUXE")
@@ -468,6 +534,12 @@ class PricingV2ReservationIntegrationTest {
 
     @Test
     void addingStayGuestsRecordsIncludedCapacityAndRejectsBeyondCommittedMaximum() {
+        try (MockedStatic<LocalDateTime> ignored = freezeGuestAdjustmentTime()) {
+            assertAddedGuestCapacityAndCharge();
+        }
+    }
+
+    private void assertAddedGuestCapacityAndCharge() {
         RoomType standard = roomTypeRepository.findByCode("STANDARD")
                 .orElseThrow();
         Room standardRoom = availableRoom(standard);
@@ -573,6 +645,12 @@ class PricingV2ReservationIntegrationTest {
 
     @Test
     void movingGuestBetweenRoomTypesRepricesOnlyPersistedDistribution() {
+        try (MockedStatic<LocalDateTime> ignored = freezeGuestAdjustmentTime()) {
+            assertMovedGuestDistributionAndCharge();
+        }
+    }
+
+    private void assertMovedGuestDistributionAndCharge() {
         RoomType standard = roomTypeRepository.findByCode("STANDARD")
                 .orElseThrow();
         RoomType deluxe = roomTypeRepository.findByCode("DELUXE")
@@ -1282,6 +1360,11 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(newCheckOut);
         extension.setReason("Khách muốn ở thêm một giờ");
+        var quoteBefore = reservationService.previewExtension(reservation.getId(), extension);
+        assertEquals(checkOut, reservation.getCheckOut());
+        assertEquals(quoteBefore.oldTotal(), reservation.getTotalAmount().longValueExact());
+        assertEquals(quoteBefore.newTotal(), quoteBefore.oldTotal() + quoteBefore.pricingDelta() + quoteBefore.serviceDelta());
+        extension.setExpectedPreview(quoteBefore);
 
         ReservationResponse extended = reservationService.extendStay(
                 reservation.getId(), extension);
@@ -1295,9 +1378,7 @@ class PricingV2ReservationIntegrationTest {
         assertTrue(
                 persisted.getTotalAmount().compareTo(
                         quote.getTotalAmount()) > 0);
-        assertTrue(
-                persisted.getInventoryProtectedUntil()
-                        .isAfter(newCheckOut));
+        assertEquals(newCheckOut, persisted.getInventoryProtectedUntil());
         assertEquals(0, new java.math.BigDecimal("70000.00")
                 .compareTo(extended.getPlannedRoomCharge()));
         assertEquals(0, new java.math.BigDecimal("90000.00")
@@ -1421,6 +1502,9 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(checkIn.plusHours(25));
         extension.setReason("Gia hạn sang ngày thứ hai");
+        var extensionQuote = reservationService.previewExtension(reservation.getId(), extension);
+        assertTrue(extensionQuote.serviceDelta() > 0);
+        extension.setExpectedPreview(extensionQuote);
         reservationService.extendStay(
                 reservation.getId(), extension);
         entityManager.flush();
@@ -1457,7 +1541,7 @@ class PricingV2ReservationIntegrationTest {
         RoomType roomType = roomTypeRepository.findByCode("STANDARD")
                 .orElseThrow();
         int totalRooms = roomTypeRepository
-                .countAvailableRoomsByType(roomType.getId());
+                .countAvailableRoomsByType(roomType.getId(), false);
         assertTrue(totalRooms > 0, "Seed phải có phòng STANDARD bán được");
 
         LocalDateTime checkIn = LocalDateTime.now().plusDays(5)
@@ -1499,9 +1583,9 @@ class PricingV2ReservationIntegrationTest {
         original.setStatus(ReservationStatus.CONFIRMED);
         reservationRepository.save(original);
 
-        // The original two-hour stay protects inventory until 10:30.
+        // The original two-hour stay protects inventory until 10:00.
         // Selling every STANDARD room from 10:45 is valid before extension,
-        // but must block an extension whose entitlement protects until 11:30.
+        // but must block an extension whose entitlement protects until 11:00.
         LocalDateTime competingCheckIn =
                 originalCheckOut.plusMinutes(45);
         LocalDateTime competingCheckOut =
@@ -1543,6 +1627,8 @@ class PricingV2ReservationIntegrationTest {
                 new ExtendReservationRequest();
         extension.setNewCheckOut(originalCheckOut.plusHours(1));
         extension.setReason("Thử gia hạn chồng tồn phòng đã bán");
+        assertEquals(ErrorCode.ROOM_NOT_AVAILABLE, assertThrows(AppException.class,
+                () -> reservationService.previewExtension(original.getId(), extension)).getErrorCode());
 
         AppException conflict = assertThrows(
                 AppException.class,
@@ -1678,6 +1764,17 @@ class PricingV2ReservationIntegrationTest {
             Long reservationId,
             com.hotel.backend.entity.ReservationRoom reservationRoom,
             Room room) {
+    }
+
+    private MockedStatic<LocalDateTime> freezeGuestAdjustmentTime() {
+        // These scenarios isolate guest distribution. Crossing the overnight
+        // cutoff between actual arrival and the quote's five-minute lead time
+        // legitimately changes the room charge and must not affect this test.
+        LocalDateTime frozenNow = LocalDateTime.of(2026, 10, 4, 14, 0);
+        MockedStatic<LocalDateTime> mocked = Mockito.mockStatic(
+                LocalDateTime.class, Mockito.CALLS_REAL_METHODS);
+        mocked.when(LocalDateTime::now).thenReturn(frozenNow);
+        return mocked;
     }
 
     private Room availableRoom(RoomType roomType) {

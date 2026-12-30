@@ -3,7 +3,6 @@ import { apiClient } from "@/lib/api";
 
 export const IMAGE_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 export const IMAGE_UPLOAD_ACCEPT = "image/jpeg,image/png,image/webp";
-export const REFUND_PROOF_UPLOAD_ACCEPT = `${IMAGE_UPLOAD_ACCEPT},application/pdf`;
 
 export type ImageUploadFolder =
   | "AVATAR"
@@ -20,6 +19,7 @@ export type ImageUploadErrorCode =
   | "INVALID_RESPONSE";
 
 export interface UploadedImage {
+  refundVersion?: number;
   assetId?: number;
   url: string;
   objectKey?: string;
@@ -33,8 +33,9 @@ export interface UploadedImage {
 interface UploadImageOptions {
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
-  allowPdf?: boolean;
   refundId?: string;
+  previousProofAssetId?: number;
+  changeReason?: string;
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -46,11 +47,11 @@ export class ImageUploadError extends Error {
   }
 }
 
-export const validateImageFile = (file: File, allowPdf = false) => {
+export const validateImageFile = (file: File) => {
   if (file.size <= 0) throw new ImageUploadError("EMPTY_FILE");
   if (file.size > IMAGE_UPLOAD_MAX_BYTES) throw new ImageUploadError("FILE_TOO_LARGE");
   const normalizedType = file.type.toLowerCase();
-  if (!ALLOWED_IMAGE_TYPES.has(normalizedType) && !(allowPdf && normalizedType === "application/pdf")) {
+  if (!ALLOWED_IMAGE_TYPES.has(normalizedType)) {
     throw new ImageUploadError("UNSUPPORTED_TYPE");
   }
 };
@@ -73,6 +74,7 @@ const parseUploadResponse = (payload: unknown): UploadedImage => {
   if (!url) throw new ImageUploadError("INVALID_RESPONSE");
 
   return {
+    refundVersion: typeof value?.refundVersion === "number" ? value.refundVersion : undefined,
     assetId: asPositiveNumber(value?.assetId),
     url,
     objectKey: typeof value?.objectKey === "string" ? value.objectKey : undefined,
@@ -95,12 +97,14 @@ export async function uploadImage(
   folder: ImageUploadFolder,
   options: UploadImageOptions = {},
 ): Promise<UploadedImage> {
-  validateImageFile(file, options.allowPdf);
+  validateImageFile(file);
 
   const body = new FormData();
   body.append("file", file);
   body.append("folder", folder);
   if (options.refundId) body.append("refundId", options.refundId);
+  if (options.previousProofAssetId != null) body.append("previousProofAssetId", String(options.previousProofAssetId));
+  if (options.changeReason?.trim()) body.append("changeReason", options.changeReason.trim());
 
   const response = await apiClient.post("/files/upload", body, {
     // Override the JSON default so Axios/browser can generate the multipart boundary.
@@ -115,6 +119,7 @@ export async function uploadImage(
   });
 
   const uploaded = parseUploadResponse(response.data);
+  if (folder === "REFUND_PROOFS" && !uploaded.assetId) throw new ImageUploadError("INVALID_RESPONSE");
   options.onProgress?.(100);
   return uploaded;
 }

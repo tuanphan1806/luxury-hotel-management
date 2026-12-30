@@ -83,7 +83,7 @@ public class BusinessStatisticsCsvService {
         lines.add("Loại dòng;Kỳ hoặc mã đơn;Trạng thái đơn;Phát sinh gần nhất;"
                 + "Thu tiền mặt;Thu chuyển khoản;Tổng thu;"
                 + "Hoàn tiền mặt;Hoàn chuyển khoản;Tổng hoàn;"
-                + "Doanh thu thực nhận;Số giao dịch thu;Số khoản hoàn");
+                + "Thu ròng trong khoảng thời gian;Số giao dịch thu;Số khoản hoàn");
         lines.add(moneyRow(
                 "TỔNG CỘNG",
                 report.from() + " - " + report.to(),

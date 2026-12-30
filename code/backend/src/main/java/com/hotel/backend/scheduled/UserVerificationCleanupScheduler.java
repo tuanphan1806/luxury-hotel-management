@@ -31,7 +31,10 @@ public class UserVerificationCleanupScheduler {
         LocalDateTime cutoff = LocalDateTime.now().minusHours(verificationTimeoutHours);
         List<User> expiredUsers = userRepository.findByStatusAndEmailVerifiedFalseAndCreatedAtBefore(
                 UserStatus.PENDING_VERIFICATION,
-                cutoff);
+                cutoff).stream()
+                .filter(user -> user.getVerificationExpiresAt() == null
+                        || !user.getVerificationExpiresAt().isAfter(LocalDateTime.now()))
+                .toList();
 
         int deletedProfiles = 0;
         for (User user : expiredUsers) {

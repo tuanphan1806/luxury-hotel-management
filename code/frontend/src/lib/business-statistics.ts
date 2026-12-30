@@ -236,22 +236,27 @@ export type ReservationRevenuePage = {
   totalPages: number;
 };
 
-const pad = (value: number) => String(value).padStart(2, "0");
+const hotelCalendar = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit",
+});
 
-export const toDateInputValue = (date: Date) =>
-  `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-
-export const statisticsPreset = (days: number, today = new Date()) => {
-  const to = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  const from = new Date(to);
-  from.setDate(from.getDate() - Math.max(1, days) + 1);
-  return { from: toDateInputValue(from), to: toDateInputValue(to) };
+export const toDateInputValue = (date: Date) => {
+  const parts = Object.fromEntries(hotelCalendar.formatToParts(date).map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
 };
 
-export const monthToDatePreset = (today = new Date()) => ({
-  from: toDateInputValue(new Date(today.getFullYear(), today.getMonth(), 1)),
-  to: toDateInputValue(today),
-});
+export const statisticsPreset = (days: number, today = new Date()) => {
+  const to = toDateInputValue(today);
+  // Subtract calendar days independently of the operator's timezone and DST.
+  const from = new Date(`${to}T00:00:00Z`);
+  from.setUTCDate(from.getUTCDate() - Math.max(1, days) + 1);
+  return { from: from.toISOString().slice(0, 10), to };
+};
+
+export const monthToDatePreset = (today = new Date()) => {
+  const to = toDateInputValue(today);
+  return { from: to.slice(0, 8) + "01", to };
+};
 
 export const suggestedStatisticsGranularity = (
   period: { from: string; to: string },

@@ -20,7 +20,22 @@ import java.util.Collection;
 @Repository
 public interface PaymentTransactionRepository extends JpaRepository<PaymentTransaction, String> {
 
+    List<PaymentTransaction> findByRoomFolioCollectionIdOrderById(Long collectionId);
+
+    @Query("""
+            SELECT COUNT(payment) > 0 FROM PaymentTransaction payment
+            WHERE payment.reservation.id = :reservationId AND payment.purpose = :purpose
+              AND payment.id <> :originalId AND payment.createdAt >= :createdAt
+            """)
+    boolean hasOtherSettlementSince(@Param("reservationId") Long reservationId, @Param("purpose") PaymentPurpose purpose,
+            @Param("originalId") String originalId, @Param("createdAt") LocalDateTime createdAt);
+
+    boolean existsByStatus(PaymentStatus status);
+
     Optional<PaymentTransaction> findByTxnRef(String txnRef);
+
+    @Query("SELECT pt.reservation.id FROM PaymentTransaction pt WHERE pt.id = :id")
+    Optional<Long> findReservationIdByPaymentId(@Param("id") String id);
 
     @Query("SELECT pt.reservation.id FROM PaymentTransaction pt WHERE pt.txnRef = :txnRef")
     Optional<Long> findReservationIdByTxnRef(@Param("txnRef") String txnRef);
@@ -141,6 +156,12 @@ public interface PaymentTransactionRepository extends JpaRepository<PaymentTrans
           AND p.status = com.hotel.backend.constant.PaymentStatus.SUCCESS
     """)
     Long sumSuccessAmountByReservationId(@Param("reservationId") Long reservationId);
+
+    @Query("""
+        SELECT COALESCE(SUM(COALESCE(p.acceptedAmount, p.amount)), 0) FROM PaymentTransaction p
+        WHERE p.reservation.id = :reservationId AND p.status IN ('SUCCESS', 'REFUND_PENDING', 'REFUNDED')
+    """)
+    long totalAcceptedForBooking(@Param("reservationId") long reservationId);
 
 
      @Query("""

@@ -97,19 +97,19 @@ const assignmentOptions: Array<{
   {
     value: "MANUAL_APPROVAL",
     title: "Đăng ký cần duyệt",
-    description: "STAFF gửi yêu cầu; ADMIN kiểm tra rồi duyệt phân công.",
+    description: "Lễ tân gửi yêu cầu, quản lý kiểm tra rồi duyệt phân công.",
     badge: "Phổ biến",
   },
   {
     value: "AUTO_ASSIGN",
     title: "Tự nhận khi còn chỗ",
-    description: "STAFF được xếp ca ngay nếu vẫn còn đủ vị trí.",
+    description: "Lễ tân được xếp ca ngay nếu vẫn còn đủ vị trí.",
     badge: "Tự động",
   },
   {
     value: "ADMIN_ONLY",
-    title: "ADMIN phân công",
-    description: "Không mở đăng ký; chỉ ADMIN chọn nhân viên cho ca.",
+    title: "Quản lý phân công",
+    description: "Không mở đăng ký, chỉ quản lý chọn nhân viên cho ca.",
     badge: "Kiểm soát",
   },
   {
@@ -863,7 +863,7 @@ export default function WorkDailyShiftModals({
               <h2 id="daily-shift-restore-title" className="mt-1 font-serif text-2xl font-bold text-[#0F2A43]">Khôi phục {action.slot.shiftName}</h2>
             </header>
             <div className="p-5">
-              <p className="text-sm leading-6 text-[#66727C]">Ca sẽ mở lại với giờ và chính sách trước khi hủy. Phân công và yêu cầu đăng ký đã hủy không tự khôi phục; ADMIN cần phân công lại hoặc STAFF đăng ký lại.</p>
+              <p className="text-sm leading-6 text-[#66727C]">Ca sẽ mở lại với giờ và chính sách trước khi hủy. Phân công và yêu cầu đăng ký đã hủy không tự khôi phục. Quản lý cần phân công lại hoặc lễ tân đăng ký lại.</p>
               {error ? <p role="alert" className="mt-3 text-xs font-semibold text-rose-700">{error}</p> : null}
             </div>
             <footer className="flex justify-end gap-2 border-t px-5 py-4">
