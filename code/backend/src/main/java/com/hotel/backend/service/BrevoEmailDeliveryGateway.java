@@ -1,6 +1,6 @@
 package com.hotel.backend.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
@@ -100,8 +100,8 @@ public final class BrevoEmailDeliveryGateway implements EmailDeliveryGateway {
             if (receipt == null || receipt.status() != 201) {
                 if (receipt != null && receipt.status() == 400 && idempotencyKey != null
                         && receipt.body() != null
-                        && "duplicate_parameter".equals(receipt.body().path("code").asText())
-                        && receipt.body().path("message").asText().toLowerCase(java.util.Locale.ROOT).contains("idempotency")) {
+                        && "duplicate_parameter".equals(receipt.body().path("code").asString(""))
+                        && receipt.body().path("message").asString("").toLowerCase(java.util.Locale.ROOT).contains("idempotency")) {
                     return new Receipt(null, true);
                 }
                 // Never include provider bodies, recipients or tokens in diagnostics.
@@ -112,11 +112,11 @@ public final class BrevoEmailDeliveryGateway implements EmailDeliveryGateway {
                         + (receipt == null ? "unknown" : receipt.status()));
             }
             JsonNode body = receipt.body();
-            if (body == null || !body.path("messageId").isTextual()
-                    || body.path("messageId").asText().isBlank()) {
+            if (body == null || !body.path("messageId").isString()
+                    || body.path("messageId").asString("").isBlank()) {
                 throw new EmailDeliveryException(EmailDeliveryException.Kind.AMBIGUOUS, "Brevo returned no message id");
             }
-            return new Receipt(body.path("messageId").asText(), false);
+            return new Receipt(body.path("messageId").asString(""), false);
         } catch (RestClientException exception) {
             // A transport failure may occur after acceptance. Do not retry here.
             throw new EmailDeliveryException(EmailDeliveryException.Kind.AMBIGUOUS, "Brevo email transport failed");

@@ -24,6 +24,9 @@ jobs:
         env:
           BASE_BRANCH: ${{ github.base_ref }}
           HEAD_BRANCH: ${{ github.head_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -32,12 +35,17 @@ jobs:
           hotfix='^hotfix/[a-z0-9][a-z0-9._-]*$'
           release='^release/[a-z0-9][a-z0-9._-]*$'
 
+          # Dependabot targets the default branch, including for security updates.
+          # A matching branch name alone must never grant this promotion path.
+          dependabot='^dependabot/(maven/code/backend|npm_and_yarn/code/frontend)/[a-zA-Z0-9._@/+~-]+$'
           case "$BASE_BRANCH" in
             develop)
               [[ "$HEAD_BRANCH" =~ $short_lived || "$HEAD_BRANCH" =~ $hotfix || "$HEAD_BRANCH" == "main" ]]
               ;;
             main)
-              [[ "$HEAD_BRANCH" == "develop" || "$HEAD_BRANCH" =~ $release || "$HEAD_BRANCH" =~ $hotfix ]]
+              [[ "$HEAD_BRANCH" == "develop" || "$HEAD_BRANCH" =~ $release || "$HEAD_BRANCH" =~ $hotfix ||
+                 ( "$PR_AUTHOR" == 'dependabot[bot]' && "$PR_AUTHOR_TYPE" == "Bot" &&
+                   "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$HEAD_BRANCH" =~ $dependabot ) ]]
               ;;
             *)
               echo "Unsupported target branch: $BASE_BRANCH" >&2
@@ -45,7 +53,7 @@ jobs:
               ;;
           esac || {
             echo "Invalid promotion path: $HEAD_BRANCH -> $BASE_BRANCH" >&2
-            echo "Expected feature/fix/chore/docs/test/refactor -> develop -> main, or an approved hotfix path." >&2
+            echo "Check the branch and pull request author against the promotion rules in CONTRIBUTING.md." >&2
             exit 1
           }
 
