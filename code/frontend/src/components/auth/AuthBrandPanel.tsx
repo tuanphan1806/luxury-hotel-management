@@ -49,7 +49,6 @@ export default function AuthBrandPanel({ mode }: AuthBrandPanelProps) {
       <div className="absolute inset-0 z-10 flex flex-col px-7 py-6 xl:px-10 xl:py-8">
         <Link
           href="/"
-          aria-label={localize("Luxury Hotel - Trang chủ", "Luxury Hotel - Home")}
           className="inline-flex min-h-11 w-fit items-center rounded-xl px-1 py-1 text-white transition duration-200 ease-out hover:-translate-y-0.5 hover:bg-white/8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D8C398] focus-visible:ring-offset-2 focus-visible:ring-offset-[#071E31]"
         >
           <HotelBrand
@@ -58,6 +57,7 @@ export default function AuthBrandPanel({ mode }: AuthBrandPanelProps) {
             markClassName="h-11 w-11"
             wordmarkClassName="text-xl"
           />
+          <span className="sr-only">{localize("Về trang chủ", "Home")}</span>
         </Link>
 
         <div className="my-auto max-w-[34rem] pb-4 text-[#FBFAF6]">

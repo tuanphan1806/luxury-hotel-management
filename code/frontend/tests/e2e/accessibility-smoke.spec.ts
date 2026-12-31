@@ -51,6 +51,25 @@ test.describe('public accessibility smoke', () => {
   }
 });
 
+test('accessible names follow the language and selected check-in time', async ({ page }) => {
+  await page.goto('/');
+  const footer = page.getByRole('contentinfo');
+  await footer.getByRole('button', { name: /^EN\s+Chuyển sang tiếng Anh$/i }).click();
+  await expect(footer.getByRole('button', { name: /^VI\s+Switch to Vietnamese$/i })).toBeVisible();
+  await expect(page.getByRole('banner').getByRole('link', { name: /Luxury Hotel\s+Direct Booking\s+Home/i })).toBeVisible();
+
+  const checkIn = page.getByRole('button', { name: /^Check in.*time/i });
+  await expect(checkIn).toHaveAccessibleName(/\d{2}:\d{2} (AM|PM)$/i);
+  await checkIn.click();
+  const minutes = page.getByRole('listbox', { name: 'Minute' });
+  const nextMinute = minutes.getByRole('option', { selected: false }).first();
+  const value = await nextMinute.innerText();
+  await nextMinute.click();
+  await page.keyboard.press('Escape');
+  await expect(checkIn).toBeFocused();
+  await expect(checkIn).toHaveAccessibleName(new RegExp(':' + value + ' (AM|PM)$', 'i'));
+});
+
 test('facilities labels and descriptions remain legible on the beige cards', async ({ page }) => {
   await page.goto('/facilities');
   const cards = page.locator('button.guest-media-lift').filter({ has: page.locator('p.text-sm') });
