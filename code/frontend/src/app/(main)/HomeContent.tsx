@@ -455,16 +455,15 @@ export default function HomeContent({ initialRooms }: { initialRooms: RoomPrevie
                   key={`${name}-${index}`}
                   type="button"
                   aria-haspopup="dialog"
-                  aria-label={localize(`Xem chi tiết ${name}`, `View details for ${name}`)}
                   onClick={() => setSelectedFacility(facility)}
                   className="group relative h-[78vw] w-[78vw] shrink-0 snap-start overflow-hidden rounded-[1.75rem] border border-[#0F2A43]/10 bg-[#E5E9ED] text-left shadow-sm transition duration-300 hover:-translate-y-1 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] focus-visible:ring-offset-4 sm:h-[21rem] sm:w-[21rem] lg:h-[23rem] lg:w-[23rem]"
                 >
-                  <ProgressiveImage src={image} fallbackSrc={HOME_CONTENT.hero.bg} alt={name} fill loading="lazy" fetchPriority="auto" sizes="(min-width: 1024px) 23rem, (min-width: 640px) 21rem, 78vw" className="object-cover group-hover:scale-105" />
+                  <ProgressiveImage src={image} fallbackSrc={HOME_CONTENT.hero.bg} alt="" fill loading="lazy" fetchPriority="auto" sizes="(min-width: 1024px) 23rem, (min-width: 640px) 21rem, 78vw" className="object-cover group-hover:scale-105" />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#0F2A43]/88 via-[#0F2A43]/22 to-transparent" />
                   <div className="absolute inset-x-0 bottom-0 flex min-h-[11.5rem] flex-col justify-end p-5 text-white">
                     <div className="flex items-start justify-between gap-3">
                       <h3 className="font-serif text-2xl font-bold leading-tight">{name}</h3>
-                      <span className="mt-1 text-xl text-[#C8A35B] transition group-hover:translate-x-1">→</span>
+                      <span aria-hidden="true" className="mt-1 text-xl text-[#C8A35B] transition group-hover:translate-x-1">→</span>
                     </div>
                     <p className="mt-3 line-clamp-3 text-sm font-medium leading-6 text-white/78">{description}</p>
                     <span className="mt-4 text-xs font-bold uppercase tracking-[0.16em] text-[#C8A35B]">{localize("Xem tiện nghi", "View facility")}</span>

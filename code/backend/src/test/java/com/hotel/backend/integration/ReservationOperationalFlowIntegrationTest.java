@@ -37,6 +37,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
+import static com.hotel.backend.integration.ReservationPhoneFixture.uniquePhone;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -854,12 +855,6 @@ class ReservationOperationalFlowIntegrationTest {
                 .type(UserType.STAFF)
                 .status(UserStatus.ACTIVE)
                 .build();
-    }
-
-    private String uniquePhone() {
-        String digits = UUID.randomUUID().toString().replace("-", "")
-                .replaceAll("[a-f]", "1").substring(0, 8);
-        return "09" + digits;
     }
 
     private String suffix() {

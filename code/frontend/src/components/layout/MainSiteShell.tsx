@@ -349,7 +349,6 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
         <div className="mx-auto flex h-20 w-full max-w-[1400px] items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
           <Link
             href="/"
-            aria-label={localize(`${siteConfig.name} — về trang chủ`, `${siteConfig.name} — home`)}
             className="group flex min-h-12 min-w-0 items-center gap-2.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#B8944F] focus:ring-offset-4 focus:ring-offset-[#DCE3E8] sm:gap-3"
           >
             <HotelBrand
@@ -359,6 +358,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
               markClassName="h-11 w-11 transition-transform duration-300 group-hover:-translate-y-0.5 sm:h-12 sm:w-12"
               wordmarkClassName="text-base min-[380px]:text-lg"
             />
+            <span className="sr-only">{localize("Về trang chủ", "Home")}</span>
           </Link>
 
           <div className="hidden min-w-0 flex-1 items-center justify-end gap-2.5 xl:flex">
@@ -470,7 +470,6 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
                     type="button"
                     aria-expanded={languageMenuOpen}
                     aria-controls="guest-language-menu"
-                    aria-label={localize("Mở lựa chọn ngôn ngữ", "Open language selector")}
                     onClick={() => {
                       setLanguageMenuOpen((open) => !open);
                       setAccountMenuOpen(false);
@@ -480,6 +479,7 @@ export default function MainSiteShell({ children }: Readonly<{ children: React.R
                   >
                     <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" /></svg>
                     {locale.toUpperCase()}
+                    <span className="sr-only normal-case">{localize("Mở lựa chọn ngôn ngữ", "Open language selector")}</span>
                   </button>
                   {languageMenuOpen && (
                     <div id="guest-language-menu" className="ux-popover-enter absolute right-0 top-full z-[80] mt-3 w-48 rounded-xl border border-[#0F2A43]/12 bg-[#FBFAF6] p-2 shadow-[0_20px_55px_rgba(15,42,67,0.2)]">

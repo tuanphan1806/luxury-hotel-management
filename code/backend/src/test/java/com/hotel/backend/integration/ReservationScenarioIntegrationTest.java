@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static com.hotel.backend.integration.ReservationPhoneFixture.uniquePhone;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -4740,12 +4741,6 @@ class ReservationScenarioIntegrationTest {
                 .filter(hold -> hold.getReservationRoomType().getReservation().getId().equals(reservationId))
                 .findFirst()
                 .orElse(null);
-    }
-
-    private String uniquePhone() {
-        String digits = UUID.randomUUID().toString().replace("-", "")
-                .replaceAll("[a-f]", "1").substring(0, 8);
-        return "09" + digits;
     }
 
     private String uniqueEmail() {
