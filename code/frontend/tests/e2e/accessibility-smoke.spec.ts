@@ -26,6 +26,12 @@ test.describe('public accessibility smoke', () => {
       expect(response, `No navigation response for ${route}`).not.toBeNull();
       expect(response!.status(), `Unexpected HTTP status for ${route}`).toBeLessThan(500);
       await expect(page.locator('body')).toBeVisible();
+      // The catalog arrives after hydration. Scan the cards, not the loading skeleton.
+      if (route === '/' || route === '/facilities') {
+        const spa = page.getByRole('button').filter({ has: page.getByRole('heading', { name: 'Spa', exact: true }) });
+        await expect(spa).toBeVisible();
+        await expect(spa).toHaveAccessibleName(/Spa\s+Thư giãn sau hành trình\./i);
+      }
 
       // Measure rendered colors after entry fades settle, not midway through
       // their temporary opacity. Infinite loading shimmers need not finish.

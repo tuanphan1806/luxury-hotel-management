@@ -526,7 +526,6 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
                       key={`${amenity.name}-${idx}`}
                       onClick={() => setSelectedFacility(amenity)}
                       aria-haspopup="dialog"
-                      aria-label={localize(`Xem chi tiết tiện nghi ${amenity.name}`, `View details for ${amenity.name}`)}
                       className="group flex min-h-[108px] cursor-pointer overflow-hidden rounded-[1.1rem] border border-[#0F2A43]/10 bg-[#FBFAF6] text-left shadow-sm transition duration-200 ease-out hover:-translate-y-0.5 hover:border-[#B8944F]/65 hover:shadow-[0_14px_30px_rgba(15,42,67,0.13)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] focus-visible:ring-offset-2"
                     >
                       <div className="relative w-[112px] shrink-0 overflow-hidden bg-[#D9E0E5]">
@@ -534,7 +533,7 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
                           <ProgressiveImage
                             src={amenity.imageUrl}
                             fallbackSrc={room.imageUrl || ROOMS_CONTENT.hero.bg}
-                            alt={localize(`Ảnh đại diện tiện nghi ${amenity.name}`, `${amenity.name} amenity`)}
+                            alt=""
                             fill
                             sizes="112px"
                             className="object-cover transition duration-500 group-hover:scale-105"
@@ -557,6 +556,7 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
                           <svg viewBox="0 0 24 24" className="h-4 w-4 text-[#B8944F]" fill="none" stroke="currentColor" strokeWidth="2.2"><path d="m5 12 4 4L19 6" /></svg>
                           {localize("Có trong hạng phòng này", "Included with this room type")}
                         </p>
+                        <span className="sr-only">{localize("Xem chi tiết tiện nghi", "View facility details")}</span>
                       </div>
                     </button>
                   ))}
