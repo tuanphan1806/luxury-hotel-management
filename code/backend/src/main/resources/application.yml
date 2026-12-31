@@ -3,6 +3,12 @@ server:
     port: ${PORT:8080}
     shutdown: graceful
 spring:
+    # Preserve custom Jackson 2 deserializers and the existing HTTP wire format.
+    http:
+        converters:
+            preferred-json-mapper: jackson2
+        codecs:
+            preferred-json-mapper: jackson2
     application:
         name: backend
     servlet:
