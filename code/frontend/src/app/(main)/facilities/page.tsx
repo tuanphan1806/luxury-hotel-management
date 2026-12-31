@@ -147,7 +147,6 @@ export default function FacilitiesPage() {
               key={facility.id || `${name}-${index}`}
               type="button"
               aria-haspopup="dialog"
-              aria-label={localize(`Xem chi tiết ${name}`, `View details for ${name}`)}
               onClick={() => setSelectedFacility(facility)}
               className={`guest-media-lift group flex h-full min-h-[27rem] flex-col overflow-hidden rounded-[1.75rem] text-left shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] focus-visible:ring-offset-4 ${index % 2 === 0 ? "bg-[#FBFAF6]" : "bg-[#EAE2D2]"}`}
             >
@@ -155,7 +154,7 @@ export default function FacilitiesPage() {
               <ProgressiveImage
                 src={image}
                 fallbackSrc={FACILITIES_CONTENT.hero.bg}
-                alt={name}
+                alt=""
                 fill
                 loading="lazy"
                 fetchPriority="auto"
@@ -172,6 +171,7 @@ export default function FacilitiesPage() {
                   {name}
                 </h3>
                 <p className="mt-2 line-clamp-2 text-sm font-medium leading-6 text-[#505D67]">{localize(facility.description, facility.descriptionEn) || localize("Thông tin đang được cập nhật.", "Information is being updated.")}</p>
+                <span className="sr-only">{localize("Xem chi tiết", "View details")}</span>
                 </div>
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#0F2A43]/14 bg-white/70 text-xl text-[#80632F] transition group-hover:translate-x-1 group-hover:border-[#B8944F] group-hover:bg-white" aria-hidden="true">
                   →
