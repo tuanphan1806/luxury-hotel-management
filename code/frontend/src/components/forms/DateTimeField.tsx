@@ -260,14 +260,16 @@ function NativeStyleTimePicker({ id, label, value, min, max, step, disabled, onC
         ref={triggerRef}
         id={id}
         type="button"
-        aria-label={label}
         aria-haspopup="dialog"
         aria-expanded={open}
         disabled={disabled}
         onClick={() => setOpen((current) => !current)}
         className={`hotel-time-input flex min-h-7 min-w-0 items-center justify-between gap-2 appearance-none text-left text-sm font-bold tabular-nums text-[#0F2A43] outline-none transition focus-visible:ring-2 focus-visible:ring-[#B8944F]/50 disabled:cursor-not-allowed disabled:text-[#66727C] ${className || "bg-transparent"}`}
       >
-        <span>{displayTime(value, localize("SA", "AM"), localize("CH", "PM"))}</span>
+        <span>
+          <span className="sr-only">{label} </span>
+          {displayTime(value, localize("SA", "AM"), localize("CH", "PM"))}
+        </span>
         <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4 shrink-0 text-[#66727C]" fill="none" stroke="currentColor" strokeWidth="1.8">
           <circle cx="12" cy="12" r="8.5" />
           <path d="M12 7.5v5l3.25 1.8" strokeLinecap="round" strokeLinejoin="round" />
