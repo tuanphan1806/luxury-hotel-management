@@ -1,10 +1,10 @@
-import { BACKEND_RECOVERY_WINDOW_MS, nextBackendReadySignal, retryAfterMs, waitForBackendReadyOrTimeout } from "./backend-readiness";
+import { BACKEND_RECOVERY_WINDOW_MS, CATALOG_PROXY_BUDGET_MS, nextBackendReadySignal, retryAfterMs, waitForBackendReadyOrTimeout } from "./backend-readiness";
 
 const CATALOG_TTL_MS = 30_000;
 const ROOM_TYPES_URL = "/catalog_proxy/room-types";
 // A Free backend can take over two minutes to wake. Keep readers pending long
 // enough to recover, without polling forever or retrying any write operation.
-const CATALOG_REQUEST_TIMEOUT_MS = 15_000;
+const CATALOG_REQUEST_TIMEOUT_MS = CATALOG_PROXY_BUDGET_MS + 10_000;
 const RETRYABLE_STATUSES = new Set([408, 429, 502, 503, 504]);
 const catalogCache = new Map<string, { expiresAt: number; data: unknown[] }>();
 const catalogRequestsInFlight = new Map<string, Promise<unknown[]>>();

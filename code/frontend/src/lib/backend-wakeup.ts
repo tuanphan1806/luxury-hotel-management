@@ -1,8 +1,6 @@
-import { BACKEND_RECOVERY_WINDOW_MS, notifyBackendReady, retryAfterMs } from "./backend-readiness";
+import { BACKEND_RECOVERY_WINDOW_MS, notifyBackendReady, ORIGIN_READ_TIMEOUT_MS, probeBackendReadiness } from "./backend-readiness";
 
-const REQUEST_TIMEOUT_MS = 12_000;
 const IDLE_WINDOW_MS = 15 * 60_000;
-const RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 type Visibility = Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
 
@@ -48,32 +46,9 @@ export function watchBackendWakeup(visibility: Visibility): () => void {
     const controller = new AbortController();
     activeRequest = controller;
     lastRequestAt = Date.now();
-    const timeout = setTimeout(() => controller.abort(), Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()));
-    let ready = false;
-    let permanentFailure = false;
-    let serverDelay = 0;
-
-    try {
-      const response = await fetch("/backend_proxy/actuator/health/readiness", {
-        method: "GET",
-        cache: "no-store",
-        credentials: "omit",
-        headers: { Accept: "application/json" },
-        signal: controller.signal,
-      });
-      if (response.ok) {
-        const body: unknown = await response.json();
-        ready = typeof body === "object" && body !== null && "status" in body && body.status === "UP";
-      } else {
-        permanentFailure = !RETRYABLE_STATUSES.has(response.status);
-        serverDelay = retryAfterMs(response.headers.get("Retry-After"));
-      }
-    } catch {
-      // Network errors, aborted cold requests and a platform's HTML loading
-      // page are not readiness. Retry only this read, within the same budget.
-    } finally {
-      clearTimeout(timeout);
-    }
+    const timeout = setTimeout(() => controller.abort(), Math.min(ORIGIN_READ_TIMEOUT_MS, deadline - Date.now()));
+    const { ready, permanentFailure, serverDelay } = await probeBackendReadiness("/backend_proxy", controller.signal);
+    clearTimeout(timeout);
 
     // A hidden/unmounted tab can abort this attempt while another one starts.
     if (activeRequest !== controller || disposed) return;

@@ -1,5 +1,6 @@
 import { unstable_cache } from "next/cache";
 import { PHASE_PRODUCTION_BUILD } from "next/constants";
+import { ORIGIN_READ_TIMEOUT_MS } from "./backend-readiness";
 import { projectRoomPreviews } from "./room-preview";
 
 const configuredOrigin = process.env.BACKEND_INTERNAL_URL || process.env.NEXT_PUBLIC_BACKEND_URL;
@@ -10,11 +11,20 @@ export class RoomCatalogError extends Error {
   }
 }
 
+export class CatalogLoadingPage extends Error {}
+
+export function rejectCatalogLoadingPage(response: Response) {
+  if (response.ok && response.headers?.get("content-type")?.toLowerCase().includes("text/html")) {
+    throw new CatalogLoadingPage();
+  }
+}
+
 async function fetchRoomCatalog() {
   const response = await fetch(`${catalogOrigin}/api/room-types`, {
-    headers: { Accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(12_000),
+    headers: { Accept: "application/json" }, cache: "no-store", signal: AbortSignal.timeout(ORIGIN_READ_TIMEOUT_MS),
   });
   if (!response.ok) throw new RoomCatalogError(response.status, response.headers.get("Retry-After"));
+  rejectCatalogLoadingPage(response);
   const payload = await response.json();
   projectRoomPreviews(payload);
   return {
