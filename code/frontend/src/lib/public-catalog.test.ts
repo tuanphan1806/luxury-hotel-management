@@ -136,6 +136,29 @@ describe("public catalog cache", () => {
     expect(catalog.getCatalogConnectionState()).toBe("idle");
   });
 
+  it("allows the public GET to finish its wake-up without extending the browser deadline", async () => {
+    vi.useFakeTimers();
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchMock = vi.fn()
+        .mockImplementationOnce(async () => {
+          await new Promise(resolve => setTimeout(resolve, 142_000));
+          return new Response(null, { status: 503 });
+        })
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 6 }] }));
+      vi.stubGlobal("fetch", fetchMock);
+      const catalog = await import("./public-catalog");
+      const rooms = catalog.getPublicRoomTypes();
+      await vi.advanceTimersByTimeAsync(147_000);
+      expect(await rooms).toEqual([{ id: 6 }]);
+      expect(timeout.mock.calls[0][0]).toBeGreaterThan(180_000);
+      expect(timeout.mock.calls[1][0]).toBe(210_000 - 147_000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("recovers after a 140-second cold start without requiring a page reload", async () => {
     vi.useFakeTimers();
     const startedAt = Date.now();
