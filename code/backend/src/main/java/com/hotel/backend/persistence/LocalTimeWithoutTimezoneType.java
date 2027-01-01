@@ -1,6 +1,6 @@
 package com.hotel.backend.persistence;
 
-import org.hibernate.engine.spi.SharedSessionContractImplementor;
+import org.hibernate.type.descriptor.WrapperOptions;
 import org.hibernate.usertype.UserType;
 
 import java.io.Serializable;
@@ -48,8 +48,7 @@ public final class LocalTimeWithoutTimezoneType implements UserType<LocalTime> {
     public LocalTime nullSafeGet(
             ResultSet resultSet,
             int position,
-            SharedSessionContractImplementor session,
-            Object owner) throws SQLException {
+            WrapperOptions options) throws SQLException {
         return resultSet.getObject(position, LocalTime.class);
     }
 
@@ -58,7 +57,7 @@ public final class LocalTimeWithoutTimezoneType implements UserType<LocalTime> {
             PreparedStatement statement,
             LocalTime value,
             int index,
-            SharedSessionContractImplementor session) throws SQLException {
+            WrapperOptions options) throws SQLException {
         if (value == null) {
             statement.setNull(index, Types.TIME);
             return;
