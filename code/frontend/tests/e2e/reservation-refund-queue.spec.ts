@@ -53,6 +53,122 @@ async function openDashboard(
 }
 
 for (const role of ["ADMIN", "STAFF"] as const) {
+  test(role + " · Chứng từ có nhiều mã hoàn không thể bỏ qua hoặc ghép lại", async ({page}) => {
+    const codes = ["RF0123456789ABCDEF","RFFEDCBA9876543210"];
+    await openDashboard(page, route => route.fulfill({json:[]}), undefined,
+      route => route.fulfill({json:{total:1, pages:1, items:[
+        {eventId:"QA-MIXED", providerEventId:"103", transferType:"in", amount:35000,
+          status:"PROCESSED", awaitingEvidence:true, disputedRefundCodes:codes},
+      ]}}), role);
+    const item = page.getByRole("article").filter({hasText:"QA-MIXED"});
+    await expect(item.getByText(/Chứng từ mâu thuẫn/)).toBeVisible();
+    for(const code of codes) await expect(item.getByText(code,{exact:true})).toBeVisible();
+    await expect(item.getByRole("button")).toHaveCount(0);
+    expect(await item.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  });
+
+  test(role + " · SePay giữ cả phiếu đã mở xác nhận dự phòng khi chứng từ mâu thuẫn", async ({ page }) => {
+    const held = { ...linked, payoutReconciliationRequired: true, bankDebitReported: true, receiptDisputed: true,
+      awaitingBankConfirmation: true, fallbackOpened: true, fallbackReason: "Có biên lai", proofAssetId: 123 };
+    const queue = await openDashboard(page, route => route.fulfill({ json: [held] }), undefined, undefined, role);
+    await page.route("**/api/payments/refund/*/manual-details", route => route.fulfill({ json: {
+      ...held, expectedAmount: held.amount, reservationId: held.bookingId, bankName: "Ngân hàng QA"
+    } }));
+    await queue.getByRole("button", { name: "Mở QR & theo dõi", exact: true }).click();
+    const modal = page.getByTestId("manual-refund-modal");
+    await expect(modal.getByText(/Chứng từ SePay mâu thuẫn/)).toBeVisible();
+    await expect(modal.getByRole("button", { name: /Xác nhận thủ công|Quay lại QR/ })).toHaveCount(0);
+    await expect(modal.getByText(/Xử lý sự cố đối chiếu/)).toHaveCount(0);
+    await expect(modal.getByRole("img", { name: /QR/ })).toHaveCount(0);
+    await expect(modal.getByRole("button", { name: "Đóng", exact: true }).last()).toBeVisible();
+  });
+
+  test(role + " · SePay chặn bỏ qua báo nợ và quyết định trên bản cũ", async ({ page }) => {
+    let version = 2;
+    const requests: unknown[] = [];
+    await openDashboard(page, route => route.fulfill({ json: [] }), undefined,
+      route => route.fulfill({ json: { total: 2, pages: 1, items: [
+        { eventId: "QA-IN", eventVersion: version, providerEventId: "101", transferType: "in",
+          amount: 50000, awaitingEvidence: version === 2 },
+        { eventId: "QA-OUT", eventVersion: 0, providerEventId: "102", transferType: "out",
+          amount: 35000, awaitingEvidence: true },
+      ] } }), role);
+    await page.route("**/api/payments/sepay/events/QA-IN/ignore", route => {
+      requests.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { code: 5123, message: "Chứng từ đã thay đổi" } });
+    });
+    const outgoing = page.getByRole("article").filter({ hasText: "QA-OUT" });
+    await expect(outgoing.getByText(/Chờ chứng từ gốc/)).toBeVisible();
+    await expect(outgoing.getByRole("button")).toHaveCount(0);
+    await page.getByRole("button", { name: "Bỏ qua", exact: true }).click();
+    const dialog = page.getByTestId("sepay-action-modal");
+    await dialog.locator("textarea").fill("Đã kiểm tra chứng từ");
+    version = 3;
+    const submit = dialog.getByRole("button", { name: "Xác nhận", exact: true });
+    await submit.click();
+    await expect(dialog.getByText(/Chứng từ đã thay đổi/)).toBeVisible();
+    await expect(submit).toBeDisabled();
+    expect(requests).toEqual([{ eventVersion: 2, reason: "Đã kiểm tra chứng từ" }]);
+  });
+
+  test(role + " · SePay tách thông báo chưa xác minh trên phiếu hoàn cọc", async ({ page }) => {
+    const queue = await openDashboard(page, route => route.fulfill({ json: [linked] }), undefined, undefined, role);
+    const movement = { version: 1, attempt: "RF-QA-71 TK1", amount: linked.amount, eligible: true };
+    await page.route("**/api/payments/refund/*/manual-details", route => route.fulfill({ json: {
+      ...linked, expectedAmount: linked.amount, reservationId: booking.id, bankName: "Ngân hàng QA",
+      accountNumber: role === "STAFF" ? "QA1234" : undefined,
+      awaitingBankConfirmation: true, refundQrCodeUrl: "/qa/obsolete-qr", payoutReconciliationRequired: true,
+      debitReview: { snapshot: "s1", unclassified: true, wrongDestination: false,
+        reopenAllowed: false, pendingAmount: linked.amount, unallocated: linked.amount, history: [], credits: [],
+        debits: [{ ...movement, id: "complete", reference: "QA-REF-1" },
+          { ...movement, id: "partial", eligible: false, awaitingEvidence: true, supportingNotice: true }] },
+    } }));
+    await queue.getByRole("button", { name: "Mở QR & theo dõi", exact: true }).click();
+    const review = page.getByRole("region", { name: "Đối soát ngân hàng" });
+    await expect(review.getByText(/Thông báo chưa xác minh/)).toBeVisible();
+    await expect(review.getByText(/Thông báo chưa xác minh/)).toContainText("Chưa có mã tham chiếu");
+    await expect(review.getByText(/Chênh lệch ngân hàng/)).toContainText(/35[.,]000/);
+    await expect(review.getByText(/Ngân hàng đã báo tiền ra/)).toHaveCount(1);
+    await expect(page.locator("img[src*='obsolete-qr']")).toHaveCount(0);
+    if (role === "STAFF") await expect(page.getByText("•••• 1234", { exact: true })).toBeVisible();
+    const action = review.getByRole("button", { name: "Đối soát giao dịch", exact: true });
+    if (role === "ADMIN") {
+      await action.click();
+      await expect(review.getByRole("radio", { name: /Đã xác minh giao dịch/ })).toBeEnabled();
+      await expect(review.getByRole("combobox", { name: /Giao dịch đã xác định/ })).toHaveCount(0);
+    } else await expect(action).toHaveCount(0);
+    expect(await review.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  });
+
+  test(`${role} · SePay chờ chứng từ và giao dịch có thể ghép`, async ({ page }) => {
+    let corrected = false;
+    await openDashboard(page, route => route.fulfill({ json: [] }), undefined,
+      route => route.fulfill({ json: { total: 3, pages: 1, items: [
+        { eventId: "QA-IN", providerEventId: "101", transferType: "in", amount: 50000, awaitingEvidence: !corrected },
+        { eventId: "QA-OUT", providerEventId: "102", transferType: "out", amount: 35000,
+          awaitingEvidence: true, linkedCompletionPending: true },
+        { eventId: "QA-UNKNOWN", providerEventId: "103", amount: 35000, awaitingEvidence: true },
+      ] } }), role);
+    const queue = page.getByRole("region", { name: "Giao dịch ngân hàng cần đối soát" });
+    const incoming = queue.getByRole("article").filter({ hasText: "QA-IN" });
+    const outgoing = queue.getByRole("article").filter({ hasText: "QA-OUT" });
+    const unknown = queue.getByRole("article").filter({ hasText: "QA-UNKNOWN" });
+    await expect(unknown.getByText("Chưa xác định")).toBeVisible();
+    await expect(unknown.getByRole("button")).toHaveCount(0);
+    await expect(incoming.getByText(/Chờ chứng từ gốc/)).toBeVisible();
+    await expect(incoming.getByRole("button")).toHaveCount(1);
+    await expect(incoming.getByRole("button", { name: "Bỏ qua" })).toBeVisible();
+    await expect(outgoing.getByText(/Không thu hoặc chi lại/)).toBeVisible();
+    await expect(outgoing.getByRole("button")).toHaveCount(0);
+    corrected = true;
+    await page.getByRole("button", { name: refreshLabel }).click();
+    await expect(incoming.getByRole("button", { name: "Ghép giao dịch" })).toBeVisible();
+    await expect(incoming.getByRole("button", { name: "Tạo hoàn tiền" })).toBeVisible();
+    await expect(incoming.getByRole("button", { name: "Khôi phục có kiểm soát" })).toHaveCount(role === "ADMIN" ? 1 : 0);
+    await expect(outgoing.getByRole("button")).toHaveCount(0);
+    expect(await queue.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  });
+
   test(`${role} · ghép nút theo đơn, giữ đúng thao tác khi chờ hoàn hoặc quá giờ nhận`, async ({ page }, info) => {
     const admin = role === "ADMIN";
     await page.clock.setFixedTime(new Date("2026-12-18T13:30:00+07:00"));

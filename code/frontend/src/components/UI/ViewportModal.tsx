@@ -99,16 +99,28 @@ export default function ViewportModal({
     busyRef.current = busy;
   }, [busy, onClose]);
 
+  // Capture the opener before an early focus change inside the portal.
+  // Restore it in the passive cleanup, after the closing panel is gone.
+  const opener = useRef<HTMLElement | null>(null);
+  React.useLayoutEffect(() => {
+    if (open && mounted) {
+      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+  }, [open, mounted]);
+
   useEffect(() => {
     if (!open || !mounted) return;
 
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousFocus = opener.current;
     lockDocumentScroll();
 
     const frame = window.requestAnimationFrame(() => {
-      const preferred = panelRef.current?.querySelector<HTMLElement>("[data-modal-autofocus]");
-      const firstFocusable = panelRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-      (preferred || firstFocusable || panelRef.current)?.focus();
+      const panel = panelRef.current;
+      // An earlier keyboard or pointer selection inside the dialog takes priority.
+      if (!panel || panel !== activeModalPanel() || panel.contains(document.activeElement)) return;
+      const preferred = panel.querySelector<HTMLElement>("[data-modal-autofocus]:not(:disabled)");
+      const firstFocusable = panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (preferred || firstFocusable || panel).focus();
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ViewportModal from "@/components/UI/ViewportModal";
 import { useLanguage } from "@/components/i18n/LanguageProvider";
 import { apiClient, getApiErrorMessage, getApiErrorStatus } from "@/lib/api";
@@ -24,10 +24,11 @@ type Props = {
   busy: boolean;
   setBusy: (value: boolean) => void;
   close: () => void;
+  refresh: () => Promise<void>;
   saved: () => Promise<void>;
 };
 
-export default function CheckoutAdjustmentModal({ kind, code, bill, operator, busy, setBusy, close, saved }: Props) {
+export default function CheckoutAdjustmentModal({ kind, code, bill, operator, busy, setBusy, close, refresh, saved }: Props) {
   const { localize: t } = useLanguage();
   const discount = kind === "discount";
   // Keep the quote the operator reviewed even if the group statement refreshes behind this dialog.
@@ -41,16 +42,31 @@ export default function CheckoutAdjustmentModal({ kind, code, bill, operator, bu
   const [error, setError] = useState("");
   const [stale, setStale] = useState(false);
   const sending = useRef(false);
-  const preview = previewCheckoutAdjustment(kind, quote, input);
-  const validation = preview.error === "limit"
+  // A single-room checkout has no group folio listener. Re-read the statement on
+  // return to the desk, while retaining the quote and unsaved input in this dialog.
+  useEffect(() => {
+    const update = () => {
+      if (!busy && !sending.current && !document.hidden && actor === operator) void refresh();
+    };
+    window.addEventListener("focus", update);
+    return () => window.removeEventListener("focus", update);
+  }, [actor, busy, operator, refresh]);
+
+  // Preview the current balance without changing the revision or amount the operator reviewed.
+  const preview = previewCheckoutAdjustment(kind, discount ? quote : bill, input);
+  const validation = preview.error === "overflow"
+    ? t("Tổng sau điều chỉnh không được vượt 9.999.999.999 ₫.", "Adjusted total cannot exceed 9,999,999,999 VND.")
+    : preview.error === "limit"
     ? discount
       ? t(`Chỉ được giảm tối đa ${formatVND(maximum)}.`, `The maximum discount is ${formatVND(maximum)}.`)
       : t("Hãy giảm mức giảm giá trước khi bớt phụ phí.", "Reduce the discount before lowering the fee.")
     : preview.error && input ? t("Nhập số tiền nguyên, không âm.", "Enter a non-negative whole VND amount.") : "";
   const changed = operator !== actor || bill.reservationId !== quote.reservationId
-    || (discount && (bill.reservationVersion !== quote.reservationVersion
-      || bill.paymentRevision !== quote.paymentRevision || bill.totalAmount !== quote.totalAmount));
-  const unavailable = stale || changed || (discount && (!actor || !quote.paymentRevision || quote.reservationVersion == null));
+    || bill.reservationVersion !== quote.reservationVersion || bill.paymentRevision !== quote.paymentRevision
+    || bill.totalAmount !== quote.totalAmount || bill.paidAmount !== quote.paidAmount
+    || (bill.privateSurplus ?? 0) !== (quote.privateSurplus ?? 0)
+    || (bill.checkoutAdditionalFee ?? 0) !== (quote.checkoutAdditionalFee ?? 0);
+  const unavailable = stale || changed || !actor || !quote.paymentRevision || quote.reservationVersion == null;
   const message = unavailable
     ? t("Thông tin đối soát đã thay đổi. Hãy đóng cửa sổ và đối soát lại.", "The statement changed. Close this dialog and refresh the balance.")
     : validation || error;
@@ -65,7 +81,10 @@ export default function CheckoutAdjustmentModal({ kind, code, bill, operator, bu
     const payload = discount ? {
       discountAmount: preview.amount, expectedTotalAmount: quote.totalAmount,
       reservationVersion: quote.reservationVersion, paymentRevision: quote.paymentRevision, reasonCode, reason,
-    } : { additionalFee: preview.amount, reasonCode, reason };
+    } : {
+      additionalFee: preview.amount, expectedAdditionalFee: previous, expectedTotalAmount: quote.totalAmount,
+      reservationVersion: quote.reservationVersion, paymentRevision: quote.paymentRevision, reasonCode, reason,
+    };
     sending.current = true;
     setBusy(true);
     setError("");
@@ -80,7 +99,10 @@ export default function CheckoutAdjustmentModal({ kind, code, bill, operator, bu
       clearIdempotencyKey(scope);
       await saved();
     } catch (cause) {
-      if (discount && getApiErrorStatus(cause) === 409) setStale(true);
+      if (getApiErrorStatus(cause) === 409) {
+        setStale(true);
+        await refresh();
+      }
       setError(getApiErrorMessage(cause, t("Không thể lưu điều chỉnh. Hãy kiểm tra lại đơn.", "Could not save. Review the reservation.")));
     } finally {
       sending.current = false;
@@ -99,14 +121,19 @@ export default function CheckoutAdjustmentModal({ kind, code, bill, operator, bu
           <h2 id="adjustment-title" className="mt-1 text-xl font-bold text-[#0F2A43]">
             {discount ? t("Giảm giá cho đơn", "Reservation discount") : t("Thêm hoặc điều chỉnh phụ phí", "Add or adjust additional fee")}
           </h2>
-          <p className="mt-1 text-sm text-[#596873]">{t("Đơn", "Reservation")} {code} · {t("Tổng hiện tại", "Current total")} {formatVND(quote.totalAmount)}</p>
+          <p className="mt-1 text-sm text-[#596873]">{t("Đơn", "Reservation")} {code} · {t("Tổng hiện tại", "Current total")} {formatVND(bill.totalAmount)}</p>
+          {!discount && changed && (
+            <p className="mt-1 text-sm text-amber-900">
+              {t("Phụ phí lúc mở", "Fee when opened")} {formatVND(previous)} · {t("Hiện tại", "Current fee")} {formatVND(bill.checkoutAdditionalFee ?? 0)}
+            </p>
+          )}
         </header>
         <div className="lux-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5 text-sm font-semibold text-[#0F2A43]">
           <div>
             <label htmlFor="adjustment-amount">{discount ? t("Số tiền giảm", "Discount amount") : t("Tổng phụ phí áp dụng", "Total additional fee")} (VND)</label>
             <div className="relative mt-2">
               <span aria-hidden className={`pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-xl font-bold ${discount ? "text-emerald-700" : "text-orange-700"}`}>{discount ? "−" : "+"}</span>
-              <input id="adjustment-amount" autoFocus inputMode="numeric" autoComplete="off" placeholder="0" value={input}
+              <input id="adjustment-amount" data-modal-autofocus inputMode="numeric" autoComplete="off" placeholder="0" value={input}
                 onFocus={event => event.target.select()} disabled={busy} aria-invalid={!!validation}
                 onChange={event => { setInput(event.target.value); setError(""); }}
                 aria-describedby={message ? "adjustment-help adjustment-error" : "adjustment-help"}
@@ -150,11 +177,11 @@ export default function CheckoutAdjustmentModal({ kind, code, bill, operator, bu
           <div aria-live="polite" className="grid grid-cols-2 gap-3 rounded-xl bg-[#F1F0EA] p-4 font-bold tabular-nums">
             <div>
               <p className="mb-1 text-xs font-normal text-[#596873]">{discount ? t("Tổng sau giảm giá", "Discounted total") : t("Tổng sau phụ phí", "Total after fee")}</p>
-              {formatVND(preview.total)}
+              {preview.error ? "—" : formatVND(preview.total)}
             </div>
             <div className="text-right">
               <p className="mb-1 text-xs font-normal text-[#596873]">{t("Kết quả dự kiến", "Expected balance")}</p>
-              {quote.refundPending ? t("Chờ xử lý khoản hoàn", "Pending refund review")
+              {bill.refundPending ? t("Chờ xử lý khoản hoàn", "Pending refund review")
                 : preview.error ? "—"
                 : !preview.due && !preview.surplus ? t("Đã cân bằng", "Balanced")
                 : <>

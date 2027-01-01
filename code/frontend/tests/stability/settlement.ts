@@ -1,3 +1,4 @@
+import { feeQuote } from "../qa/fee-quote";
 import { randomUUID } from 'node:crypto';
 import { expect, type APIRequestContext, type Page } from '@playwright/test';
 import { requireIsolation } from '../qa/require-isolation';
@@ -67,7 +68,7 @@ export async function stay(request: APIRequestContext, roomCount = 1) {
   const path = '/api/reservations/' + booking.id;
   const checkout = '/api/reservations/check-out/' + booking.id;
   const balance = () => admin.read<Balance>(path + '/checkout-reconciliation');
-  const fee = async (additionalFee: number) => qaData(await admin.patch(checkout + '/additional-fee', {
+  const fee = async (additionalFee: number) => qaData(await admin.patch(checkout + '/additional-fee', { ...await feeQuote(admin.read, checkout),
     additionalFee, reasonCode: 'QA_EXTRA_FEE', reason: 'Điều chỉnh phụ phí kiểm thử',
   }));
   const tender = (b: Balance) => ({ bookingId: booking.id, purpose: 'FINAL_PAYMENT',

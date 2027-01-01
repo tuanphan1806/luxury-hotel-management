@@ -1,8 +1,12 @@
+import { feeQuote } from "../qa/fee-quote";
 import { randomUUID } from 'node:crypto';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { qaData, walkInBody, type QaStay } from '../qa/room-folio-stay';
 import { settleThroughSignedWebhook } from '../qa/sepay-fixture';
 import { cashier, desk, openDesk, type Balance, type Invoice, type Payment, type Refund } from './settlement';
+import { isolateQrImage } from '../qa/qr-image';
+
+test.beforeEach(async ({ page }) => isolateQrImage(page));
 
 type Quote = Balance & { reservationVersion: number; deltaAmount: number; status: string };
 type Qr = Payment & { transferContent: string; transactionReference: string; qrCodeUrl: string };
@@ -29,7 +33,7 @@ async function checkIn(request: APIRequestContext, price = 900000, session?: Awa
         balance: due, version: b.reservationVersion, operator: 'ADMIN:1', ...(method === cash ? { shiftId: 0 } : {}) },
     };
   };
-  const fee = (additionalFee: number) => admin.patch(checkout + '/additional-fee', {
+  const fee = async (additionalFee: number) => admin.patch(checkout + '/additional-fee', { ...await feeQuote(admin.read, checkout),
     additionalFee, reasonCode: 'QA_EXTRA_FEE', reason: 'Phụ phí kiểm thử',
   }).then(qaData);
   const url = '/dashboard/reservations?reservationCode=' + reservation.reservationCode;
@@ -292,14 +296,14 @@ async function confirm(page: Page, method: string, n: number) {
   const receipt = await response.json() as Qr;
   expect(receipt).toMatchObject({ amount: n, expectedAmount: n, status: method === qr ? 'PENDING' : 'SUCCESS' });
   if (method === qr) {
-    await page.waitForURL(/payment-result/);
+    await page.waitForURL(/#desk-qr=/);
     const image = page.getByRole('img', { name: /Mã QR thanh toán/ });
     await expect(image).toBeAttached();
     const src = new URL((await image.getAttribute('src'))!);
     expect(src.searchParams.get('amount')).toBe(String(n));
     expect(src.searchParams.get('des')).toBe(receipt.transferContent || receipt.transactionReference);
     expect(src.href).toBe(receipt.qrCodeUrl);
-    await expect(page.getByText(vnd(n), { exact: true }).first()).toBeVisible();
+    await expect(page.getByText(vnd(n), { exact: true }).filter({ visible: true }).first()).toBeVisible();
   } else {
     expect(receipt.acceptedAmount).toBe(n);
     await expect(page.getByText('Đã ghi nhận thanh toán tiền mặt')).toBeVisible();
@@ -365,7 +369,7 @@ for (const method of [cash, qr]) {
       if (method === qr) {
         await activeStay(s, 0, 900000);
         await settleThroughSignedWebhook(request, receipt, 4900 + index);
-        await page.waitForURL(/dashboard\/reservations/);
+        await page.waitForURL(url => url.pathname.endsWith('/dashboard/reservations') && !url.hash.includes('desk-qr='));
       }
       await activeStay(s, n, 900000 - n);
       expect(await s.read('/api/payments/result/' + receipt.transactionId)).toMatchObject({
@@ -412,9 +416,10 @@ test('@counter mixed tenders settle only on explicit checkout', async ({ request
   const code = await confirm(page, qr, 150000);
   await activeStay(s, 400000, 400000);
   await page.reload();
-  await expect(page.getByRole('img', { name: /Mã QR thanh toán/ })).toBeAttached();
+  await expect(page.getByRole('img', { name: /Mã QR thanh toán/ }))
+    .toHaveAttribute('src', code.qrCodeUrl, { timeout: 20000 });
   await settleThroughSignedWebhook(request, code, 5000);
-  await page.waitForURL(/dashboard\/reservations/);
+  await page.waitForURL(url => url.pathname.endsWith('/dashboard/reservations') && !url.hash.includes('desk-qr='));
   await check(550000, 250000);
   await deskButton(page, cashName).click();
   await deskButton(page, '100%').click();
@@ -542,12 +547,12 @@ test('@recovery a lost partial QR response reopens the same amount and transacti
   await expect(input).toHaveValue('427531');
   await expect(input).not.toBeEditable();
   await deskButton(page, 'Mở lại QR ' + vnd(427531)).click();
-  await page.waitForURL(/payment-result/);
-  expect(new URL(page.url()).searchParams.get('transactionId')).toBe(issued);
+  await page.waitForURL(/#desk-qr=/);
+  expect(new URLSearchParams(new URL(page.url()).hash.slice(1)).get('desk-qr')).toBe(issued);
   const code = await s.read<Qr>('/api/payments/result/' + issued);
   expect(code.expectedAmount).toBe(427531);
   await settleThroughSignedWebhook(request, code, 5200);
-  await page.waitForURL(/dashboard\/reservations/);
+  await page.waitForURL(url => url.pathname.endsWith('/dashboard/reservations') && !url.hash.includes('desk-qr='));
   await activeStay(s, 427531, 472469);
 });
 
@@ -560,7 +565,12 @@ for (const received of [999999, 1000001]) {
     await page.getByLabel('Số tiền muốn thu').fill('1000000');
     const issued = await confirm(page, qr, 1000000);
     await settleThroughSignedWebhook(request, issued, 5300 + received, received);
-    await page.waitForURL(/dashboard\/reservations/);
+    await expect.poll(async () => (await s.read<{ receivedAmount: number }>(
+      '/api/payments/result/' + issued.transactionId)).receivedAmount).toBe(received);
+    if (new URL(page.url()).hash.includes('desk-qr=')) {
+      await page.getByRole('button', { name: 'Quay lại Thanh toán', exact: true }).click();
+    }
+    await page.waitForURL(url => url.pathname.endsWith('/dashboard/reservations') && !url.hash.includes('desk-qr='));
     await reopen(page, s);
     const card = page.getByTestId('checkout-modal');
     await expect(card).toContainText('Chờ đối soát');
@@ -605,7 +615,7 @@ test('D01 mixed tenders after deposit include breakfast once and only close on r
   const balance = () => admin.read<Quote>(path + '/checkout-reconciliation');
   const fee = 800000 + paid - (await balance()).requiredAmount;
   expect(fee).toBeGreaterThan(0);
-  await qaData(await admin.patch(checkout + '/additional-fee', {
+  await qaData(await admin.patch(checkout + '/additional-fee', { ...await feeQuote(admin.read, checkout),
     additionalFee: fee, reasonCode: 'QA_EXTRA_FEE', reason: 'Chi phí kiểm thử tiền cọc',
   }));
   const op = await cashier(request, admin);
@@ -627,9 +637,10 @@ test('D01 mixed tenders after deposit include breakfast once and only close on r
   const order = await confirm(page, qr, 150000);
   expect(await balance()).toMatchObject({ acceptedAmount: paid + 400000, outstandingAmount: 400000 });
   await page.reload();
-  await expect(page.getByRole('img', { name: /Mã QR thanh toán/ })).toBeAttached();
+  await expect(page.getByRole('img', { name: /Mã QR thanh toán/ }))
+    .toHaveAttribute('src', order.qrCodeUrl, { timeout: 20000 });
   await settleThroughSignedWebhook(request, order, 6421);
-  await page.waitForURL(/dashboard\/reservations/);
+  await page.waitForURL(url => url.pathname.endsWith('/dashboard/reservations') && !url.hash.includes('desk-qr='));
   await check(550000, 250000);
   await deskButton(page, cashName).click();
   await deskButton(page, '100%').click();
@@ -952,7 +963,7 @@ for (const interrupted of [false, true]) {
     const close = await openCounter(page, request, s);
     const amount = 427531;
     const modal = page.getByTestId('checkout-modal');
-    const row = page.locator('tr:visible').filter({ hasText: s.reservation.reservationCode });
+    const row = page.locator('article:visible').filter({ hasText: s.reservation.reservationCode });
     const filter = page.locator('#reservation-payment');
     await deskButton(page, cashName).click();
     await deskButton(page, '50%').click();
@@ -972,7 +983,7 @@ for (const interrupted of [false, true]) {
     await page.keyboard.press('Escape');
     await expect(modal).toHaveCount(0);
     await page.screenshot({ path: info.outputPath('cash-list.png') });
-    await expect.soft(row.locator('p').filter({ hasText: 'Đã trả:' })).toContainText(vnd(amount));
+    await expect.soft(row.locator('dt').filter({ hasText: /^Đã thanh toán$/ }).locator('+ dd')).toContainText(vnd(amount));
     await filter.selectOption('PARTIAL');
     await expect.soft(row).toHaveCount(1);
     await filter.selectOption('UNPAID');

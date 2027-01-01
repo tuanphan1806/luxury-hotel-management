@@ -760,10 +760,15 @@ export default function BusinessStatisticsPage() {
 
               {report.unmatchedTransferCount > 0 && (
                 <aside className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
-                  <strong>{report.unmatchedTransferCount} chuyển khoản chưa ghép đơn</strong>
+                  <strong>{report.unmatchedTransferCount} {localize("khoản chuyển đến chưa ghép đơn", "unmatched incoming transfers")}</strong>
                   {" · "}
-                  {vnd(report.unmatchedTransferAmount, localeTag)} chưa được cộng vào tổng thu.
-                  ADMIN cần xử lý tại danh sách giao dịch SePay.
+                  {vnd(report.unmatchedTransferAmount, localeTag)} {localize("không tính vào tổng thu. Tiền đã hoàn được tính vào tổng hoàn.", "excluded from payments. Completed refunds are included in total refunds.")}
+                  {!!report.unmatchedTransferReviewCount && <p className="mt-1 font-semibold">
+                    {report.unmatchedTransferReviewCount} {localize("giao dịch cần kiểm tra trong danh sách SePay.", "transactions need review in the SePay queue.")}
+                  </p>}
+                  {!!report.pendingUnmatchedRefundCount && <p className="mt-1">
+                    {report.pendingUnmatchedRefundCount} {localize("khoản đang chờ hoàn. Kiểm tra danh sách hoàn tiền.", "refunds pending. Check the refund queue.")}
+                  </p>}
                 </aside>
               )}
 

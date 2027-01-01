@@ -1,6 +1,7 @@
 export interface Movement {
   id: string; version: number; amount: number; reference?: string; occurred?: string;
   received?: string; attempt?: string; eligible: boolean; legacy?: boolean; wrongDestination?: boolean;
+  awaitingEvidence?: boolean; supportingNotice?: boolean;
 }
 const checks = {
   PENDING: null,

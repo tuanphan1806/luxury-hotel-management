@@ -20,6 +20,7 @@ test('R32-002 cash requires reviewed total, operator and drawer before creating 
   const atPrice = (amount: number) => [{roomTypeId:room.roomTypeId, newUnitPrice:amount,
     reasonCode:'CONTRACTED_RATE',note:'Giá thỏa thuận'}];
   const body = {...walkInBody([room], 'QA Reviewed'), paymentOption:'CASH', priceOverrides:atPrice(300000)};
+  Object.assign(body.rooms[0].guests[0], { cashPayer: true });
   const response = await a.post(path + '/quote', body);
   expect(response.status()).toBe(200);
   const {total, operatorId, shiftId} = (await response.json()).data;

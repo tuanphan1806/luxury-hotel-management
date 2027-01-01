@@ -1,6 +1,64 @@
+import { feeQuote } from "../qa/fee-quote";
 import { expect, test } from '@playwright/test';
 import { qaData } from '../qa/room-folio-stay';
-import { desk, excess, openDesk, type Balance, type Invoice } from './settlement';
+import { desk, excess, openDesk, stay, type Balance, type Invoice } from './settlement';
+
+// Exercise the interval between mounting the panel and its first animation frame.
+for (const width of [1366, 390]) {
+  test(`an early choice of fee note keeps keyboard focus at ${width}`, async ({ page, request }) => {
+    const booking = await stay(request);
+    await page.setViewportSize({ width, height: 850 });
+    await openDesk(page, booking.url);
+    await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const note = document.querySelector<HTMLTextAreaElement>('[data-testid="refund-fee-modal"] textarea');
+        if (!note) return;
+        observer.disconnect();
+        note.focus();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    const opener = page.getByTestId('checkout-modal').getByRole('button', { name: 'Thêm phụ phí', exact: true });
+    await opener.click();
+    const dialog = page.getByTestId('refund-fee-modal');
+    await expect(dialog).toBeVisible();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(dialog.locator('textarea')).toBeFocused();
+    await page.keyboard.type('QA');
+    await expect(dialog.locator('textarea')).toHaveValue('QA');
+    await expect(dialog.locator('#adjustment-amount')).toHaveValue('0');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(opener).toBeFocused();
+    await opener.click();
+    await expect(dialog.locator('#adjustment-amount')).toBeFocused();
+  });
+}
+
+for (const width of [1366, 390]) {
+  test('a refreshed fee cannot be overwritten by the other cashier at ' + width, async ({ page, request }) => {
+    const booking = await stay(request);
+    await page.setViewportSize({ width, height: 850 });
+    await openDesk(page, booking.url);
+    await page.getByRole('button', { name: 'Đối soát & trả phòng', exact: true }).click();
+    await page.getByTestId('checkout-modal').getByRole('button', { name: 'Thêm phụ phí', exact: true }).click();
+    const dialog = page.getByTestId('refund-fee-modal');
+    const input = dialog.locator('[aria-describedby~="adjustment-help"]');
+    await input.fill('30000');
+    await dialog.locator('textarea').fill('QA');
+    const save = dialog.getByRole('button', { name: 'Lưu và đối soát lại' });
+    await expect(save).toBeEnabled();
+    await booking.fee(50000);
+    const committed = await booking.balance();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(save).toBeDisabled();
+    await expect(dialog.getByRole('alert')).toContainText('đã thay đổi');
+    await expect(dialog).toContainText('50.000');
+    await expect(input).toHaveValue('30000');
+    expect((await booking.balance()).outstandingAmount).toBe(committed.outstandingAmount);
+  });
+}
 
 test('U01 admin review uses the saved refund amounts and leaves the obligation untouched', async ({page, request}, info) => {
   const s = await excess(request);
@@ -29,7 +87,7 @@ test('U01 admin review uses the saved refund amounts and leaves the obligation u
     reservedRefundAmount:100000, refundPending:true, acceptedAmount:before.acceptedAmount,
   });
   await qaData(await admin.patch('/api/payments/refund/' + s.refund.refundId + '/cancel', {reason:'QA restore charge'}));
-  await qaData(await admin.patch(s.checkout + '/additional-fee', {
+  await qaData(await admin.patch(s.checkout + '/additional-fee', { ...await feeQuote(admin.read, s.checkout),
     additionalFee:100000, reasonCode:'QA_EXTRA_FEE', reason:'Khôi phục phụ phí kiểm thử',
   }));
   await qaData(await admin.patch(s.checkout, {}));

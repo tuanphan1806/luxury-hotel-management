@@ -29,6 +29,7 @@ export function previewCheckoutAdjustment(kind: CheckoutAdjustment, bill: Checko
   const total = kind === "discount"
     ? bill.totalAmount + currentDiscount - amount
     : bill.totalAmount - (bill.checkoutAdditionalFee ?? 0) + amount;
+  if (total > 9_999_999_999) return { error: "overflow" } as const;
   if (total < 0 || (kind === "discount" ? amount > maximum : total < bill.totalAmount + currentDiscount - maximum)) {
     return { error: "limit" } as const;
   }

@@ -46,6 +46,7 @@ interface RoomType {
 }
 
 interface RoomItem {
+  capacityWarning?: string;
   version?: number;
   sellable?: boolean;
   decommissionedAt?: string | null;
@@ -1812,7 +1813,8 @@ export default function RoomsManagement() {
             const updatedRoom = response.data as RoomItem;
             setRooms((current) => current.map((room) => room.id === updatedRoom.id ? { ...room, ...updatedRoom } : room));
             setMaintenanceFormOpen(false);
-            showToast(`Đã bắt đầu bảo trì phòng #${maintenanceTargetRoom.roomName}.`, "success");
+            if (updatedRoom.capacityWarning) showToast(updatedRoom.capacityWarning, "info");
+            else showToast(`Đã bắt đầu bảo trì phòng #${maintenanceTargetRoom.roomName}.`, "success");
           } catch (error: unknown) {
             showToast(getApiErrorMessage(error, "Không thể bắt đầu bảo trì phòng."), "error");
           }

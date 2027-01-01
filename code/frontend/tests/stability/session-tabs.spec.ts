@@ -1,5 +1,18 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { openDesk, stay } from './settlement';
+import { isolateQrImage } from '../qa/qr-image';
+
+test.beforeEach(async ({ page }) => isolateQrImage(page));
+
+// The current desk keeps the QR on the reservation screen. Simulate an older client
+// opening the result in a new document only in the full-page recovery tests.
+async function deskQr(page: Page, fullPage = false) {
+  await page.waitForURL(/#desk-qr=/);
+  const id = new URLSearchParams(new URL(page.url()).hash.slice(1)).get('desk-qr');
+  if (!id) throw new Error('Missing payment ID in the desk QR link');
+  if (fullPage) await page.goto('/booking/payment-result?transactionId=' + encodeURIComponent(id));
+  return id;
+}
 
 test('S07 a full-page QR navigation does not rotate the desk cookie before leaving', async ({page, request}) => {
   const s = await stay(request);
@@ -9,8 +22,7 @@ test('S07 a full-page QR navigation does not rotate the desk cookie before leavi
   await click('Đối soát & trả phòng');
   await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
   await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
-  await page.waitForURL(/payment-result/);
-  const id = new URL(page.url()).searchParams.get('transactionId');
+  const id = await deskQr(page, true);
   expect(id).toBeTruthy();
 
   // A desk with an old bundle navigates to the result as a new document.
@@ -31,8 +43,7 @@ test('S07 a full-page QR navigation does not rotate the desk cookie before leavi
   await click('Đối soát & trả phòng');
   await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
   await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
-  await page.waitForURL(/payment-result/);
-  const fresh = new URL(page.url()).searchParams.get('transactionId');
+  const fresh = await deskQr(page, true);
   expect(fresh).toBeTruthy();
   expect(fresh).not.toBe(id);
   expect(await s.read('/api/payments/result/' + fresh)).toMatchObject({
@@ -87,7 +98,7 @@ test('a QR opened by a cashier cannot keep the old desk after another tab signs 
   await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
   await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
   await issued;
-  await page.waitForURL(/payment-result/);
+  await deskQr(page);
   const second=await context.newPage();
   await openDesk(second,'/dashboard/rooms',{username:'staff2',password:'123456'});
   await expect(second.locator('#dashboard-main-content')).toBeVisible();
@@ -101,8 +112,7 @@ test('S07 a cold QR retires even if another cashier signs in during the mobile a
   await page.getByRole('button', {name:'Đối soát & trả phòng',exact:true}).click();
   await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
   await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
-  await page.waitForURL(/payment-result/);
-  const id = new URL(page.url()).searchParams.get('transactionId');
+  const id = await deskQr(page, true);
   expect(id).toBeTruthy();
   await page.setViewportSize({width:390,height:844});
   await page.reload();
@@ -162,8 +172,7 @@ test('lost connection before QR submission has no side effects and a retry settl
   await page.unroute(endpoint);
   await page.getByRole('button', { name: 'Thanh toán QR', exact: true }).click();
   await page.getByRole('button', { name: /^Tạo QR [\d.]+\s*₫$/ }).click();
-  await page.waitForURL(/payment-result/);
-  const id=new URL(page.url()).searchParams.get('transactionId');
+  const id = await deskQr(page);
   expect(id).toBeTruthy();
   expect((await s.post('/api/payments/result/'+id+'/abandon',{})).status()).toBe(204);
   const paid=await s.cash();

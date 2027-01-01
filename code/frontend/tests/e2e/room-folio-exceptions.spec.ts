@@ -1,3 +1,4 @@
+import { feeQuote } from "../qa/fee-quote";
 import { createShiftStaff, openStaffShift } from "../qa/staff-shift";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -133,35 +134,69 @@ test("first legacy folio uses the same tax-inclusive balance for quoting and col
   await d.cleanRooms();
 });
 
-for (const separate of [false, true]) test("refunded folio keeps its net allocation after a new shared fee, separate=" + separate, async ({request}) => {
-  const d = await folioStay(request, "QA đối trừ sau hoàn", 1, 3);
+test("cannot reduce the shared fee below allocated funds", async ({request}) => {
+  const d = await folioStay(request, "QA bảo toàn phiếu đã tách", 1, 3);
   legacyTerms(d.stay.id, 1, 100000, 0, 250000, 100000);
-  const a = [d.ids[0]], b = [d.ids[1]];
-  const quoteA = await d.quote(a);
-  await qaData(await d.api.post(d.folios + "/payments", d.tender(a, quoteA, "CASH")));
-  await qaData(await d.api.post(d.folios, {slotIds:a,command:await d.reviewed(a,quoteA)}));
+  const first = [d.ids[0]];
+  const quote = await d.quote(first);
+  expect(quote.cashDue).toBe(100000);
+  await qaData(await d.api.post(d.folios + "/payments", d.tender(first, quote, "CASH")));
+  await qaData(await d.api.post(d.folios, {slotIds: first, command: await d.reviewed(first, quote)}));
   const checkout = "/api/reservations/check-out/" + d.stay.id;
-  const setFee = (fee: number) => d.api.patch(checkout + "/additional-fee", {additionalFee:fee, reasonCode:"QA_ADJUSTMENT", reason:"Điều chỉnh phụ phí chung trên QA"}).then(qaData);
+  const before = await feeQuote(d.api.read, checkout);
+  expect(before).toMatchObject({expectedTotalAmount: 150000, expectedAdditionalFee: 100000});
+  const denied = await d.api.patch(checkout + "/additional-fee", {...before, additionalFee: 0,
+    reasonCode: "QA_ADJUSTMENT", reason: "Kiểm tra giới hạn phiếu đã tách"});
+  expect(denied.status()).toBe(400);
+  expect(await feeQuote(d.api.read, checkout)).toEqual(before);
+  expect((await d.api.read<{bookingId: number}[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id)).toEqual([]);
+  const bill = await d.closeAndClean();
+  expect(bill.totalAmount).toBe(150000);
+  expect(bill.completedRefundAmount).toBe(0);
+});
+
+for (const separate of [false, true]) test("refunded folio keeps its net allocation after a new shared fee, separate=" + separate, async ({request}) => {
+  const d = await folioStay(request, "QA đối trừ sau hoàn", 1, 3, 50000);
+  legacyTerms(d.stay.id, 1, 100000, 0, 200000, 100000);
+  const a = [d.ids[0]], b = [d.ids[1]];
+  const selection = {services: [], additionalFee: 0, expectedRooms: d.expectedRooms, useCredit: 0};
+  const quoteA = await qaData<Quote>(await d.api.post(d.folios + "/quote", {slotIds: a, selection, billingMode: "SEPARATE"}));
+  expect(quoteA.cashDue).toBe(100000);
+  await qaData(await d.api.post(d.folios + "/payments", {slotIds: a, tender: {...d.tender(a, quoteA, "CASH").tender, selection}}));
+  await qaData(await d.api.post(d.folios, {slotIds: a, command: {...await d.reviewed(a, quoteA, selection), selection}}));
+  const checkout = "/api/reservations/check-out/" + d.stay.id;
+  const setFee = async (fee: number) => d.api.patch(checkout + "/additional-fee", { ...await feeQuote(d.api.read, checkout),additionalFee:fee, reasonCode:"QA_ADJUSTMENT", reason:"Điều chỉnh phụ phí chung trên QA"}).then(qaData);
+  const balance = () => d.api.read(d.path + "/checkout-reconciliation");
+  await expect(balance()).resolves.toMatchObject({requiredAmount: 200000, outstandingAmount: 50000});
   await setFee(0);
+  await expect(balance()).resolves.toMatchObject({requiredAmount: 100000, outstandingAmount: 0});
   await qaData(await d.api.patch(checkout + "/refund", {refundChannel:"CASH_AT_COUNTER"}));
   const refunds = await d.api.read<{bookingId: number; refundId: string; refundVersion: number; amount: number}[]>("/api/payments/refunds/pending");
   const refund = refunds.find(r => r.bookingId === d.stay.id)!;
   expect(refund.amount).toBe(50000);
+  expect((await d.api.patch(checkout, {})).ok()).toBe(false);
+  await expect(balance()).resolves.toMatchObject({refundPending: true, reservedRefundAmount: 50000});
   await payClaim(request,d,50000,refund.refundId);
+  await expect(balance()).resolves.toMatchObject({requiredAmount: 100000, outstandingAmount: 0, refundPending: false});
   if (!separate) await qaData(await d.api.post(d.folios, {slotIds:b,command:{...d.command(await qaData<Quote>(await d.api.post(d.folios+"/quote", {slotIds:b, billingMode:"GROUP",selection:{services:[],additionalFee:0,expectedRooms:d.expectedRooms}}))), expectedTotal:100000,billingMode:"GROUP"}}));
   await setFee(100000);
+  await expect(balance()).resolves.toMatchObject({requiredAmount: 200000, outstandingAmount: 100000});
   if (separate) {
     const quoteB = await d.quote(b);
-    expect(quoteB.cashDue).toBe(100000);
+    // Half of A's tender was refunded. The group's original cash advance remains available.
+    expect(quoteB).toMatchObject({total: 100000, cashDue: 50000, availableCredit: 50000});
     await qaData(await d.api.post(d.folios + "/payments", d.tender(b, quoteB, "CASH")));
     await qaData(await d.api.post(d.folios, {slotIds:b,command:await d.reviewed(b,quoteB)}));
   }
+  await expect(balance()).resolves.toMatchObject({outstandingAmount: separate ? 50000 : 100000});
   await d.closeAndClean();
   const bill = await d.api.read<Invoice & {netSeparatelySettledAmount:number}>(d.path + "/invoice");
-  expect(bill.totalAmount).toBe(150000);
+  expect(bill.totalAmount).toBe(200000);
   expect(bill.completedRefundAmount).toBe(50000);
   expect(bill.separatelySettledAmount).toBe(separate ? 200000 : 100000);
   expect(bill.netSeparatelySettledAmount).toBe(separate ? 150000 : 50000);
+  expect(bill.grossPaidAmount).toBe(250000);
+  expect(bill.netPaidAmount).toBe(200000);
 });
 
 test("the last-room preview separates folio payment from group debt at all desk widths", async ({request, page}, info) => {
@@ -196,7 +231,7 @@ test("a new shared fee invalidates a last-room quote without assigning the note 
   const paid = await d.quote(d.ids);
   expect(paid.cashDue).toBe(0);
   await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
-    {additionalFee: 100000, reasonCode: "CLEANING", reason: "Phụ phí ghi chú phòng 101"}));
+    { ...await feeQuote(d.api.read, "/api/reservations/check-out/" + d.stay.id),additionalFee: 100000, reasonCode: "CLEANING", reason: "Phụ phí ghi chú phòng 101"}));
   expect((await d.api.post(d.folios, {slotIds: d.ids, command: d.command(paid)})).status()).toBe(409);
   expect((await d.options()).occupied).toHaveLength(2);
   expect((await d.options()).collection).toBeNull();
@@ -266,7 +301,7 @@ test("concurrent cash requests post once; closing a paid draft transfers its exa
   expect((await d.api.post(release, {expectedReceived: 0})).status()).toBe(400);
   await qaData(await d.api.post(release, {expectedReceived: q.total}));
   expect((await d.options()).collection).toBeNull();
-  await qaData(await d.api.patch(commonCheckout + "/additional-fee", {additionalFee: 10000, reasonCode: "CLEANING", reason: "Phụ phí được ghi sau khi đóng phiếu thử"}));
+  await qaData(await d.api.patch(commonCheckout + "/additional-fee", { ...await feeQuote(d.api.read, commonCheckout),additionalFee: 10000, reasonCode: "CLEANING", reason: "Phụ phí được ghi sau khi đóng phiếu thử"}));
   const invoice = await d.closeAndClean();
   expect(invoice.separatelySettledAmount).toBe(0);
   expect(invoice.totalAmount).toBe(q.total + 10000);
@@ -586,7 +621,7 @@ for (const [mode,advance,remainder] of [
   const d=await folioStay(request,"QA HT01b",1,2,0,900000);
   const c=counter(d);
   await qaData(await d.api.patch("/api/reservations/check-out/"+d.stay.id+"/additional-fee",
-    {additionalFee:100000,reasonCode:"QA_EXTRA_FEE",reason:"QA charge for second room"}));
+    { ...await feeQuote(d.api.read, "/api/reservations/check-out/"+d.stay.id),additionalFee:100000,reasonCode:"QA_EXTRA_FEE",reason:"QA charge for second room"}));
   await c.send(await c.read(),1,"ALLOCATE",{services:[],fee:100000});
   const v=await c.read();
   expect(v.rooms.map(r=>r.cost)).toEqual([900000,1000000]);
@@ -670,9 +705,11 @@ test("BAA Q7 stops grouped checkout until the extra dong is reconciled",async({r
   await qaData(await d.api.put("/api/payments/refunds/"+claim.refundId+"/recipient",
     {bankCode:"TPB",bankName:"TPBank",accountNumber:"0123456789",accountHolderName:"QA HOTEL"}));
   expect((await group()).status()).toBe(400);
-  await deliverSignedWebhook(request,{id:Date.now()+701,gateway:"TPBank",transactionDate:sePayTransactionDate(),
-    accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT,content:"HOAN "+claim.refundCode,transferType:"out",
-    transferAmount:1,accumulated:0,referenceCode:"QA-Q7-"+randomUUID()});
+  const row = await getCash(d.api, d.stay.id);
+  expect(row.verificationRequired).toBe(true);
+  await blocked(await bankStart(d.api, row), /xác minh người nhận/);
+  const verified = await qaData<Cash>(await checkOwner(d.api, row, "QA HOTEL", "QA HOTEL", {account:accountFor("QA HOTEL")}));
+  await transferOne(request, d.api, verified, "QA HOTEL");
   await qaData(await group());
   expect(await d.closeAndClean()).toMatchObject({netPaidAmount:2000000,completedRefundAmount:1});
 });
@@ -880,8 +917,8 @@ test("BAA final revalidates all rooms, with explicit close and replay",async({re
 test("BAA allocated fees cannot be removed from the shared bill while still assigned",async({request})=>{
   const d=await folioStay(request,"QA BAA fee",1,2,0,900000);
   const c=counter(d);
-  const fee=(additionalFee:number)=>d.api.patch("/api/reservations/check-out/"+d.stay.id+"/additional-fee",
-    {additionalFee,reasonCode:"QA_EXTRA_FEE",reason:"Phụ phí theo căn"});
+  const fee=async (additionalFee:number)=>d.api.patch("/api/reservations/check-out/"+d.stay.id+"/additional-fee",
+    { ...await feeQuote(d.api.read, "/api/reservations/check-out/"+d.stay.id),additionalFee,reasonCode:"QA_EXTRA_FEE",reason:"Phụ phí theo căn"});
   await qaData(await fee(200000));
   await c.send(await c.read(),0,"ALLOCATE",{services:[],fee:100000});
   await qaData(await fee(100000));
@@ -958,7 +995,7 @@ test("Desk R19 fee preview stays current when the other desk shares credit", asy
   await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
   await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
   await page.getByTestId("checkout-modal").getByRole("button", {name:"Thêm phụ phí", exact:true}).click();
-  await page.locator('[aria-describedby="refund-fee-help"]').fill("50000");
+  await page.locator('[aria-describedby~="adjustment-help"]').fill("50000");
   const preview = page.getByText("Kết quả dự kiến", {exact:true}).locator("..");
   const v = await c.read();
   const updated = page.waitForResponse(r => r.url().endsWith("/checkout-reconciliation"));
@@ -993,8 +1030,12 @@ test("Desk R18 do not select a pending cash claim just because it belongs to thi
     const button = page.getByRole("button", {name:/Lập lại khoản hoàn ngoài lệnh/});
     await button.click();
     await page.getByText("Tiền mặt tại quầy", {exact:true}).last().click();
+    const confirmChange = page.getByRole("button", {name:"Xác nhận tạo hoàn tiền", exact:true});
+    await expect(confirmChange).toBeDisabled();
+    await page.getByRole("checkbox", {name:/Khách đồng ý đổi phương thức/}).check();
+    await expect(confirmChange).toBeEnabled();
     const restored = page.waitForResponse(r => r.request().method()==="PATCH" && r.url().endsWith("/refund"));
-    await page.getByRole("button", {name:"Xác nhận tạo hoàn tiền", exact:true}).click();
+    await confirmChange.click();
     expect((await restored).ok()).toBeTruthy();
     await expect(button).toHaveCount(0);
     expect((await pending()).map(r=>r.amount).sort((a,b)=>a-b)).toEqual([1,100000]);
@@ -1022,7 +1063,7 @@ test("Desk R16 a withdrawn legacy proposal stays cancelled when its credit is co
   const pending = async () => (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).filter(r => r.bookingId === d.stay.id);
   const claim = (await pending())[0];
   expect(claim.amount).toBeGreaterThan(0);
-  await qaData(await d.api.patch(checkout + "/additional-fee", {additionalFee:claim.amount, reasonCode:"QA_FEE", reason:"QA phí chung"}));
+  await qaData(await d.api.patch(checkout + "/additional-fee", { ...await feeQuote(d.api.read, checkout),additionalFee:claim.amount, reasonCode:"QA_FEE", reason:"QA phí chung"}));
   const path = "/api/payments/refunds/" + claim.refundId;
   await qaData(await d.api.patch(path + "/cancel", {reason:"QA chưa chi", recheckCheckout:true}));
   await qaData(await d.api.patch(checkout, {}));
@@ -1036,8 +1077,8 @@ test("Desk R15 replacing one dong on a legacy group does not include accepted ov
 
 async function reissuedCash(request:APIRequestContext) {
   const d = await folioStay(request, "QA old", 1, 2, 0, 900000);
-  const fee = (additionalFee:number) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
-    {additionalFee, reasonCode:"QA_FEE", reason:"QA phụ phí cũ"});
+  const fee = async (additionalFee:number) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee",
+    { ...await feeQuote(d.api.read, "/api/reservations/check-out/" + d.stay.id),additionalFee, reasonCode:"QA_FEE", reason:"QA phụ phí cũ"});
   await qaData(await fee(100000));
   const read = () => d.api.read<{paymentRevision:string; reservationVersion:number; uncoveredRefundAmount:number}>(d.path + "/checkout-reconciliation");
   const qr = await qaData<BankPayment>(await d.api.post("/api/payments/create", {
@@ -1137,6 +1178,8 @@ test("Desk R11 do not carry a tender across a shift change", async ({request, pa
   await refreshed;
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await expect(modal.getByRole("button", {name:/Xác nhận đã thu/})).toBeDisabled();
+  await page.unrouteAll({behavior:"wait"});
+  await expect(modal.getByRole("button", {name:/Xác nhận đã thu/})).toBeDisabled();
 });
 
 test("Desk R10 fee preview retains private rights and separates debt", async ({request,page}) => {
@@ -1147,7 +1190,7 @@ test("Desk R10 fee preview retains private rights and separates debt", async ({r
   await openDesk(page, "/dashboard/reservations?reservationCode=" + d.stay.reservationCode);
   await page.getByRole("button", {name:"Đối soát & trả phòng", exact:true}).click();
   await page.getByTestId("checkout-modal").getByRole("button", {name:"Thêm phụ phí", exact:true}).click();
-  await page.locator('[aria-describedby="refund-fee-help"]').fill("50000");
+  await page.locator('[aria-describedby~="adjustment-help"]').fill("50000");
   const preview = page.getByText("Kết quả dự kiến", {exact:true}).locator("..");
   expect(await preview.innerText()).toMatch(/250.000/);
   expect(await preview.innerText()).toMatch(/200.000/);
@@ -1163,7 +1206,7 @@ test("Desk R06 fee consumes the earlier shared receipt before another person's s
   await c.send(await c.read(), 0, "TRANSFER", {payerId:v.rooms[0].guests[0].id, paymentId:own.transactionId, amount:100000, confirmed:true, transferConsent:"FINAL_SETTLER"});
   await c.send(await c.read(), 0, "SEPARATE");
   const claim = await c.send(await c.read(), -1, "REFUND", {paymentId:group.transactionId, payerId, amount:400000, confirmed:true, channel:"CASH_AT_COUNTER"});
-  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee", {additionalFee:50000,reasonCode:"QA_EXTRA_FEE",reason:"QA phí chung"}));
+  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/additional-fee", { ...await feeQuote(d.api.read, "/api/reservations/check-out/" + d.stay.id),additionalFee:50000,reasonCode:"QA_EXTRA_FEE",reason:"QA phí chung"}));
   const id = claim.refundIds![0];
   const pending = (await d.api.read<BankClaim[]>("/api/payments/refunds/pending")).find(r => r.refundId === id)!;
   expect(await d.api.read(d.path + "/checkout-reconciliation")).toMatchObject({outdatedCheckoutRefundId:id});
@@ -1201,7 +1244,15 @@ test("Desk R07 replacing an outside refund preserves the private surplus", async
   const outside = (await pending())[0];
   expect(outside.amount).toBe(1);
   await qaData(await d.api.patch("/api/payments/refunds/" + outside.refundId + "/cancel", {reason:"QA chưa chi"}));
-  await qaData(await d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund", {refundChannel:"CASH_AT_COUNTER"}));
+  const view = await d.api.read<{paymentRevision:string; reservationVersion:number; uncoveredRefundAmount:number}>(d.path+"/checkout-reconciliation");
+  expect(view.uncoveredRefundAmount).toBe(1);
+  const restore = (consent:boolean) => d.api.patch("/api/reservations/check-out/" + d.stay.id + "/refund", {
+    refundChannel:"CASH_AT_COUNTER", expectedRefundAmount:1, paymentRevision:view.paymentRevision,
+    reservationVersion:view.reservationVersion, channelChangeConfirmed:consent});
+  await blocked(await restore(false), /khách đồng ý/);
+  expect(await pending()).toHaveLength(0);
+  await qaData(await restore(true));
+  expect((await pending())[0].refundId).toBe(outside.refundId);
   expect((await pending()).map(r => r.amount)).toEqual([1]);
   await payClaim(request, d, 1);
   expect(await c.read()).toMatchObject({blocked:false, net:1900000, rooms:[{surplus:100000},{}]});
@@ -1862,15 +1913,29 @@ test("NT4 counter 600 and 300 with stale tab and network",async({request,page})=
   await expect(box).not.toContainText("Được phép giao tiền");
   await box.getByRole("button",{name:/Đã kiểm tra chưa giao/}).click();
   await expect(box).toContainText("Được phép giao tiền");
+  // A second tab may rotate the session. Let the real client handle the 401,
+  // then lose only the response to the one accepted handover.
+  const commands=new Set<string>();
+  const responses:number[]=[];
   await page.route("**/cash-complete",async route=>{
+    const req=route.request();
+    const headers=req.headers();
+    const key=headers["idempotency-key"];
+    const operator=headers["x-desk-operator"];
+    if(!key || !operator || !req.postData()) return route.abort();
+    commands.add(JSON.stringify([req.url(),key,operator,req.postData()]));
     const response=await route.fetch();
-    expect(response.ok()).toBe(true);
+    responses.push(response.status());
+    if(!response.ok()) return route.fulfill({response});
     await route.abort();
-  },{times:1});
+  });
   const confirm=box.getByRole("button",{name:"Xác nhận đã giao tiền"});
   await confirm.focus();await page.keyboard.press("Enter");
   await expect(box).toContainText("Đã hoàn tất. Không giao lại.");
-  expect(posts).toBe(1);
+  console.log("Cash completion responses",responses);
+  expect([[200],[401,200]]).toContainEqual(responses);
+  expect(posts).toBe(responses.length);
+  expect(commands.size).toBe(1);
   const reread=await desk(request,s.user.username,s.user.password);
   const after=await status(reread,r,randomUUID());snapshot("LOST",after);
   expect(after.status).toBe("SUCCEEDED");
@@ -1933,7 +1998,7 @@ test("NT4 reprice only when manager verifies not delivered",async({request})=>{
   const held=await qaData<Cash>(await start(s.api,valid,page));
   expect(held.mayHandOver).toBe(true);
   const checkout="/api/reservations/check-out/"+r.bookingId;
-  const fee=await a.patch(checkout+"/additional-fee",{additionalFee:120000,reasonCode:"QA_FEE",reason:"QA changed before delivery"});
+  const fee=await a.patch(checkout+"/additional-fee",{ ...await feeQuote(a.read, checkout),additionalFee:120000,reasonCode:"QA_FEE",reason:"QA changed before delivery"});
   await qaData(fee);
   const now=await status(s.api,held,page); snapshot("OUTDATED",now);
   expect(now.mayHandOver).toBe(false);
@@ -2383,6 +2448,10 @@ test("NT4 cancellation direct manager transfer survives interrupted handover",as
   const finish=box.getByRole("button",{name:"Xác nhận đã giao tiền"});
   await finish.focus();
   await pictures(page,box,"cancel-manager");
+  // Polling must refresh the current receipt without appending another recipient.
+  await expect(box.getByTestId("cancellation-recipient")).toHaveCount(1);
+  await page.waitForResponse(x=>x.url().endsWith("/cash-status") && x.ok());
+  await expect(box.getByTestId("cancellation-recipient")).toHaveCount(1);
   const posting=page.waitForResponse(x=>x.url().endsWith("/cash-complete"));
   await finish.press("Enter");
   const result=await posting;
@@ -2522,7 +2591,18 @@ test("4B.2.4A delegate cash confirmed once then reloaded from history",async({re
   expect(held.cancellationReceipt).toMatchObject({receiver:delegateName,payer:paidBy,holder:paidBy,proxy:true,version:checked.refundVersion});
   expect(held.cancellationReceipt.deliveredTo).toBeFalsy();
   expect(cashTrace(r)).toMatchObject({held:0,source:"OFF_SHIFT",paid:0,journal:0});
-  await expect(box).toContainText("Được phép giao tiền");
+  // If the short screen authorization elapsed during the drawer check, the
+  // operator must first establish that this exact receipt is still unpaid.
+  const permit=box.getByRole("status").filter({hasText:"Được phép giao tiền"});
+  const resume=box.getByRole("button",{name:/Đã kiểm tra chưa giao/});
+  await expect(permit.or(resume)).toBeVisible();
+  if(await resume.isVisible()){
+    await expect(permit).toHaveCount(0);
+    expect([begins,finishes]).toEqual([1,0]);
+    expect(cashTrace(r)).toMatchObject({held:0,source:"OFF_SHIFT",paid:0,journal:0});
+    await resume.click();
+  }
+  await expect(permit).toBeVisible();
   const finish=box.getByRole("button",{name:"Xác nhận đã giao tiền",exact:true});
   const confirmed=page.waitForResponse(x=>x.url().endsWith("/cash-complete"));
   await finish.focus();
@@ -2532,7 +2612,7 @@ test("4B.2.4A delegate cash confirmed once then reloaded from history",async({re
   expect([begins,finishes]).toEqual([1,1]);
   await expect(box).toBeHidden();
   await page.goto("/dashboard/reservations?reservationCode="+record.reservationCode);
-  const link=page.getByRole("row").filter({hasText:record.reservationCode}).getByRole("button",{name:/Hồ sơ hoàn tiền.*500/});
+  const link=page.getByRole("article").filter({hasText:record.reservationCode}).getByRole("button",{name:/Hồ sơ hoàn tiền.*500/});
   const openedHistory=page.waitForResponse(x=>x.url().endsWith("/cash-status"));
   await link.click();
   const response=await openedHistory;
@@ -2548,6 +2628,13 @@ test("4B.2.4A delegate cash confirmed once then reloaded from history",async({re
 });
 
 test("4B.2.4A QR with missing sender details, receipt and delayed duplicate debit",async({request,page})=>{
+  // Keep ntLocal's external-network block. Serve a local image only for the issued QR URL.
+  let requestedImage = "";
+  await page.route(/^https:\/\/vietqr\.app\/img\?/, async route => {
+    if (route.request().resourceType() !== "image") return route.abort();
+    requestedImage = route.request().url();
+    await route.fulfill({contentType:"image/svg+xml", body:'<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><text x="10" y="60">QA TEST</text></svg>'});
+  });
   const {a,r,customer}=await cancelledReceipt(request,true);
   expect(r.status).toBe("AWAITING_CUSTOMER_INFO");
   await qaData(await customer.put("/api/payments/refunds/"+r.refundId+"/recipient",accountFor(paidBy)));
@@ -2583,6 +2670,8 @@ test("4B.2.4A QR with missing sender details, receipt and delayed duplicate debi
   expect(issued.transferContent).toContain("TK");
   expect(issued.refundQrCodeUrl?.includes("acc=0123456789")).toBe(true);
   await expect(box.getByAltText("QR chuyển khoản hoàn tiền")).toHaveCount(1);
+  await expect.poll(() => requestedImage === issued.refundQrCodeUrl).toBe(true);
+  await expect.poll(() => box.getByAltText("QR chuyển khoản hoàn tiền").evaluate(img => (img as HTMLImageElement).naturalWidth)).toBe(128);
   expect(cashTrace(r)).toMatchObject({paid:0,journal:0});
   await page.reload();
   const debit={id:Date.now()+893,gateway:"TPBank",transactionDate:sePayTransactionDate(),
