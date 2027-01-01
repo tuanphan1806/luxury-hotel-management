@@ -571,7 +571,7 @@ export default function RoomTypesManagement() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
             {filteredRoomTypes.map((type) => (
-              <div key={type.id} className={`bg-white border rounded-2xl overflow-hidden shadow-sm flex flex-col justify-between transition-all duration-300 group ${type.active ? "border-[#0F2A43]/10 hover:border-[#B8944F]/40" : "border-slate-300 opacity-80"}`}>
+              <article key={type.id} aria-labelledby={`room-type-${type.id}`} className={`min-w-0 bg-white border rounded-2xl overflow-hidden shadow-sm flex flex-col justify-between transition-all duration-300 group ${type.active ? "border-[#0F2A43]/10 hover:border-[#B8944F]/40" : "border-slate-300"}`}>
                 <div className="relative h-48 bg-gray-100 overflow-hidden">
                   {(type.imageUrls?.[0] || type.imageUrl) ? (
                     <Image
@@ -579,12 +579,12 @@ export default function RoomTypesManagement() {
                       alt={localize(type.typeName, type.typeNameEn)}
                       fill
                       sizes="(min-width: 1024px) 33vw, (min-width: 768px) 50vw, 100vw"
-                      className="object-cover transition-transform duration-500 group-hover:scale-105"
+                      className={`object-cover transition-transform duration-500 group-hover:scale-105 ${type.active ? "" : "opacity-80"}`}
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-sm font-semibold text-[#66727C]">{localize("Chưa có ảnh", "No image")}</div>
                   )}
-                  <div className="absolute top-4 right-4 bg-[#0F2A43] text-[#B8944F] font-serif font-bold text-lg px-3 py-1.5 rounded-lg shadow-md">
+                  <div data-testid="overnight-price" className="absolute top-4 right-4 bg-[#0F2A43] text-[#B8944F] font-serif font-bold text-lg px-3 py-1.5 rounded-lg shadow-md">
                     {type.overnightPrice != null
                       ? Number(type.overnightPrice).toLocaleString(localeTag)
                       : "—"} đ <span className="text-[10px] uppercase font-sans font-semibold tracking-wider text-white/70">{localize("qua đêm", "overnight")}</span>
@@ -593,14 +593,16 @@ export default function RoomTypesManagement() {
 
                 <div className="p-6 flex-grow space-y-4">
                   <div>
-                    <h4 className="font-serif text-xl font-bold text-[#0F2A43]">{localize(type.typeName, type.typeNameEn)}</h4>
-                    <p className="text-xs text-gray-400 mt-2 font-light leading-relaxed">
+                    <div className="flex flex-col items-start gap-2">
+                      <h4 id={`room-type-${type.id}`} className="max-w-full [overflow-wrap:anywhere] font-serif text-xl font-bold text-[#0F2A43]">{localize(type.typeName, type.typeNameEn)}</h4>
+                      <span data-testid="room-type-status" className={`inline-flex shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${type.active ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-300 bg-slate-100 text-slate-600"}`}>
+                        {type.active ? localize("Đang hoạt động", "Active") : localize("Ngừng hoạt động", "Inactive")}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-xs font-light leading-relaxed text-gray-400 md:min-h-[3lh]">
                       {localize(type.description, type.descriptionEn) || localize("Chưa có mô tả.", "No description provided.")}
                     </p>
                   </div>
-                  <span className={`absolute left-4 top-4 rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${type.active ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-300 bg-slate-100 text-slate-600"}`}>
-                    {type.active ? localize("Đang hoạt động", "Active") : localize("Ngừng hoạt động", "Inactive")}
-                  </span>
 
                   {type.pricingAvailable ? (
                     <div className="space-y-2">
@@ -659,13 +661,14 @@ export default function RoomTypesManagement() {
                     {type.active ? localize("Ngừng hoạt động", "Deactivate") : localize("Kích hoạt", "Reactivate")}
                   </button>
                   {!type.active && <button
+                    data-keep-clear-on-mobile
                     onClick={() => openDeleteModal(type)}
                     className="px-4 py-2 border border-red-200 hover:bg-red-50 text-red-600 text-xs font-bold rounded-lg transition-colors"
                   >
-                    {localize("Xóa vĩnh viễn", "Delete permanently")}
+                    {localize("Xóa", "Delete")}
                   </button>}
                 </div>}
-              </div>
+              </article>
             ))}
           </div>
         )}
@@ -1002,7 +1005,7 @@ export default function RoomTypesManagement() {
             <div className="space-y-2">
               <h3 id="delete-room-type-title" className="text-xl font-bold text-[#0F2A43]">{localize("Xóa loại phòng", "Delete room type")}</h3>
               <p className="text-sm text-[#66727C]">
-                {localize("Bạn có chắc muốn xóa", "Are you sure you want to delete")} <strong>{localize(selectedRoomType.typeName, selectedRoomType.typeNameEn)}</strong>? {localize("Chỉ loại phòng chưa từng có phòng vật lý, đơn đặt, đánh giá hoặc báo giá mới được xóa. Nếu đã phát sinh lịch sử, hệ thống sẽ giữ ở trạng thái ngừng hoạt động.", "Only a room type never used by a physical room, reservation, review or quote can be deleted. Otherwise it remains inactive to preserve history.")}
+                {localize("Bạn có chắc muốn xóa", "Are you sure you want to delete")} <strong>{localize(selectedRoomType.typeName, selectedRoomType.typeNameEn)}</strong>? {localize("Thao tác xóa không thể hoàn tác. Chỉ loại phòng chưa từng có phòng vật lý, đơn đặt, đánh giá hoặc báo giá mới được xóa. Nếu đã phát sinh lịch sử, hệ thống sẽ giữ ở trạng thái ngừng hoạt động.", "Deletion cannot be undone. Only a room type never used by a physical room, reservation, review or quote can be deleted. Otherwise it remains inactive to preserve history.")}
               </p>
             </div>
             <div className="flex gap-3 pt-2">
