@@ -53,6 +53,32 @@ public class RoomInventoryService {
 
     /** Peak commitments from now on, while the caller holds the room type lock. */
     public int peakCommittedRooms(Long typeId, LocalDateTime now) {
+        return commitments(typeId, now, null).peak().total();
+    }
+
+    public record Shortage(LocalDateTime from, LocalDateTime until, int required, Set<String> bookings) {}
+    private record Interval(LocalDateTime from, LocalDateTime until, String booking) {}
+
+    /** The first short interval and the reservations competing for it. Called with the type locked. */
+    public Shortage firstShortage(Long typeId, LocalDateTime now, int remaining) {
+        var intervals = new java.util.ArrayList<Interval>();
+        var calendar = commitments(typeId, now, intervals);
+        int required = 0;
+        for (var entry : calendar.changes.entrySet()) {
+            required += entry.getValue().total();
+            if (required <= remaining) continue;
+            var from = entry.getKey();
+            Set<String> bookings = new java.util.TreeSet<>();
+            for (var interval : intervals) {
+                if (!interval.from().isAfter(from) && interval.until().isAfter(from)
+                        && interval.booking() != null) bookings.add(interval.booking());
+            }
+            return new Shortage(from, calendar.changes.higherKey(from), required, bookings);
+        }
+        return null;
+    }
+
+    private Calendar commitments(Long typeId, LocalDateTime now, java.util.List<Interval> intervals) {
         var periods = reservationLines.findInventoryPeriods(Set.of(typeId), null, now,
                 LocalDateTime.of(9999, 12, 31, 23, 59, 59), now, now);
         Calendar calendar = new Calendar();
@@ -65,9 +91,12 @@ public class RoomInventoryService {
             if (period.getReservationStatus() == ReservationStatus.CHECKED_IN && !end.isAfter(now)) {
                 end = now.toLocalDate().plusDays(1).atStartOfDay();
             }
-            if (start.isBefore(end)) calendar.addQuantity(period, start, end, period.getQuantity());
+            if (start.isBefore(end)) {
+                calendar.addQuantity(period, start, end, period.getQuantity());
+                if (intervals != null) intervals.add(new Interval(start, end, period.getReservationCode()));
+            }
         }
-        return calendar.peak().total();
+        return calendar;
     }
 
     private static final class Calendar {

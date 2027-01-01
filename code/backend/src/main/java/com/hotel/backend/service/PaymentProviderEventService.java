@@ -104,6 +104,12 @@ public class PaymentProviderEventService {
     }
 
     private Optional<PaymentProviderEvent> findExistingInternal(PaymentProviderEvent candidate) {
+        // In a race the losing insert can match both an older reference and
+        // another worker's insert for this exact ID. The ID owns the replay.
+        if (hasText(candidate.getProviderEventId())) {
+            var byId = repository.findByProviderAndProviderEventId(candidate.getProvider(), candidate.getProviderEventId());
+            if (byId.isPresent()) return byId;
+        }
         Optional<PaymentProviderEvent> byDedup = repository.findByProviderAndDedupKey(
                 candidate.getProvider(), candidate.getDedupKey());
         if (byDedup.isPresent()) return byDedup;
@@ -114,8 +120,7 @@ public class PaymentProviderEventService {
                             candidate.getProvider(), candidate.getProviderReference());
             if (byReference.isPresent()) return byReference;
         }
-        return repository.findByProviderAndProviderEventId(
-                candidate.getProvider(), candidate.getProviderEventId());
+        return Optional.empty();
     }
 
     private int value(Integer value) {

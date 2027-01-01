@@ -139,7 +139,7 @@ class ReservationLifecycleIntegrationTest {
         assertEquals(ReservationStatus.CHECKED_IN,
                 reservationService.checkIn(reservation.getId(), assignments).getStatus());
 
-        CheckoutRefundRequest feeRequest = new CheckoutRefundRequest();
+        var feeRequest = quotedFee(reservation.getId());
         feeRequest.setAdditionalFee(5_000L);
         feeRequest.setReasonCode("INTEGRATION_TEST");
         feeRequest.setReason("Kiểm tra vòng đời checkout");
@@ -323,8 +323,8 @@ class ReservationLifecycleIntegrationTest {
             Future<?> second = executor.submit(() -> updateFeeAfterSignal(reservation.getId(), 2_000L, ready, start));
             assertTrue(ready.await(5, TimeUnit.SECONDS));
             start.countDown();
-            first.get(10, TimeUnit.SECONDS);
-            second.get(10, TimeUnit.SECONDS);
+            assertNotEquals(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS),
+                    "Only one cashier may replace fees from the same quote");
         } finally {
             executor.shutdownNow();
         }
@@ -433,6 +433,104 @@ class ReservationLifecycleIntegrationTest {
         reservationService.checkIn(confirmed.getId(), List.of(assignment(room.getId(), "Khách")));
         var occupied = roomService.getById(room.getId());
         assertThrows(AppException.class, () -> roomService.setSellable(room.getId(), stop, occupied.getVersion()));
+    }
+
+    @Test
+    void transferLocksTheActiveStayBeforeADepartureExists() {
+        String suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Move " + suffix).build());
+        Room a = roomRepository.save(readyRoom("A-" + suffix, type));
+        Room b = roomRepository.save(readyRoom("B-" + suffix, type));
+        Room c = roomRepository.save(readyRoom("C-" + suffix, type));
+        var booking = confirmedReservation(type, "move-" + suffix);
+        reservationService.checkIn(booking.getId(), List.of(assignment(a.getId(), "Khách")));
+        var stay = reservationRoomRepository.findAllByReservationId(booking.getId()).get(0);
+        assertEquals(0, jdbc.queryForObject(
+                "select count(*) from reservation_room_departures where reservation_room_id = ?",
+                Integer.class, stay.getId()));
+
+        var source = roomService.getById(a.getId());
+        var moved = roomService.transferCheckedInRoom(a.getId(), b.getId(), source.getVersion(), b.getVersion());
+        assertEquals(RoomStatus.CHECKED_IN, moved.getStatus());
+        assertEquals(CleaningStatus.DIRTY, roomService.getById(a.getId()).getCleaningStatus());
+        assertThrows(AppException.class, () -> roomService.transferCheckedInRoom(
+                b.getId(), c.getId(), b.getVersion(), c.getVersion()));
+        assertEquals(booking.getId(), roomService.getActiveReservationId(b.getId()));
+
+        roomService.transferCheckedInRoom(b.getId(), c.getId(), moved.getVersion(), c.getVersion());
+        assertEquals(booking.getId(), roomService.getActiveReservationId(c.getId()));
+        assertEquals(c.getId(), reservationRoomRepository.findById(stay.getId()).orElseThrow().getRoom().getId());
+        assertEquals(1, reservationRoomRepository.findAllByReservationId(booking.getId()).size());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"hold-delete", "hold-type", "confirmed-delete", "confirmed-type"})
+    void protectCommittedCapacityOnCatalogChanges(String mode) {
+        String suffix = shortSuffix();
+        var origin = pricedRoomType(RoomType.builder().typeName("Origin " + suffix).build());
+        var target = pricedRoomType(RoomType.builder().typeName("Target " + suffix).build());
+        var room = roomRepository.save(readyRoom("Z-" + suffix, origin));
+        if (mode.startsWith("hold")) {
+            var when = PaymentUtil.hotelNow().plusDays(2);
+            var booking = pendingReservation(origin, suffix, when, when.plusHours(2));
+            reservationService.activatePaymentHolds(booking.getId(), PaymentUtil.hotelNow().plusMinutes(6));
+        } else {
+            confirmedReservation(origin, suffix);
+        }
+        var retype = new RoomRequest(room.getRoomName(), target.getId(), 1, null);
+        Runnable command = mode.endsWith("delete") ? () -> roomService.delete(room.getId())
+                : () -> roomService.update(room.getId(), retype);
+        assertThrows(AppException.class, command::run);
+        assertEquals(1, roomTypeRepository.countAvailableRoomsByType(origin.getId(), false));
+        roomRepository.save(readyRoom("Y-" + suffix, origin));
+        command.run();
+        assertEquals(1, roomTypeRepository.countAvailableRoomsByType(origin.getId(), false));
+    }
+
+    @Test
+    void maintenanceWarnsDeskAndBlocksConfirmationWithoutLosingPaidDeposit() {
+        String suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Repair " + suffix).build());
+        var room = roomRepository.save(readyRoom("W-" + suffix, type));
+        var start = PaymentUtil.hotelNow().plusDays(2);
+        var booking = pendingReservation(type, suffix, start, start.plusHours(2));
+        var id = booking.getId();
+        reservationService.activatePaymentHolds(id, PaymentUtil.hotelNow().plusMinutes(5));
+        var request = new RoomMaintenanceRequest();
+        request.setReason("Sửa điện");
+        request.setExpectedCompletedDate(start.plusDays(1).toLocalDate());
+        var warning = roomService.startMaintenance(room.getId(), request).getCapacityWarning();
+        assertTrue(warning.contains(booking.getReservationCode()));
+        long deposit = booking.getTotalAmount().longValueExact() / 2;
+        var payment = successfulPayment(id, deposit, PaymentPurpose.DEPOSIT, "REPAIR-" + suffix);
+        reservationService.convertHoldsAfterPayment(id);
+        assertThrows(AppException.class, () -> reservationService.confirmReservation(id));
+        assertEquals(ReservationStatus.DRAFT, reservationRepository.findById(id).orElseThrow().getStatus());
+        assertEquals(deposit, paymentTransactionRepository.findById(payment.getId()).orElseThrow().getAcceptedAmount());
+        roomService.completeMaintenance(room.getId());
+        assertEquals(ReservationStatus.CONFIRMED, reservationService.confirmReservation(id).getStatus());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void deleteOrRetypeCompetesWithHold(boolean delete) throws Exception {
+        String suffix = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Race old " + suffix).build());
+        var target = pricedRoomType(RoomType.builder().typeName("Race new " + suffix).build());
+        var room = roomRepository.save(readyRoom("U-" + suffix, type));
+        var start = PaymentUtil.hotelNow().plusDays(2);
+        var pending = pendingReservation(type, suffix, start, start.plusHours(2));
+        var result = runConcurrently(
+                () -> {
+                    if (delete) roomService.delete(room.getId());
+                    else roomService.update(room.getId(), new RoomRequest(room.getRoomName(), target.getId(), 1, null));
+                },
+                () -> reservationService.activatePaymentHolds(pending.getId(), PaymentUtil.hotelNow().plusMinutes(5)));
+        assertEquals(1, result.successes());
+        assertInstanceOf(AppException.class, result.failures().get(0));
+        boolean held = roomHoldRepository.findByReservationId(pending.getId()).stream()
+                .anyMatch(hold -> hold.getStatus() == HoldStatus.ACTIVE);
+        assertEquals(held ? 1 : 0, roomTypeRepository.countAvailableRoomsByType(type.getId(), false));
     }
 
     @Test
@@ -702,6 +800,113 @@ class ReservationLifecycleIntegrationTest {
         return recovery.request(id, recovery.details(id).cancellationId(), "Khách muốn giữ phòng", "Điện thoại", true, "staff");
     }
 
+    @Autowired com.fasterxml.jackson.databind.ObjectMapper requestMapper;
+
+    @Test
+    void onlyTheOptionalPrimitiveFeeDefaultsToZero() throws Exception {
+        for (String json : List.of("{}", "{\"additionalFee\":null}", "{\"additionalFee\":\"\"}")) {
+            assertEquals(0L, requestMapper.readValue(json, RoomFolioSelection.class).additionalFee());
+            assertNull(requestMapper.readValue(json, CheckoutRefundRequest.class).getAdditionalFee());
+        }
+    }
+
+    @Test
+    void wholeDongMustSurviveRequestParsing() {
+        var fields = java.util.Map.<Class<?>, String>of(
+                CancelReservationRequest.class, "cancellationPenaltyAmount",
+                CheckoutReconciliationResolutionRequest.class, "correctedAdditionalFee",
+                CheckoutRefundRequest.class, "additionalFee",
+                CreateWalkInCheckedInRequest.class, "paymentAmount",
+                RefundRequest.class, "amount",
+                ReservationRefundRequest.class, "expectedRefundAmount",
+                VerifyPayoutRequest.class, "amount",
+                RoomFolioSelection.class, "additionalFee",
+                RoomTypeItemRequest.class, "quantity");
+        fields.forEach((type, key) -> {
+            for (String token : List.of("-0.9", "12500.99", "50000.01", "1e-1", "1e3", "\"1.2\"",
+                    "true", "9223372036854775808")) {
+                var json = "{\"" + key + "\":" + token + "}";
+                assertThrows(java.io.IOException.class, () -> requestMapper.readValue(json, type), type + json);
+            }
+            for (String token : List.of("0", "3", "\"3\"")) {
+                var body = org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> requestMapper.readValue("{\"" + key + "\":" + token + "}", type));
+                assertEquals(token.equals("0") ? 0L : 3L, requestMapper.valueToTree(body).get(key).asLong());
+            }
+        });
+        assertThrows(java.io.IOException.class, () -> requestMapper.readValue(
+                "{\"quantity\":2147483648}", RoomTypeItemRequest.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"stale", "overflow"})
+    void protectFeeQuoteAndTotal(String mode) throws Exception {
+        String tag = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Fee " + tag).build());
+        var room = roomRepository.save(readyRoom("F-" + tag, type));
+        var id = confirmedReservation(type, tag).getId();
+        reservationService.checkIn(id, List.of(assignment(room.getId(), "Fee guest")));
+        var actor = staff("fee-" + tag);
+        var quote = reservationService.getCheckoutReconciliation(id, actor);
+        var payload = requestMapper.createObjectNode().put("additionalFee", 50000)
+                .put("reason", "Fee test").put("reasonCode", "LATE_SERVICE_CHARGE")
+                .put("reservationVersion", quote.getReservationVersion()).put("paymentRevision", quote.getPaymentRevision())
+                .put("expectedTotalAmount", quote.getRequiredAmount()).put("expectedAdditionalFee", 0L);
+        boolean stale = mode.equals("stale");
+        if (stale) reservationService.updateCheckoutAdditionalFee(id, requestMapper.treeToValue(payload, CheckoutRefundRequest.class));
+        payload.put("additionalFee", stale ? 30000L : 10_000_000_000L - quote.getRequiredAmount());
+        var changed = requestMapper.treeToValue(payload, CheckoutRefundRequest.class);
+        assertThrows(AppException.class, () -> reservationService.updateCheckoutAdditionalFee(id, changed));
+        assertEquals(quote.getRequiredAmount() + (stale ? 50000L : 0L),
+                reservationService.getCheckoutReconciliation(id, actor).getRequiredAmount());
+    }
+
+    @Test
+    void discountRequiresIntegralVersionAndExpectedTotal() throws Exception {
+        for (String field : List.of("reservationVersion", "expectedTotalAmount")) {
+            for (String invalid : List.of("6.9", "\"6.9\"", "true", "9223372036854775808")) {
+                String json = "{\"" + field + "\":" + invalid + "}";
+                assertThrows(java.io.IOException.class, () -> requestMapper.readValue(json, CheckoutDiscountRequest.class));
+            }
+            for (String valid : List.of("6", "\"6\"")) {
+                var parsed = requestMapper.readValue("{\"" + field + "\":" + valid + "}", CheckoutDiscountRequest.class);
+                assertEquals(6L, requestMapper.valueToTree(parsed).get(field).asLong());
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(longs = {9_999_999_999L, 10_000_000_000L})
+    void removingDiscountValidatesTheRepricedBillBeforeWriting(long undiscounted) throws Exception {
+        String tag = shortSuffix();
+        var type = pricedRoomType(RoomType.builder().typeName("Discount " + tag).build());
+        var room = roomRepository.save(readyRoom("Limit-" + tag, type));
+        var id = confirmedReservation(type, tag).getId();
+        reservationService.checkIn(id, List.of(assignment(room.getId(), "Limit guest")));
+        var actor = staff("limit-" + tag);
+        var quote = reservationService.getCheckoutReconciliation(id, actor);
+        reservationService.updateCheckoutDiscount(id, new CheckoutDiscountRequest(BigDecimal.valueOf(10000),
+                quote.getRequiredAmount(), quote.getReservationVersion(), quote.getPaymentRevision(), null, null));
+        var reduced = reservationService.getCheckoutReconciliation(id, actor);
+        var fee = requestMapper.createObjectNode().put("additionalFee", undiscounted - quote.getRequiredAmount())
+                .put("reasonCode", "LATE_SERVICE_CHARGE").put("reason", "Test")
+                .put("reservationVersion", reduced.getReservationVersion()).put("paymentRevision", reduced.getPaymentRevision())
+                .put("expectedTotalAmount", reduced.getRequiredAmount()).put("expectedAdditionalFee", 0L);
+        reservationService.updateCheckoutAdditionalFee(id, requestMapper.treeToValue(fee, CheckoutRefundRequest.class));
+        var snapshot = reservationService.getCheckoutReconciliation(id, actor);
+        var remove = new CheckoutDiscountRequest(BigDecimal.ZERO, snapshot.getRequiredAmount(),
+                snapshot.getReservationVersion(), snapshot.getPaymentRevision(), null, null);
+        if (undiscounted > 9_999_999_999L) {
+            var error = assertThrows(AppException.class, () -> reservationService.updateCheckoutDiscount(id, remove));
+            assertEquals(com.hotel.backend.exception.ErrorCode.INVALID_REQUEST, error.getErrorCode());
+            var retained = reservationService.getCheckoutReconciliation(id, actor);
+            assertEquals(snapshot.getReservationVersion(), retained.getReservationVersion());
+            assertEquals(undiscounted - 10000L, retained.getRequiredAmount());
+        } else {
+            reservationService.updateCheckoutDiscount(id, remove);
+            assertEquals(undiscounted, reservationService.getCheckoutReconciliation(id, actor).getRequiredAmount());
+        }
+    }
+
     @Test
     void simultaneousDiscountsRequireAFreshCheckoutQuote() throws Exception {
         String suffix = shortSuffix();
@@ -763,18 +968,32 @@ class ReservationLifecycleIntegrationTest {
                 "Concurrent checkout must create one terminal audit/invoice snapshot");
     }
 
-    private void updateFeeAfterSignal(
+    private CheckoutRefundRequest quotedFee(Long id) {
+        var quote = reservationService.getCheckoutReconciliation(id, staff("fee-" + shortSuffix()));
+        var request = new CheckoutRefundRequest();
+        request.setReservationVersion(quote.getReservationVersion());
+        request.setPaymentRevision(quote.getPaymentRevision());
+        request.setExpectedTotalAmount(quote.getRequiredAmount());
+        request.setExpectedAdditionalFee(quote.getCheckoutAdditionalFee());
+        return request;
+    }
+
+    private boolean updateFeeAfterSignal(
             Long reservationId, long fee, CountDownLatch ready, CountDownLatch start) {
         try {
+            var request = quotedFee(reservationId);
             ready.countDown();
             if (!start.await(5, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Timed out waiting to start concurrent fee update");
             }
-            CheckoutRefundRequest request = new CheckoutRefundRequest();
             request.setAdditionalFee(fee);
             request.setReasonCode("CONCURRENCY_TEST");
             request.setReason("Kiểm tra cập nhật phụ phí đồng thời");
             reservationService.updateCheckoutAdditionalFee(reservationId, request);
+            return true;
+        } catch (AppException ex) {
+            assertEquals(com.hotel.backend.exception.ErrorCode.DUPLICATE_RESOURCE, ex.getErrorCode());
+            return false;
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(exception);

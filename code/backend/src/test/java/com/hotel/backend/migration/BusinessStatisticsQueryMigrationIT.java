@@ -1,5 +1,6 @@
 package com.hotel.backend.migration;
 
+import com.hotel.backend.constant.SePayEvidence;
 import com.hotel.backend.dto.response.MoneyReportResponse.Metric;
 import com.hotel.backend.statistics.BusinessStatisticsQueryRepository;
 import com.hotel.backend.statistics.StatisticsGranularity;
@@ -75,6 +76,63 @@ class BusinessStatisticsQueryMigrationIT {
     }
 
     @Test
+    void dismissingAnOpenObservationChangesTheQueueNotBankCashFlow() {
+        var source = freshDataSource();
+        var jdbc = new JdbcTemplate(source);
+        var repository = new BusinessStatisticsQueryRepository(new NamedParameterJdbcTemplate(source));
+        var day = LocalDate.of(2026, 7, 10);
+        var period = StatisticsPeriod.resolve(day, day, Clock.systemUTC());
+        for (String type : List.of("in", "out")) {
+            jdbc.update("""
+                INSERT INTO payment_provider_events(id, provider, provider_event_id, dedup_key, status, payload_hash,
+                    transfer_type, amount, provider_occurred_at_utc, received_at_utc, created_at)
+                VALUES (?, 'SEPAY', ?, ?, 'IGNORED', repeat('a',64), ?, 50000, TIMESTAMPTZ '2026-07-10 03:00:00Z',
+                    TIMESTAMPTZ '2026-07-10 03:00:00Z', TIMESTAMP '2026-07-10 10:00:00')
+                """, type, type, type, type);
+        }
+        assertThat(repository.cashFlow(period, StatisticsGranularity.DAY, null)).isEmpty();
+        for (String posting : List.of("PROVIDER_CASH_OBSERVED", "REVERSAL")) {
+            jdbc.update("""
+                INSERT INTO financial_journal_entries(entry_number, business_date, original_business_date,
+                    occurred_at_utc, posted_at_utc, source_type, source_id, posting_kind, currency, description,
+                    late_posting, total_debit, total_credit, detail_json, provider_event_id, reversal_of_entry_id)
+                SELECT concat(?, id), DATE '2026-07-10', DATE '2026-07-10', received_at_utc, received_at_utc,
+                    'PAYMENT_PROVIDER_EVENT', id, ?, 'VND', 'QA', false, amount, amount, '{}'::jsonb, id,
+                    (SELECT j.id FROM financial_journal_entries j WHERE j.source_type = 'PAYMENT_PROVIDER_EVENT'
+                      AND j.source_id = e.id AND j.posting_kind = 'PROVIDER_CASH_OBSERVED')
+                FROM payment_provider_events e WHERE id IN ('in','out')
+                """, posting, posting);
+            if (posting.equals("REVERSAL")) break;
+            var row = repository.cashFlow(period, StatisticsGranularity.DAY, null).get(0);
+            assertThat(row.grossCashInflow()).isEqualByComparingTo("50000");
+            assertThat(row.unclassifiedCashOutflow()).isEqualByComparingTo("50000");
+            assertThat(repository.ledger(period, null, null, null, 0, 25).content()).hasSize(2);
+            assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY).get(0).unmatchedTransferCount()).isEqualTo(1);
+            assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY).get(0).unmatchedTransferReviewCount()).isZero();
+            jdbc.update("UPDATE payment_provider_events SET status = 'PROCESSED' WHERE id = 'in'");
+            assertThat(repository.cashFlow(period, StatisticsGranularity.DAY, null).get(0).grossCashInflow())
+                    .isEqualByComparingTo("0");
+            jdbc.update("""
+                    INSERT INTO payment_refunds(id, provider_event_id, source_type, source_key, provider, channel,
+                        status, amount, requested_amount, request_id, refund_code, created_at)
+                    VALUES ('unmatched', 'in', 'UNMATCHED_TRANSFER', 'unmatched:in', 'SEPAY',
+                        'MANUAL_BANK_TRANSFER', 'REQUESTED', 50000, 50000, 'req-in', 'RF0000000000000001',
+                        TIMESTAMP '2026-07-10 10:01:00')
+                    """);
+            assertThat(repository.cashFlow(period, StatisticsGranularity.DAY, null).get(0).grossCashInflow())
+                    .isEqualByComparingTo("50000");
+            assertThat(repository.ledger(period, null, null, null, 0, 25).content()).hasSize(2);
+            assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY).get(0).unmatchedTransferCount()).isEqualTo(1);
+            var pending = repository.moneyFlow(period, StatisticsGranularity.DAY).get(0);
+            assertThat(pending.unmatchedTransferReviewCount()).isZero();
+            assertThat(pending.pendingUnmatchedRefundCount()).isEqualTo(1);
+        }
+        assertThat(repository.cashFlow(period, StatisticsGranularity.DAY, null)).isEmpty();
+        assertThat(repository.ledger(period, null, null, null, 0, 25).content()).isEmpty();
+        assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY)).isEmpty();
+    }
+
+    @Test
     void completedUnlinkedRefundsAppearByRefundCodeOnlyInRefundAndNetCards() {
         var source = freshDataSource();
         var jdbc = new JdbcTemplate(source);
@@ -106,6 +164,39 @@ class BusinessStatisticsQueryMigrationIT {
                 assertThat(row.amounts().netRevenue()).isEqualByComparingTo("-50000");
             });
         }
+    }
+
+    @Test
+    void unverifiedBankReceiptsDoNotContributeToEitherSideOfCashFlow() {
+        var source = freshDataSource();
+        var jdbc = new JdbcTemplate(source);
+        var repository = new BusinessStatisticsQueryRepository(new NamedParameterJdbcTemplate(source));
+        var day = LocalDate.of(2026, 7, 10);
+        var period = StatisticsPeriod.resolve(day, day, Clock.systemUTC());
+        for (String reason : SePayEvidence.WITHHELD) {
+            for (String type : List.of("in", "out")) {
+                String id = reason + "-" + type;
+                jdbc.update("""
+                        INSERT INTO payment_provider_events(
+                            id, provider, provider_event_id, dedup_key, status, last_error, payload_hash,
+                            transfer_type, amount, provider_occurred_at_utc, received_at_utc, created_at)
+                        VALUES (?, 'SEPAY', ?, ?, 'REVIEW_REQUIRED', ?, repeat('c', 64), ?, 10000,
+                            TIMESTAMPTZ '2026-07-10 03:00:00Z', TIMESTAMPTZ '2026-07-10 03:00:05Z',
+                            TIMESTAMP '2026-07-10 10:00:05')
+                        """, id, id, id, reason, type);
+            }
+        }
+        assertThat(repository.cashFlow(period, StatisticsGranularity.DAY, null)).isEmpty();
+        assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY)).isEmpty();
+        assertThat(repository.ledger(period, null, null, null, 0, 25).content()).isEmpty();
+        jdbc.update("UPDATE payment_provider_events SET last_error = NULL WHERE last_error = ? AND transfer_type = 'in'",
+                SePayEvidence.INVALID_WEBHOOK);
+        var row = repository.cashFlow(period, StatisticsGranularity.DAY, null).get(0);
+        assertThat(row.grossCashInflow()).isEqualByComparingTo("10000");
+        assertThat(row.unclassifiedCashOutflow()).isZero();
+        assertThat(repository.ledger(period, null, null, null, 0, 25).content()).hasSize(1);
+        assertThat(repository.moneyFlow(period, StatisticsGranularity.DAY).get(0)
+                .unmatchedTransferCount()).isEqualTo(1);
     }
 
     @Test

@@ -2636,11 +2636,38 @@ class ReservationScenarioIntegrationTest {
     }
 
     @Test
+    void incompleteNoticeNeverDoublesCashOrReleasesAnotherDebit() {
+        var r = cancelledAdvance(false);
+        var manager = userRepository.save(admin());
+        var debit = observedConflict(r, manager);
+        var stale = conclusion(r, debit, ReviewBankDebitRequest.Finding.NOT_DEBITED, traceNumber());
+        var other = outgoingFor(r);
+        other.setStatus(PaymentProviderEventStatus.REVIEW_REQUIRED);
+        other.setLastError(com.hotel.backend.constant.SePayEvidence.INVALID_WEBHOOK);
+        other.setMerchantAccountId(debit.getMerchantAccountId());
+        other.setRefundAttempt(debit.getRefundAttempt());
+        other.setProviderTxnId(null);
+        other.setProviderEventId("missing-" + suffix());
+        other.setCompactPayloadHash("b".repeat(64));
+        paymentProviderEventRepository.saveAndFlush(other);
+        var view = paymentRefundService.getManualDetails(r.getId()).getDebitReview();
+        assertEquals(2, view.debits().size());
+        assertEquals(r.getAmount().longValue(), view.unallocated());
+        assertTrue(view.debits().stream().anyMatch(d -> d.awaitingEvidence() && !d.supportingNotice()));
+        assertThrows(AppException.class, () -> paymentRefundService.reviewDebit(r.getId(), stale, manager));
+        var latest = conclusion(r, debit, ReviewBankDebitRequest.Finding.NOT_DEBITED, traceNumber());
+        assertThrows(AppException.class, () -> paymentRefundService.reviewDebit(r.getId(), latest, manager));
+        assertTrue(paymentProviderEventRepository.blocksPayout(r));
+        assertEquals(0, postedRefunds(r.getId()));
+    }
+
+    @Test
     void cancellationDebitCannotDisappearFromReviewByIgnoringIt() {
         var r = cancelledAdvance(false);
         var manager = userRepository.save(admin());
         var debit = observedConflict(r,manager);
         var request = new SePayEventIgnoreRequest();
+        request.setEventVersion(debit.getVersion());
         request.setReason("Đã kiểm tra thủ công");
         assertThrows(AppException.class, () -> bankService.ignoreReviewEvent(debit.getId(),request,manager));
         assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED,debit.getStatus());

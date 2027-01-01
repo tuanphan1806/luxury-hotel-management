@@ -41,11 +41,14 @@ final class PayoutAuthority {
 
     static Instant payoutTime(PaymentRefund refund) {
         var now = Instant.now();
-        // Cancellation QR verification lives in JSON, but the start column stores
-        // microseconds. Use the same precision so a reload cannot reorder them
-        // or round the start past an immediate report. Keep the report itself exact.
-        return CancellationPayee.applies(refund) && !refund.requiresCashClaim()
-                ? now.truncatedTo(java.time.temporal.ChronoUnit.MICROS) : now;
+        // Cancellation QR verification in JSON must agree with the persisted start.
+        return CancellationPayee.applies(refund) && !refund.requiresCashClaim() ? payoutStart(now) : now;
+    }
+
+    static Instant payoutStart(Instant now) {
+        // Never let the database round a start into the future. Keep the actual
+        // report, expiry, revocation and cash verification timestamps exact.
+        return now.truncatedTo(java.time.temporal.ChronoUnit.MICROS);
     }
 
     static boolean validAt(PaymentRefund r, Instant at) {

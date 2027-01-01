@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.WalkInPaymentOption;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
@@ -60,6 +61,7 @@ public class CreateWalkInCheckedInRequest {
     private WalkInPaymentOption paymentOption;
 
     @Positive(message = "Số tiền thanh toán phải lớn hơn 0")
+    @JsonDeserialize(using = ExactIntegerDeserializer.class)
     private Long paymentAmount;
 
     // Keep the serialized form of historical, already accepted commands.

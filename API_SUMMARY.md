@@ -207,7 +207,8 @@ Base path: `/api/reservations`
 | PATCH | `/api/reservations/confirm/{id}` | Path `id`, header `Idempotency-Key` | Xac nhan dat phong, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/check-in/{id}` | Body `List<AssignRoomRequest>`, header `Idempotency-Key` | Gan du Room dung RoomType/quantity, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/check-out/{id}` | Path `id`, header `Idempotency-Key` | Check-out, yeu cau `ADMIN`/`STAFF` |
-| PATCH | `/api/reservations/check-out/{id}/discount` | `Idempotency-Key`, body `discountAmount` (VND), `expectedTotalAmount`, `reservationVersion`, `paymentRevision` từ đối soát | `ADMIN`/`STAFF` đặt lại mức giảm cho cả đơn đang ở, 0 để bỏ. Đối soát trả về `discountAmount` và `maxDiscountAmount`. |
+| PATCH | `/api/reservations/check-out/{id}/additional-fee` | `Idempotency-Key`, body `additionalFee` (VND), `reasonCode`, `reason`, `reservationVersion`, `paymentRevision`, `expectedTotalAmount`, `expectedAdditionalFee` | `ADMIN`/`STAFF` thay thế phụ phí. Lấy mốc từ `GET /api/reservations/{id}/checkout-reconciliation` (`requiredAmount` và `checkoutAdditionalFee` tương ứng với hai trường `expected`). Lệnh mới thiếu mốc hoặc dùng mốc cũ trả 409. Tải lại bảng kê trước khi xác nhận lại. |
+| PATCH | `/api/reservations/check-out/{id}/discount` | `Idempotency-Key`, body `discountAmount` (VND), `expectedTotalAmount`, `reservationVersion`, `paymentRevision` từ đối soát | `ADMIN`/`STAFF` đặt lại mức giảm cho cả đơn đang ở, 0 để bỏ. Giá trị `expectedTotalAmount` và `reservationVersion` phải là số nguyên. Phần lẻ hoặc tổng sau điều chỉnh vượt 9.999.999.999 VND bị từ chối với 400. Mốc hợp lệ nhưng đã cũ vẫn trả 409. Đối soát trả về `discountAmount` và `maxDiscountAmount`. |
 | GET | `/api/reservations/{id}/final-payment` | Path `id` | Tinh so tien thanh toan cuoi |
 | GET | `/api/reservations` | Khong co | Lay tat ca dat phong, yeu cau `ADMIN`/`STAFF` |
 | PATCH | `/api/reservations/{id}` | Body `UpdateReservationRequest` | Cap nhat dat phong |
@@ -221,6 +222,7 @@ Base path: `/api/payments`
 | POST | `/api/payments/create` | Body `PaymentRequest` voi `provider: "SEPAY"`; header `Idempotency-Key`; guest gui `X-Guest-Token` | Tao/tra lai giao dich SePay VietQR `PENDING`; backend tu tinh so tien. Tra canonical UTC fields song song alias local |
 | POST | `/api/payments/sepay/webhook` | JSON gốc, `X-SePay-Signature` và `X-SePay-Timestamp` khi dùng HMAC, hoặc `Authorization: Apikey <key>` khi cấu hình API key | Xác thực sự kiện tiền vào và tiền ra. Cùng một giao dịch chỉ được ghi sổ một lần. |
 | GET | `/api/payments/sepay/events/review` | Khong co | Staff/Admin lay cac receipt SePay `REVIEW_REQUIRED` chua ghep duoc payment; response `no-store` |
+| PATCH | `/api/payments/sepay/events/{eventId}/ignore` | `Idempotency-Key`, body `reason`, `eventVersion` từ `GET /api/payments/sepay/events/{eventId}` | `ADMIN`/`STAFF` bỏ qua chứng từ đủ điều kiện. Thiếu phiên bản trả 400, phiên bản đã cũ trả 409. Đọc lại chứng từ trước khi quyết định. Việc bỏ qua không xóa nghĩa vụ hoàn tiền. |
 | GET | `/api/payments/result/{transactionId}` | UUID giao dich noi bo | Public polling cho trang ket qua; tra status, amount/expectedAmount/receivedAmount va thong tin VietQR neu la SePay |
 | POST | `/api/payments/cash` | Body `PaymentRequest`, header `Idempotency-Key` | Staff/Admin ghi nhan tien mat tai quay |
 | GET | `/api/payments/{transactionId}` | Path `transactionId` | Lay chi tiet giao dich |
@@ -252,7 +254,9 @@ Base path: `/api/payments`
 - Thua tien: payment thanh cong trong pham vi con phai thu va tao hoan thu cong phan thua; checkout bi chan den khi khoan hoan bat buoc hoan tat.
 - Tien den muon khi payment/reservation khong con du dieu kien: khong credit reservation, chuyen `REFUND_PENDING` va tao hoan thu cong toan bo.
 - Lan chuyen thu hai cho payment da `SUCCESS`, `REFUND_PENDING` hoac `REFUNDED` duoc ghi thanh giao dich bo sung rieng va dua toan bo vao hang doi hoan; khong cong them vao reservation.
-- Với `out`, đúng tài khoản chi, một mã `RF` trong nội dung chuyển và đúng số tiền sẽ tự hoàn tất khoản chờ (`SUCCEEDED`). Giao dịch sai mã hoặc sai tiền vào hàng đợi đối soát. Cấu hình webhook cho cả hai chiều, giữ `LP` cho tiền vào và `RF` cho tiền hoàn. Ứng dụng tạo mã hoàn bằng `RF` theo sau bởi 16 ký tự hệ thập lục phân.
+- Các thông báo cùng ID được so sánh cả khi chưa xác định được phiếu. Mã tham chiếu ngân hàng được so sánh sau khi bỏ khoảng trắng hai đầu và chuẩn hóa chữ hoa. Giữ nguyên giá trị gốc trên chứng từ. Một tham chiếu riêng lẻ không đủ để gộp hai giao dịch.
+- Với `out`, chứng từ đầy đủ khớp tài khoản chi, một mã `RF`, phiên bản người nhận và số tiền có thể tự hoàn tất khoản chờ đủ điều kiện (`SUCCEEDED`) khi các thông báo liên quan không mâu thuẫn. Giao dịch sai mã hoặc sai tiền vào hàng đợi đối soát. Cấu hình webhook cho cả hai chiều, giữ `LP` cho tiền vào và `RF` cho tiền hoàn. Ứng dụng tạo mã hoàn bằng `RF` theo sau bởi 16 ký tự hệ thập lục phân.
+- Thông báo thiếu ID hoặc chiều có thể giữ phiếu để kiểm tra. Nhiều mã hoàn trên cùng báo nợ không tự chọn phiếu để chi. Khi có mâu thuẫn hoặc khoản ra liên quan còn chưa phân bổ, kiểm tra chứng từ gốc trước khi thao tác tiếp. Mở dự phòng và xác nhận thủ công vẫn phải qua kiểm tra này.
 
 ### Reconciliation SePay
 

@@ -10,6 +10,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CancellationPayeeTest {
     @Test
+    void cashStartCannotRoundPastTheFirstReportOrAllowAnEarlierReport() {
+        var r = sample("cash-start");
+        r.setSourceType(RefundSourceType.UNMATCHED_TRANSFER);
+        r.setCancellationId(null);
+        var instant = Instant.parse("2026-05-04T01:02:03.999999900Z");
+        var start = PayoutAuthority.payoutStart(instant);
+        assertEquals(Instant.parse("2026-05-04T01:02:03.999999Z"), start);
+        r.setPayoutStartedAt(start);
+        assertTrue(PayoutAuthority.occurredUnderAuthority(r, instant));
+        assertFalse(PayoutAuthority.occurredUnderAuthority(r, start.minusNanos(1)));
+    }
+
+    @Test
     void previousJsonHasNoCancellationAndPaidLegacyStaysAnonymous() throws Exception {
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
         var evidence = mapper.readValue("{\"payment\":\"old\",\"amount\":500000,\"revoked\":false}",PayoutEvidence.class);

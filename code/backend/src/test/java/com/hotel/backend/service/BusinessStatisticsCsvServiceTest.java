@@ -57,6 +57,8 @@ class BusinessStatisticsCsvServiceTest {
                                 LocalDate.of(2026, 8, 1),
                                 totals, invoices)),
                         0,
+                        0,
+                        0,
                         BigDecimal.ZERO,
                         Instant.parse("2026-07-31T17:00:00Z")));
         when(moneyReportService.reservationMoney(

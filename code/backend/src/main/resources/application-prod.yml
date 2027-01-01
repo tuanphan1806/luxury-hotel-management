@@ -88,4 +88,4 @@ sepay:
   webhook-secret: ${SEPAY_WEBHOOK_HMAC_SECRET:${SEPAY_WEBHOOK_SECRET:}}
   refund-webhook-timeout-minutes: ${SEPAY_REFUND_WEBHOOK_TIMEOUT_MINUTES:45}
   api-access-token: ${SEPAY_API_ACCESS_TOKEN:}
-  reconciliation-enabled: ${SEPAY_RECONCILIATION_ENABLED:true}
+  reconciliation-enabled: ${SEPAY_RECONCILIATION_ENABLED:false}

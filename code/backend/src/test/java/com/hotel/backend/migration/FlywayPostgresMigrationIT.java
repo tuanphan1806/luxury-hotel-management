@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class FlywayPostgresMigrationIT {
 
-    private static final String LATEST_VERSION = "47.9";
+    private static final String LATEST_VERSION = "47.13";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -55,6 +55,11 @@ class FlywayPostgresMigrationIT {
 
         try (Connection connection = POSTGRES.createConnection("")) {
             assertTableExists(connection, "reservation_cancellations");
+            assertColumn(connection, "payment_provider_events", "verified_receipt_hash");
+            assertColumn(connection, "payment_provider_events", "compact_payload_hash");
+            assertColumn(connection, "payment_provider_events", "mixed_refund_hash");
+            for (String fact : java.util.List.of("amount", "reference", "time", "direction", "attempt"))
+                assertColumn(connection, "payment_provider_events", "supplement_" + fact);
             assertColumn(connection, "reservation_rooms", "settlement_terms");
             assertColumn(connection, "payment_transactions", "stay_tender");
             assertColumn(connection, "payment_transactions", "cash_origin");
@@ -1534,6 +1539,64 @@ class FlywayPostgresMigrationIT {
              ResultSet resultSet = statement.executeQuery()) {
             assertThat(resultSet.next()).isTrue();
             assertThat(resultSet.getString("provider")).isEqualTo("VNPAY");
+        }
+    }
+
+    @Test
+    void upgradeIndexesOnlyUnresolvedConflictingRefundRevisions() throws Exception {
+        var previous = flyway("47.11");
+        previous.clean();
+        previous.migrate();
+        try (var connection = POSTGRES.createConnection(""); var statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    INSERT INTO payment_provider_events
+                        (id,provider,provider_event_id,dedup_key,status,payload_hash,compact_payload_hash,
+                         amount,transfer_type,payment_code,last_error)
+                    SELECT name,'SEPAY',name,name,state,repeat('a',64),repeat('b',64),
+                           35000,direction,'RF1234567890123456',reason
+                    FROM (VALUES
+                        ('conflict','REVIEW_REQUIRED','out','SEPAY_RECEIPT_CONFLICT'),
+                        ('known','REVIEW_REQUIRED','out','SEPAY_RECEIPT_CONFLICT'),
+                        ('inbound','REVIEW_REQUIRED','in','SEPAY_RECEIPT_CONFLICT'),
+                        ('partial','REVIEW_REQUIRED','out','SEPAY_INVALID_WEBHOOK'),
+                        ('paid','PROCESSED','out','SEPAY_RECEIPT_CONFLICT')
+                    ) AS v(name,state,direction,reason)
+                    """);
+            statement.executeUpdate("INSERT INTO sepay_disputed_refunds VALUES ('known','RF1234567890123456')");
+            flyway().migrate();
+            try (var row = statement.executeQuery("""
+                    SELECT string_agg(event_id, ',' ORDER BY event_id) FROM sepay_disputed_refunds
+                    WHERE refund_code='RF1234567890123456'
+                    """)) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("conflict,known");
+            }
+        }
+    }
+
+    @Test
+    void upgradeDoesNotCertifyHistoricalProviderAmounts() throws Exception {
+        var previous = flyway("47.9");
+        previous.clean();
+        previous.migrate();
+        try (var connection = POSTGRES.createConnection(""); var statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    INSERT INTO payment_provider_events
+                    (id,provider,provider_event_id,dedup_key,status,payload_hash,amount,transfer_type)
+                    VALUES ('old-in','SEPAY','1234','old-key','PROCESSING',repeat('a',64),50000,'in')
+                    """);
+            flyway().migrate();
+            try (var row = statement.executeQuery("""
+                    SELECT amount, status, payload_hash, verified_receipt_hash, compact_payload_hash
+                    FROM payment_provider_events WHERE id='old-in'
+                    """)) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong(1)).isEqualTo(50000L);
+                assertThat(row.getString(2)).isEqualTo("PROCESSING");
+                assertThat(row.getString(3)).isEqualTo("a".repeat(64));
+                assertThat(row.getString(4)).isNull();
+                assertThat(row.getString(5)).isNull();
+            }
         }
     }
 

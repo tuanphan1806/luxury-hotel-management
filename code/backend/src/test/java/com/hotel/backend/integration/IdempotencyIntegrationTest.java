@@ -107,6 +107,26 @@ class IdempotencyIntegrationTest {
     }
 
     @Test
+    void successfulLegacyFeeCanReplayButCannotAuthorizeNewFeeCommand() {
+        String key = UUID.randomUUID().toString();
+        var old = Map.of("additionalFee", 50000L, "reasonCode", "CLEANING", "reason", "QA");
+        assertThat(execute(key, Map.of("reservationId", 42L, "request", old), () -> "42")).isEqualTo("42");
+        var request = new com.hotel.backend.dto.request.CheckoutRefundRequest();
+        request.setAdditionalFee(50000L);
+        request.setReasonCode("CLEANING");
+        request.setReason("QA");
+        assertThat(execute(key, Map.of("reservationId", 42L, "request", request), () -> "must-not-run"))
+                .isEqualTo("42");
+        request.setReservationVersion(1L);
+        request.setExpectedAdditionalFee(0L);
+        request.setPaymentRevision("updated");
+        request.setExpectedTotalAmount(100000L);
+        assertThatThrownBy(() -> execute(key, Map.of("reservationId", 42L, "request", request), () -> "must-not-run"))
+                .isInstanceOf(com.hotel.backend.exception.AppException.class);
+        assertThat(repository.count()).isEqualTo(1);
+    }
+
+    @Test
     void sameLogicalPayloadWithDifferentObjectKeyOrderReplaysResult() {
         String key = UUID.randomUUID().toString();
         AtomicInteger executions = new AtomicInteger();

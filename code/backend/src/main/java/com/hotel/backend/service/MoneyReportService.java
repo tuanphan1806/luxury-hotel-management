@@ -66,6 +66,8 @@ public class MoneyReportService {
         MoneyAccumulator total = new MoneyAccumulator();
         var invoices = MoneyReportResponse.InvoiceSummary.EMPTY;
         long unmatchedCount = 0L;
+        long reviewCount = 0L;
+        long pendingRefundCount = 0L;
         BigDecimal unmatchedAmount = BigDecimal.ZERO;
         LocalDate bucket = granularity.bucketStart(range.from());
         LocalDate rangeEndExclusive = range.to().plusDays(1);
@@ -92,6 +94,8 @@ public class MoneyReportService {
             invoices = invoices.plus(bucketInvoices);
             if (row != null) {
                 unmatchedCount += row.unmatchedTransferCount();
+                reviewCount += row.unmatchedTransferReviewCount();
+                pendingRefundCount += row.pendingUnmatchedRefundCount();
                 unmatchedAmount = unmatchedAmount.add(
                         money(row.unmatchedTransferAmount()));
             }
@@ -107,6 +111,8 @@ public class MoneyReportService {
                 invoices,
                 List.copyOf(periods),
                 unmatchedCount,
+                reviewCount,
+                pendingRefundCount,
                 unmatchedAmount,
                 clock.instant());
     }

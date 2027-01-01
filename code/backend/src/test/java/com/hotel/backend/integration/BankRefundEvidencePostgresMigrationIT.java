@@ -11,6 +11,7 @@ import com.hotel.backend.service.PaymentRefundService;
 import com.hotel.backend.service.SePayService;
 import com.hotel.backend.service.RefundDataCipher;
 import com.hotel.backend.repository.PaymentProviderEventRepository;
+import com.hotel.backend.repository.PaymentRefundRepository;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.constant.UserStatus;
@@ -51,6 +52,7 @@ class BankRefundEvidencePostgresMigrationIT {
     }
 
     @Autowired PaymentProviderEventRepository events;
+    @Autowired PaymentRefundRepository refundRows;
     @Autowired PaymentRefundService refunds;
     @Autowired SePayService sePay;
     @Autowired RefundDataCipher cipher;
@@ -65,6 +67,56 @@ class BankRefundEvidencePostgresMigrationIT {
     }
 
     private enum Order { BEFORE_HOLD, BETWEEN_READS, ROLLBACK }
+
+    @Test
+    void standaloneBankRefundReadsCommittedVersionOnlyAfterWaitingForTheWriter() throws Exception {
+        String id = "qa-bank-lock";
+        db.update("""
+                insert into payment_provider_events(id,provider,provider_event_id,dedup_key,status,payload_hash,
+                        transfer_type,amount) values(?, 'SEPAY', ?, ?, 'IGNORED', repeat('0',64), 'in', 35000)
+                """, id, id, id);
+        db.update("""
+                insert into payment_refunds(id,provider_event_id,provider,channel,status,request_id,
+                        refund_code,requested_amount,amount)
+                values(?,?,'SEPAY','MANUAL_BANK_TRANSFER','AWAITING_CUSTOMER_INFO',?,'RF0000000000009941',35000,35000)
+                """, id, id, id);
+        var tx = new TransactionTemplate(transactions);
+        var pool = Executors.newSingleThreadExecutor();
+        var readerPid = new CompletableFuture<Integer>();
+        var result = new CompletableFuture<Long>();
+        try {
+            var committed = tx.execute(status -> {
+                var writer = connection();
+                var version = db.queryForObject(
+                        "update payment_refunds set version=version+1 where id=? returning version", Long.class, id);
+                pool.submit(() -> {
+                    try {
+                        result.complete(tx.execute(reader -> {
+                            readerPid.complete(connection().pid());
+                            refunds.holdRecipientCorrectionForMismatchedDebit(id);
+                            return refundRows.findById(id).orElseThrow().getVersion();
+                        }));
+                    } catch (Throwable failure) {
+                        result.completeExceptionally(failure);
+                    }
+                });
+                int pid = readerPid.orTimeout(10, TimeUnit.SECONDS).join();
+                assertNotEquals(writer.pid(), pid);
+                long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!Boolean.TRUE.equals(db.queryForObject("select ? = any(pg_blocking_pids(?))",
+                        Boolean.class, writer.pid(), pid))) {
+                    assertFalse(result.isDone(), "The second transaction did not wait for the refund");
+                    assertTrue(System.nanoTime() < stop, "No database lock wait was observed");
+                    java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                }
+                System.out.println("Bank refund lock wait confirmed writer=" + writer.pid() + " reader=" + pid);
+                return version;
+            });
+            assertEquals(committed, result.get(10, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 
     @Test
     void originalMemoCannotCreateAGapBetweenTheTwoDebitChecks() throws Exception {
@@ -114,7 +166,7 @@ class BankRefundEvidencePostgresMigrationIT {
                 insert into payment_provider_events(id,provider,provider_event_id,provider_txn_id,dedup_key,status,
                     payload_hash,received_at_utc,provider_occurred_at_utc,merchant_account_id,transfer_type,amount,
                     message,next_retry_at_utc,processing_attempts)
-                values(?,'SEPAY',?,?,?,'FAILED_RETRYABLE',?,now(),now(),?,'out',?,
+                values(?,'SEPAY',?,?,?,'FAILED_RETRYABLE',?,now(),timestamptz '2026-07-18 10:30:00+07',?,'out',?,
                     'Đã nhận sự kiện từ sepay_webhook',now()+interval '1 hour',2)
                 """, out, String.valueOf(event), String.valueOf(event), out, digest, sePay.configuredMerchantAccountId(), amount);
         assertNull(refunds.getManualDetails(id).getRefundQrCodeUrl());

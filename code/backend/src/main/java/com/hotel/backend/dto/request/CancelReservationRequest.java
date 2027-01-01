@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
- 
+
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.RefundChannel;
 import jakarta.validation.Valid;
@@ -27,6 +28,7 @@ public class CancelReservationRequest {
      * refund amount.
      */
     @Min(value = 0, message = "Phí phạt hủy không được âm")
+    @JsonDeserialize(using = ExactIntegerDeserializer.class)
     private Long cancellationPenaltyAmount;
 
     @Size(max = 80, message = "Mã lý do phạt không được quá 80 ký tự")

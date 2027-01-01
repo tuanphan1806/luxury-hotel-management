@@ -3,6 +3,8 @@ package com.hotel.backend.entity;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import jakarta.persistence.Column;
+import jakarta.persistence.CollectionTable;
+import jakarta.persistence.ElementCollection;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
@@ -25,6 +27,8 @@ import org.hibernate.annotations.UpdateTimestamp;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 @Entity
 @Table(name = "payment_provider_events", uniqueConstraints = {
@@ -83,6 +87,23 @@ public class PaymentProviderEvent {
     @Column(name = "payload_hash", nullable = false, length = 64)
     private String payloadHash;
 
+    /** Digest of the exact evidence validated before a worker can take over. */
+    @Column(name = "verified_receipt_hash", length = 64)
+    private String verifiedReceiptHash;
+
+    /** Supplemental digest only. Webhook authentication always uses the original bytes. */
+    @Column(name = "compact_payload_hash", length = 64)
+    private String compactPayloadHash;
+
+    /** Original RF/TK pairs in a multi-refund memo. The hold set can grow on later conflicts. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @Column(name = "mixed_refund_hash", length = 64)
+    private String mixedRefundHash;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @jakarta.persistence.Embedded
+    private SePaySupplement supplement;
+
     @Column(name = "transfer_type", length = 10)
     private String transferType;
 
@@ -97,6 +118,15 @@ public class PaymentProviderEvent {
 
     @Column(name = "refund_attempt", length = 48)
     private String refundAttempt;
+
+    /** Never mutate paymentCode or a completed receipt to represent disputed payouts. */
+    @Builder.Default
+    @ElementCollection
+    @CollectionTable(name = "sepay_disputed_refunds", joinColumns = @JoinColumn(name = "event_id"))
+    @Column(name = "refund_code", nullable = false, length = 18)
+    @org.hibernate.annotations.BatchSize(size = 50)
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Set<String> disputedRefundCodes = new LinkedHashSet<>();
 
     @Column(name = "provider_occurred_at", length = 40)
     private String providerOccurredAt;

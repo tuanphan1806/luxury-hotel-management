@@ -6,6 +6,7 @@ import java.time.LocalDateTime;
 /** One reservation line, repeated only for distinct rooms explicitly assigned in advance. */
 public interface RoomDemandPeriod {
     Long getLineId();
+    String getReservationCode();
     Long getRoomTypeId();
     Long getAssignedRoomId();
     LocalDateTime getStartsAt();

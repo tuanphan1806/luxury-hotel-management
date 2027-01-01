@@ -4,8 +4,6 @@ import com.hotel.backend.constant.AssignStatus;
 import com.hotel.backend.entity.ReservationRoom;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.jpa.repository.Lock;
-import jakarta.persistence.LockModeType;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
@@ -44,8 +42,18 @@ public interface ReservationRoomRepository extends JpaRepository<ReservationRoom
     boolean existsByRoomIdAndStatusIn(Long roomId, List<AssignStatus> statuses);
     boolean existsByRoomId(Long roomId);
 
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    Optional<ReservationRoom> findFirstByRoomIdAndStatus(Long roomId, AssignStatus status);
+    // A checked-in stay can have no secondary departure row. Lock the owning
+    // row first so Hibernate never tries to lock a missing departure record.
+    @Query(value = """
+        SELECT id FROM reservation_rooms
+        WHERE room_id = :roomId AND status = :status
+        ORDER BY id LIMIT 1 FOR UPDATE
+        """, nativeQuery = true)
+    Optional<Long> lockFirstStayId(@Param("roomId") Long roomId, @Param("status") String status);
+
+    default Optional<ReservationRoom> findFirstByRoomIdAndStatus(Long roomId, AssignStatus status) {
+        return lockFirstStayId(roomId, status.name()).flatMap(this::findById);
+    }
 
     @Query("""
         SELECT rrt.reservation.id
