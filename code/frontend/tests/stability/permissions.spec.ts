@@ -59,8 +59,17 @@ test('simultaneous refresh attempts consume a cookie exactly once', async ({requ
   const rotate=()=>request.post(url,{headers:{Cookie:'refreshToken='+cookie!.value}});
   const responses=await Promise.all([rotate(),rotate()]);
   expect(responses.filter(r=>r.status()===200)).toHaveLength(1);
-  expect(responses.filter(r=>r.status()>=400 && r.status()<500)).toHaveLength(1);
-  expect((await rotate()).ok()).toBe(false);
+  const stale=responses.find(r=>r.status()===401);
+  expect(stale).toBeDefined();
+  // The browser applies Set-Cookie even to a late 401. Force one more stale
+  // request after both replies to also cover the winner arriving first.
+  for (const response of [stale!,await rotate()]) {
+    expect(response.status()).toBe(401);
+    expect(response.headersArray().some(h=>h.name.toLowerCase()==='set-cookie' && /^refreshToken=/i.test(h.value))).toBe(false);
+  }
+  const next=(await request.storageState()).cookies.find(c=>c.name==='refreshToken');
+  expect(Boolean(next?.value && next.value!==cookie!.value)).toBe(true);
+  expect((await request.post(url)).status()).toBe(200);
 });
 
 test('an old tab cannot log out the next employee using a different refresh cookie',async({request})=>{

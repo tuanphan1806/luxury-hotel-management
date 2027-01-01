@@ -166,7 +166,15 @@ class AuthenticationFlowIntegrationTest {
         assertThat(rotatedRefreshCookie.getValue()).isNotEqualTo(firstRefreshCookie.getValue());
 
         assertRejectedRefresh(firstRefreshCookie, Level.WARN,
-                "Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại");
+                "Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại", false);
+
+        // The delayed rejection must leave the cookie from the winning request usable.
+        var next = mockMvc.perform(post("/auth/refresh-token").cookie(rotatedRefreshCookie))
+                .andExpect(status().isOk())
+                .andExpect(cookie().httpOnly("refreshToken", true))
+                .andReturn().getResponse();
+        rotatedRefreshCookie = next.getCookie("refreshToken");
+        rotatedAccessToken = json(next.getContentAsString()).path("accessToken").asText();
 
         mockMvc.perform(post("/auth/logout")
                         .header("Authorization", "Bearer " + rotatedAccessToken)
@@ -219,6 +227,11 @@ class AuthenticationFlowIntegrationTest {
     }
 
     private void assertRejectedRefresh(Cookie refresh, Level expectedLevel, String message) throws Exception {
+        assertRejectedRefresh(refresh, expectedLevel, message, true);
+    }
+
+    private void assertRejectedRefresh(Cookie refresh, Level expectedLevel, String message, boolean clearsCookie)
+            throws Exception {
         var logger = (Logger) LoggerFactory.getLogger(GlobalExceptionHandler.class);
         var originalLevel = logger.getLevel();
         var logs = new ListAppender<ILoggingEvent>();
@@ -228,10 +241,8 @@ class AuthenticationFlowIntegrationTest {
             logger.setLevel(Level.DEBUG);
             var request = post("/auth/refresh-token");
             if (refresh != null) request.cookie(refresh);
-            mockMvc.perform(request)
+            var rejected = mockMvc.perform(request)
                     .andExpect(status().isUnauthorized())
-                    .andExpect(cookie().maxAge("refreshToken", 0))
-                    .andExpect(cookie().httpOnly("refreshToken", true))
                     .andExpect(jsonPath("$.success").value(false))
                     .andExpect(jsonPath("$.status").value(401))
                     .andExpect(jsonPath("$.error").value("Unauthorized"))
@@ -239,6 +250,12 @@ class AuthenticationFlowIntegrationTest {
                     .andExpect(jsonPath("$.path").value("/auth/refresh-token"))
                     .andExpect(jsonPath("$.accessToken").doesNotExist())
                     .andExpect(jsonPath("$.refreshToken").doesNotExist());
+            if (clearsCookie) {
+                rejected.andExpect(cookie().maxAge("refreshToken", 0))
+                        .andExpect(cookie().httpOnly("refreshToken", true));
+            } else {
+                rejected.andExpect(cookie().doesNotExist("refreshToken"));
+            }
             assertThat(logs.list).extracting(ILoggingEvent::getLevel).containsExactly(expectedLevel);
             if (refresh != null && !refresh.getValue().isBlank()) {
                 assertThat(logs.list.get(0).getFormattedMessage().contains(refresh.getValue())).isFalse();

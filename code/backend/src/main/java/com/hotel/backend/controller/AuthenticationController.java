@@ -12,6 +12,7 @@ import com.hotel.backend.dto.request.UserCreationRequest;
 import com.hotel.backend.dto.request.VerifyEmailRequest;
 import com.hotel.backend.dto.response.TokenResponse;
 import com.hotel.backend.dto.response.ApiResponse;
+import com.hotel.backend.exception.SupersededRefreshTokenException;
 import com.hotel.backend.service.AuthenticationService;
 import com.hotel.backend.service.AuthenticationUserUseCases;
 import com.hotel.backend.service.PasswordResetService;
@@ -95,6 +96,9 @@ public class AuthenticationController {
             TokenResponse tokens = authenticationService.getRefreshToken(bearerToken);
             authCookieService.setRefreshToken(response, tokens.getRefreshToken());
             return ResponseEntity.ok(TokenResponse.builder().accessToken(tokens.getAccessToken()).build());
+        } catch (SupersededRefreshTokenException stale) {
+            // Set-Cookie is unconditional in browsers. A late 401 must not erase the winner.
+            throw stale;
         } catch (RuntimeException exception) {
             authCookieService.clearRefreshToken(response);
             throw exception;
