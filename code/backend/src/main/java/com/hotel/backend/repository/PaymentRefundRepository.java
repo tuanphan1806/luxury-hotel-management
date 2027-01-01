@@ -27,6 +27,11 @@ public interface PaymentRefundRepository extends JpaRepository<PaymentRefund, St
     @Query("SELECT r FROM PaymentRefund r WHERE r.id = :id")
     Optional<PaymentRefund> findByIdForUpdate(@Param("id") String id);
 
+    // PostgreSQL cannot lock the nullable side of a LEFT JOIN. Hibernate
+    // otherwise reads the old version first and only takes the lock afterwards.
+    @Query(value = "SELECT id FROM payment_refunds WHERE id = :id FOR UPDATE", nativeQuery = true)
+    Optional<String> lockStandaloneRefundId(@Param("id") String id);
+
     @Query("""
         SELECT COALESCE(directReservation.id, paymentReservation.id)
         FROM PaymentRefund r

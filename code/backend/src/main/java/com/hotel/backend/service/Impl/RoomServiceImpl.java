@@ -84,7 +84,7 @@ public class RoomServiceImpl implements RoomService {
     public RoomResponse update(Long id, RoomRequest request) {
         log.info("Updating roomId={}", id);
 
-        Room room = getRoomById(id);
+        Room room = lockRoomForCapacity(id, request.getRoomTypeId());
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
 
         ensureRoomHasNoActiveStay(room, "Không thể sửa phòng đang có khách lưu trú");
@@ -96,6 +96,7 @@ public class RoomServiceImpl implements RoomService {
 
         RoomType roomType = getRoomTypeById(request.getRoomTypeId());
 
+        if (!room.getRoomType().getId().equals(roomType.getId())) requireSpareCapacity(room);
         room.setRoomName(request.getRoomName());
         room.setRoomType(roomType);
         room.setFloor(request.getFloor());
@@ -189,7 +190,7 @@ public class RoomServiceImpl implements RoomService {
     @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
         log.info("Deleting roomId={}", id);
-        Room room = getRoomByIdForUpdate(id);
+        Room room = lockRoomForCapacity(id, null);
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
         ensureRoomHasNoActiveStay(room, "Không thể xóa phòng đang có khách lưu trú");
         if (reservationRoomRepository.existsByRoomId(room.getId())) {
@@ -200,6 +201,7 @@ public class RoomServiceImpl implements RoomService {
             throw new AppException(ErrorCode.ROOM_CANNOT_DELETE,
                     "Không thể xóa phòng đã có lịch sử bảo trì; hãy ngừng bán phòng thay vì xóa dữ liệu");
         }
+        requireSpareCapacity(room);
         roomRepository.delete(room);
         roomRepository.flush();
         auditRoom(room, ReservationAuditAction.ROOM_DELETED,
@@ -210,15 +212,8 @@ public class RoomServiceImpl implements RoomService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public RoomResponse setSellable(Long id, RoomSaleRequest request, Long expectedVersion) {
-        // Keep the same type -> room lock order as a walk-in. A QR hold locks
-        // the type too, so it cannot claim the last slot during this check.
-        Long typeId = roomRepository.findAssignmentKeys(Set.of(id)).stream()
-                .findFirst().map(RoomRepository.AssignmentKey::getTypeId)
-                .orElseThrow(() -> new ResourceNotFoundException("Room not found"));
-        roomTypeRepository.findByIdForUpdate(typeId)
-                .orElseThrow(() -> new ResourceNotFoundException("Room type not found"));
-        Room room = getRoomByIdForUpdate(id);
-        if (expectedVersion == null || room.getRoomType() == null || !typeId.equals(room.getRoomType().getId())) {
+        Room room = lockRoomForCapacity(id, null);
+        if (expectedVersion == null) {
             throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Hãy kiểm tra lại thông tin phòng trước khi tiếp tục.");
         }
         checkVersion(room, expectedVersion);
@@ -232,17 +227,7 @@ public class RoomServiceImpl implements RoomService {
                 throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
                         "Không thể ngừng kinh doanh phòng đang được đặt.");
             }
-            // A room under maintenance is already excluded from capacity.
-            if (room.getStatus() != RoomStatus.MAINTENANCE) {
-                int remaining = roomTypeRepository.countAvailableRoomsByType(typeId, false) - 1;
-                int needed = roomInventory.peakCommittedRooms(typeId, now);
-                if (remaining < needed) {
-                    throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
-                            "Nếu ngừng kinh doanh phòng này, chỉ còn " + remaining
-                            + " phòng cùng loại. Các đơn đặt và lượt giữ chỗ còn hiệu lực cần đến "
-                            + needed + " phòng cùng lúc.");
-                }
-            }
+            requireSpareCapacity(room);
         }
 
         var before = RoomViewMapper.auditSnapshot(room);
@@ -422,23 +407,27 @@ public class RoomServiceImpl implements RoomService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public RoomResponse startMaintenance(Long roomId, RoomMaintenanceRequest request) {
-        Room room = getRoomByIdForUpdate(roomId);
+        Room room = lockRoomForCapacity(roomId, null);
         Map<String, Object> oldValue = RoomViewMapper.auditSnapshot(room);
         ensureRoomHasNoActiveStay(room, "Không thể bảo trì phòng đang có khách lưu trú");
         if (room.getStatus() == RoomStatus.MAINTENANCE) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Phòng đã ở trạng thái bảo trì");
         }
+        String warning = maintenanceWarning(room);
         room.setStatus(RoomStatus.MAINTENANCE);
         room.setCleaningStatus(CleaningStatus.DIRTY);
         room.setMaintenanceReason(request.getReason().trim());
         room.setMaintenanceExpectedCompletedDate(request.getExpectedCompletedDate());
         addMaintenanceEntry(room, "Khởi tạo bảo trì", request.getReason().trim());
+        if (warning != null) addMaintenanceEntry(room, "Cần bố trí lại phòng", warning);
         Room saved = roomRepository.save(room);
         auditRoom(saved, ReservationAuditAction.ROOM_UPDATED,
                 "Bắt đầu bảo trì phòng", oldValue, RoomViewMapper.auditSnapshot(saved),
                 Map.of("operation", "START_MAINTENANCE", "reason", request.getReason().trim()));
         roomRepository.flush();
-        return RoomResponse.from(saved);
+        var response = RoomResponse.from(saved);
+        response.setCapacityWarning(warning);
+        return response;
     }
 
     @Override
@@ -498,6 +487,51 @@ public class RoomServiceImpl implements RoomService {
 
 
     // ---- private helpers ----
+    private Room lockRoomForCapacity(Long id, Long targetTypeId) {
+        // Keep the same type -> room lock order as a walk-in. A QR hold locks
+        // the type too, so it cannot claim the last slot during this check.
+        Long typeId = roomRepository.findAssignmentKeys(Set.of(id)).stream()
+                .findFirst().map(RoomRepository.AssignmentKey::getTypeId)
+                .orElseThrow(() -> new ResourceNotFoundException("Room not found"));
+        var types = new java.util.TreeSet<Long>();
+        types.add(typeId);
+        if (targetTypeId != null) types.add(targetTypeId);
+        for (Long key : types) {
+            roomTypeRepository.findByIdForUpdate(key)
+                    .orElseThrow(() -> new ResourceNotFoundException("Room type not found"));
+        }
+        Room room = getRoomByIdForUpdate(id);
+        if (room.getRoomType() == null || !typeId.equals(room.getRoomType().getId())) {
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Hãy kiểm tra lại thông tin phòng trước khi tiếp tục.");
+        }
+        return room;
+    }
+
+    private void requireSpareCapacity(Room room) {
+        if (!room.isInService() || room.getStatus() == RoomStatus.MAINTENANCE) return;
+        Long typeId = room.getRoomType().getId();
+        int remaining = roomTypeRepository.countAvailableRoomsByType(typeId, false) - 1;
+        int needed = roomInventory.peakCommittedRooms(typeId, PaymentUtil.hotelNow());
+        if (remaining < needed) {
+            throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE,
+                    "Sau thay đổi chỉ còn " + remaining + " phòng cùng loại. Các đơn đặt và lượt giữ chỗ còn hiệu lực cần đến "
+                            + needed + " phòng cùng lúc.");
+        }
+    }
+
+    private String maintenanceWarning(Room room) {
+        if (!room.isInService()) return null;
+        Long typeId = room.getRoomType().getId();
+        int remaining = roomTypeRepository.countAvailableRoomsByType(typeId, false) - 1;
+        var shortage = roomInventory.firstShortage(typeId, PaymentUtil.hotelNow(), remaining);
+        if (shortage == null) return null;
+        var format = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
+        return "Đã bảo trì phòng " + room.getRoomName() + ". Loại " + room.getRoomType().getTypeName()
+                + " còn " + remaining + "/" + shortage.required() + " phòng từ " + format.format(shortage.from())
+                + " đến " + format.format(shortage.until()) + ". Quầy cần bố trí lại cho đơn "
+                + String.join(", ", shortage.bookings()) + ".";
+    }
+
     private Room getRoomById(Long id) {
         return roomRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Room not found"));

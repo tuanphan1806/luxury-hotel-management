@@ -812,6 +812,11 @@ class ReservationOperationalFlowIntegrationTest {
 
     private void updateAdditionalFee(Long reservationId, long amount) {
         CheckoutRefundRequest request = new CheckoutRefundRequest();
+        var quote = reservationService.getCheckoutReconciliation(reservationId, staff());
+        request.setReservationVersion(quote.getReservationVersion());
+        request.setPaymentRevision(quote.getPaymentRevision());
+        request.setExpectedTotalAmount(quote.getRequiredAmount());
+        request.setExpectedAdditionalFee(quote.getCheckoutAdditionalFee());
         request.setAdditionalFee(amount);
         request.setReasonCode("INTEGRATION_TEST");
         request.setReason("Kiểm tra cập nhật phụ phí có audit");

@@ -69,7 +69,7 @@ public interface ReservationRoomTypeRepository extends JpaRepository<Reservation
     );
 
     @Query("""
-        SELECT DISTINCT line.id AS lineId, line.roomType.id AS roomTypeId,
+        SELECT DISTINCT line.id AS lineId, r.reservationCode AS reservationCode, line.roomType.id AS roomTypeId,
                assigned.room.id AS assignedRoomId,
                CASE WHEN r.status = 'CHECKED_IN' THEN line.quantity - CAST((SELECT COUNT(gone.id) FROM ReservationRoom gone
                    WHERE gone.reservationRoomType = line AND gone.departure.departedAt IS NOT NULL) AS INTEGER)

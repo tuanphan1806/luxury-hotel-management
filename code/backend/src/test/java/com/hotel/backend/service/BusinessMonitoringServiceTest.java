@@ -4,6 +4,7 @@ import com.hotel.backend.constant.AuditNotificationStatus;
 import com.hotel.backend.constant.AuditRiskLevel;
 import com.hotel.backend.constant.CheckoutReconciliationRequestStatus;
 import com.hotel.backend.constant.PaymentProvider;
+import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.constant.ReservationAuditAction;
 import com.hotel.backend.dto.response.BusinessMonitoringSummaryResponse;
@@ -53,9 +54,11 @@ class BusinessMonitoringServiceTest {
     @Mock private ReservationAuditService auditService;
 
     private BusinessMonitoringService service;
+    private final SePayConfig sePayConfig = new SePayConfig();
 
     @BeforeEach
     void setUp() {
+        sePayConfig.setReconciliationEnabled(true);
         service = new BusinessMonitoringService(
                 providerEventRepository,
                 refundRepository,
@@ -64,7 +67,7 @@ class BusinessMonitoringServiceTest {
                 auditLogRepository,
                 outboxRepository,
                 reconciliationStateRepository,
-                auditService);
+                auditService, sePayConfig);
         ReflectionTestUtils.setField(service, "refundPendingThresholdMinutes", 60L);
         ReflectionTestUtils.setField(service, "reconciliationStaleThresholdMinutes", 15L);
         ReflectionTestUtils.setField(service, "checkoutPendingThresholdMinutes", 30L);
@@ -101,12 +104,9 @@ class BusinessMonitoringServiceTest {
                 any(Instant.class), any(Instant.class))).thenReturn(8L);
         when(providerEventRepository.countByStatus(
                 PaymentProviderEventStatus.FAILED_RETRYABLE)).thenReturn(2L);
-        when(providerEventRepository.countByStatus(
-                PaymentProviderEventStatus.REVIEW_REQUIRED)).thenReturn(3L);
-        when(providerEventRepository.countByStatusAndTransferTypeIgnoreCase(
-                PaymentProviderEventStatus.REVIEW_REQUIRED, "in")).thenReturn(1L);
-        when(providerEventRepository.countByStatusAndTransferTypeIgnoreCase(
-                PaymentProviderEventStatus.REVIEW_REQUIRED, "out")).thenReturn(2L);
+        when(providerEventRepository.countNeedingReview("")).thenReturn(3L);
+        when(providerEventRepository.countNeedingReview("in")).thenReturn(1L);
+        when(providerEventRepository.countNeedingReview("out")).thenReturn(2L);
         when(reconciliationRequestRepository.countByStatus(
                 CheckoutReconciliationRequestStatus.PENDING)).thenReturn(4L);
         when(reconciliationRequestRepository.countByStatusAndCreatedAtUtcBefore(
@@ -170,6 +170,10 @@ class BusinessMonitoringServiceTest {
         failed.setLastError(null);
         assertThat(service.summary().getSePayReconciliationStatus())
                 .isEqualTo("STALE");
+        sePayConfig.setReconciliationEnabled(false);
+        var disabled = service.summary();
+        assertThat(disabled.getSePayReconciliationStatus()).isEqualTo("DISABLED");
+        assertThat(disabled.getSePayReconciliationLastRunAtUtc()).isEqualTo(failed.getLastRunAtUtc());
     }
 
     @Test

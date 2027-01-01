@@ -272,7 +272,7 @@ sepay:
   api-base-url: ${SEPAY_API_BASE_URL:https://userapi.sepay.vn/v2}
   api-access-token: ${SEPAY_API_ACCESS_TOKEN:}
   api-bank-account-id: ${SEPAY_API_BANK_ACCOUNT_ID:}
-  reconciliation-enabled: ${SEPAY_RECONCILIATION_ENABLED:true}
+  reconciliation-enabled: ${SEPAY_RECONCILIATION_ENABLED:false}
   reconciliation-interval-ms: ${SEPAY_RECONCILIATION_INTERVAL_MS:30000}
   reconciliation-lookback-hours: ${SEPAY_RECONCILIATION_LOOKBACK_HOURS:24}
   reconciliation-max-pages: ${SEPAY_RECONCILIATION_MAX_PAGES:10}

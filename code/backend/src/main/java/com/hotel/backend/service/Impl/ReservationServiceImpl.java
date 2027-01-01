@@ -1449,6 +1449,22 @@ public class ReservationServiceImpl implements ReservationService {
             // Nếu đã CONVERTED rồi (do IPN xử lý trước) → bỏ qua, không làm gì thêm
         });
 
+        // A maintenance withdrawal may have removed capacity after the deposit was paid.
+        // Recheck under the same type locks as QR issuance, excluding this booking's own holds.
+        var quantities = new java.util.TreeMap<Long, Integer>();
+        for (var line : reservation.getRoomTypes()) {
+            quantities.merge(line.getRoomType().getId(), line.getQuantity(), Math::addExact);
+        }
+        for (var item : quantities.entrySet()) {
+            var type = roomTypeRepository.findByIdForUpdate(item.getKey())
+                    .orElseThrow(() -> new AppException(ErrorCode.ROOM_NOT_AVAILABLE));
+            if (!hasAvailability(type, item.getValue(), availabilityStart(reservation),
+                    availabilityEnd(reservation), reservationId)) {
+                throw new AppException(ErrorCode.ROOM_NOT_AVAILABLE, "Không đủ phòng loại " + type.getTypeName()
+                        + " cho đơn " + reservation.getReservationCode() + ". Đã giữ tiền cọc, cần bố trí lại phòng trước khi xác nhận.");
+            }
+        }
+
         reservation.setStatus(ReservationStatus.CONFIRMED);
         reservationRepository.saveAndFlush(reservation);
         auditService.recordDeskTransition(reservation, ReservationAuditAction.CONFIRM, ReservationStatus.DRAFT,
@@ -2627,6 +2643,13 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                 .withRoomTypeDetailsAndRefundSummary(reservation);
     }
 
+    private static void validateCheckoutTotal(BigDecimal newTotal) {
+        // NUMERIC(12, 2) permits ten whole digits. Validate the resulting bill, including the room.
+        if (newTotal.signum() < 0 || newTotal.compareTo(BigDecimal.valueOf(9_999_999_999L)) > 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Tổng tiền sau điều chỉnh phải từ 0 đến 9.999.999.999 VND.");
+        }
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public ReservationResponse updateCheckoutAdditionalFee(Long reservationId, CheckoutRefundRequest request) {
@@ -2641,8 +2664,26 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                     "Chỉ có thể điều chỉnh phụ phí khi reservation đang CHECKED_IN");
         }
         ensureNoPendingSettlementPayment(reservationId);
-        applyCheckoutPricing(
-                reservation, LocalDateTime.now(), false);
+        var funds = paymentRefundService.checkoutFunds(reservationId);
+        LocalDateTime now = LocalDateTime.now();
+        var checkout = buildCheckoutReconciliation(reservation, now, funds);
+        if (request.getReservationVersion() == null || !hasText(request.getPaymentRevision())
+                || !Objects.equals(request.getReservationVersion(), checkout.getReservationVersion())
+                || !Objects.equals(request.getPaymentRevision(), checkout.getPaymentRevision())
+                || !Objects.equals(request.getExpectedTotalAmount(), checkout.getRequiredAmount())
+                || !Objects.equals(request.getExpectedAdditionalFee(), checkout.getCheckoutAdditionalFee())) {
+            throw new AppException(ErrorCode.DUPLICATE_RESOURCE,
+                    "Bảng kê chưa được tải hoặc đã thay đổi. Hãy kiểm tra lại tổng tiền và phụ phí trước khi lưu.");
+        }
+        // A revised bill can invalidate an existing unpaid refund proposal. Keep its reservation
+        // and review flow intact. A mismatched bank receipt must be handled before repricing.
+        if (funds.qrMismatch()) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Hãy xử lý khoản thanh toán lệch trước khi điều chỉnh phụ phí.");
+        }
+        if (request.getAdditionalFee() == null || request.getAdditionalFee() < 0) {
+            throw new AppException(ErrorCode.INVALID_REQUEST, "Phụ phí không hợp lệ.");
+        }
+        applyCheckoutPricing(reservation, now, false);
         long additionalFee = request.getAdditionalFee();
         long allocatedFee = reservationRoomRepository.findAllByReservationId(reservationId).stream()
                 .mapToLong(slot -> slot.getDeparture() != null
@@ -2654,9 +2695,9 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         BigDecimal currentAdditionalFee = reservation.getCheckoutAdditionalFee() != null
                 ? reservation.getCheckoutAdditionalFee() : BigDecimal.ZERO;
         BigDecimal oldTotal = reservation.getTotalAmount();
-        reservation.setTotalAmount(reservation.getTotalAmount()
-                .subtract(currentAdditionalFee)
-                .add(BigDecimal.valueOf(additionalFee)));
+        BigDecimal newTotal = oldTotal.subtract(currentAdditionalFee).add(BigDecimal.valueOf(additionalFee));
+        validateCheckoutTotal(newTotal);
+        reservation.setTotalAmount(newTotal);
         if (amountOrZero(reservation.getDiscountAmount()).signum() > 0
                 && reservation.getTotalAmount().compareTo(reservation.protectedCheckoutAmount()) < 0) {
             throw new AppException(ErrorCode.INVALID_REQUEST,
@@ -2724,6 +2765,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
         applyCheckoutPricing(reservation, now, false);
         BigDecimal oldTotal = reservation.getTotalAmount();
         BigDecimal newTotal = oldTotal.add(previous).subtract(discount);
+        validateCheckoutTotal(newTotal);
         reservation.setDiscountAmount(discount);
         reservation.setTotalAmount(newTotal);
         reservationRepository.saveAndFlush(reservation);
@@ -3628,7 +3670,7 @@ public List<AvailabilityResponse> checkAvailability(LocalDateTime checkIn, Local
                                LocalDateTime checkIn,
                                LocalDateTime checkOut,
                                Long excludeReservationId) {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = PaymentUtil.hotelNow();
         boolean immediate = excludeReservationId == null && !checkIn.isAfter(now);
         int total = roomTypeRepository.countAvailableRoomsByType(roomType.getId(), immediate);
         var demand = roomInventoryService.demand(checkIn, Map.of(roomType.getId(), checkOut), excludeReservationId, now)

@@ -2,6 +2,7 @@ package com.hotel.backend.statistics;
 
 import com.hotel.backend.dto.response.BusinessStatisticsResponse;
 import com.hotel.backend.dto.response.MoneyReportResponse;
+import com.hotel.backend.constant.SePayEvidence;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -25,6 +26,28 @@ public class BusinessStatisticsQueryRepository {
     private static final String HOTEL_TIMEZONE = "Asia/Ho_Chi_Minh";
     public static final String PAID_STATUSES =
             "('SUCCESS', 'REFUND_PENDING', 'REFUNDED')";
+
+    // The bank observation survives dismissal or conversion to an unmatched
+    // refund. Count the credit once until reversed or allocated to a payment.
+    private static final String OPEN_MOVEMENT = """
+            (provider_event.status IN ('RECEIVED', 'PROCESSING', 'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+             OR ((provider_event.status = 'IGNORED'
+                  OR (provider_event.status = 'PROCESSED' AND LOWER(provider_event.transfer_type) = 'in'
+                      AND EXISTS (SELECT 1 FROM payment_refunds unmatched_refund
+                                  WHERE unmatched_refund.provider_event_id = provider_event.id
+                                    AND unmatched_refund.source_type = 'UNMATCHED_TRANSFER')))
+                 AND EXISTS (
+                SELECT 1 FROM financial_journal_entries observed
+                WHERE observed.source_type = 'PAYMENT_PROVIDER_EVENT'
+                  AND observed.source_id = provider_event.id
+                  AND observed.posting_kind = 'PROVIDER_CASH_OBSERVED'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM financial_journal_entries closed
+                      WHERE closed.source_type = observed.source_type AND closed.source_id = observed.source_id
+                        AND closed.posting_kind IN ('REVERSAL', 'PAYMENT_ALLOCATED', 'REFUND_ALLOCATED')
+                  )
+             )))
+            """;
 
     private final NamedParameterJdbcTemplate jdbc;
 
@@ -186,10 +209,9 @@ public class BusinessStatisticsQueryRepository {
                                    provider_event.received_at_utc) < :toUtc
                       AND LOWER(provider_event.transfer_type) = 'in'
                       AND provider_event.amount > 0
+                      AND COALESCE(provider_event.last_error, '') NOT IN (:withheldReasons)
                       AND provider_event.payment_transaction_id IS NULL
-                      AND provider_event.status IN (
-                          'RECEIVED', 'PROCESSING',
-                          'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+                      AND %s
                       AND (:provider IS NULL
                            OR UPPER(provider_event.provider) = :provider)
                     GROUP BY 1
@@ -217,9 +239,8 @@ public class BusinessStatisticsQueryRepository {
                                    provider_event.received_at_utc) < :toUtc
                       AND LOWER(provider_event.transfer_type) = 'out'
                       AND provider_event.amount > 0
-                      AND provider_event.status IN (
-                          'RECEIVED', 'PROCESSING',
-                          'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+                      AND COALESCE(provider_event.last_error, '') NOT IN (:withheldReasons)
+                      AND %s
                       AND (:provider IS NULL
                            OR UPPER(provider_event.provider) = :provider)
                       AND NOT EXISTS (
@@ -267,8 +288,10 @@ public class BusinessStatisticsQueryRepository {
                 paymentBucket,
                 PAID_STATUSES,
                 providerEventBucket,
+                OPEN_MOVEMENT,
                 refundBucket,
-                providerEventBucket);
+                providerEventBucket,
+                OPEN_MOVEMENT);
         MapSqlParameterSource parameters = utcParameters(period)
                 .addValue("provider", normalizeFilter(provider), Types.VARCHAR);
         return jdbc.query(sql, parameters, (resultSet, rowNum) ->
@@ -351,6 +374,12 @@ public class BusinessStatisticsQueryRepository {
                 ), unmatched_totals AS (
                     SELECT %s AS bucket,
                            COUNT(*) AS unmatched_count,
+                           COUNT(*) FILTER (WHERE provider_event.status = 'REVIEW_REQUIRED') AS review_count,
+                           COUNT(*) FILTER (WHERE provider_event.status = 'PROCESSED'
+                               AND EXISTS (SELECT 1 FROM payment_refunds pending
+                                      WHERE pending.provider_event_id = provider_event.id
+                                        AND pending.source_type = 'UNMATCHED_TRANSFER'
+                                        AND pending.status NOT IN ('SUCCEEDED','CANCELLED'))) AS pending_refund_count,
                            SUM(provider_event.amount) AS unmatched_amount
                     FROM payment_provider_events provider_event
                     WHERE COALESCE(provider_event.provider_occurred_at_utc,
@@ -359,10 +388,9 @@ public class BusinessStatisticsQueryRepository {
                                    provider_event.received_at_utc) < :toUtc
                       AND LOWER(provider_event.transfer_type) = 'in'
                       AND provider_event.amount > 0
+                      AND COALESCE(provider_event.last_error, '') NOT IN (:withheldReasons)
                       AND provider_event.payment_transaction_id IS NULL
-                      AND provider_event.status IN (
-                          'RECEIVED', 'PROCESSING',
-                          'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+                      AND %s
                     GROUP BY 1
                 ), period_keys AS (
                     SELECT bucket FROM payment_totals
@@ -387,6 +415,8 @@ public class BusinessStatisticsQueryRepository {
                            AS refund_count,
                        COALESCE(unmatched_totals.unmatched_count, 0)
                            AS unmatched_count,
+                       COALESCE(unmatched_totals.review_count, 0) AS review_count,
+                       COALESCE(unmatched_totals.pending_refund_count, 0) AS pending_refund_count,
                        COALESCE(unmatched_totals.unmatched_amount, 0)
                            AS unmatched_amount
                 FROM period_keys
@@ -400,7 +430,8 @@ public class BusinessStatisticsQueryRepository {
                 paymentBucket,
                 PAID_STATUSES,
                 refundBucket,
-                providerEventBucket);
+                providerEventBucket,
+                OPEN_MOVEMENT);
         return jdbc.query(sql, utcParameters(period), (resultSet, rowNum) ->
                 new MoneyFlowRow(
                         localDate(resultSet, "bucket"),
@@ -411,6 +442,8 @@ public class BusinessStatisticsQueryRepository {
                         resultSet.getLong("payment_count"),
                         resultSet.getLong("refund_count"),
                         resultSet.getLong("unmatched_count"),
+                        resultSet.getLong("review_count"),
+                        resultSet.getLong("pending_refund_count"),
                         decimal(resultSet, "unmatched_amount"),
                         new MoneyReportResponse.InvoiceSummary(
                                 decimal(resultSet, "recognized_revenue"),
@@ -1561,10 +1594,9 @@ public class BusinessStatisticsQueryRepository {
                                provider_event.received_at_utc) < :toUtc
                   AND LOWER(provider_event.transfer_type) = 'in'
                   AND provider_event.amount > 0
+                  AND COALESCE(provider_event.last_error, '') NOT IN (:withheldReasons)
                   AND provider_event.payment_transaction_id IS NULL
-                  AND provider_event.status IN (
-                      'RECEIVED', 'PROCESSING',
-                      'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+                  AND %s
                 UNION ALL
                 SELECT CONCAT('REFUND:', refund.id),
                        'REFUND_OUT',
@@ -1615,9 +1647,8 @@ public class BusinessStatisticsQueryRepository {
                                provider_event.received_at_utc) < :toUtc
                   AND LOWER(provider_event.transfer_type) = 'out'
                   AND provider_event.amount > 0
-                  AND provider_event.status IN (
-                      'RECEIVED', 'PROCESSING',
-                      'FAILED_RETRYABLE', 'REVIEW_REQUIRED')
+                  AND COALESCE(provider_event.last_error, '') NOT IN (:withheldReasons)
+                  AND %s
                   AND NOT EXISTS (
                         SELECT 1
                         FROM payment_refunds matched_refund
@@ -1643,7 +1674,7 @@ public class BusinessStatisticsQueryRepository {
                   ON reservation.id = invoice.reservation_id
                 WHERE invoice.issued_at_utc >= :fromUtc
                   AND invoice.issued_at_utc < :toUtc
-                """.formatted(PAID_STATUSES);
+                """.formatted(PAID_STATUSES, OPEN_MOVEMENT, OPEN_MOVEMENT);
         String filters = """
                 WHERE (:eventType IS NULL OR ledger.event_type = :eventType)
                   AND (:provider IS NULL OR ledger.provider = :provider)
@@ -1711,6 +1742,7 @@ public class BusinessStatisticsQueryRepository {
 
     private MapSqlParameterSource utcParameters(StatisticsPeriod period) {
         return new MapSqlParameterSource()
+                .addValue("withheldReasons", SePayEvidence.WITHHELD)
                 .addValue("fromUtc", Timestamp.from(period.fromUtc()))
                 .addValue("toUtc", Timestamp.from(period.toUtcExclusive()));
     }
@@ -1786,6 +1818,8 @@ public class BusinessStatisticsQueryRepository {
             long paymentCount,
             long refundCount,
             long unmatchedTransferCount,
+            long unmatchedTransferReviewCount,
+            long pendingUnmatchedRefundCount,
             BigDecimal unmatchedTransferAmount,
             MoneyReportResponse.InvoiceSummary invoices) {
     }

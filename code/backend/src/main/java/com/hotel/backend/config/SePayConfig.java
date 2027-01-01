@@ -30,7 +30,7 @@ public class SePayConfig {
     private String apiAccessToken;
     /** UUID tài khoản ngân hàng trên SePay; dùng để giới hạn dữ liệu đối soát. */
     private String apiBankAccountId;
-    private boolean reconciliationEnabled = true;
+    private boolean reconciliationEnabled = false;
     private long reconciliationIntervalMs = 30_000L;
     private int reconciliationLookbackHours = 24;
     private int reconciliationOverlapMinutes = 5;

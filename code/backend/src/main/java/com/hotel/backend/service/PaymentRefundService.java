@@ -118,6 +118,7 @@ public class PaymentRefundService {
     private final BookingNoticeResends noticeResends;
     private final CancellationDebitReview debitReview;
     private final PaymentProviderEventRepository bankEvents;
+    private final SePayEventIdentity eventIdentity;
 
     private boolean requiresBankReconciliation(PaymentRefund refund) {
         return refund.isPayoutReconciliationRequired()
@@ -129,6 +130,23 @@ public class PaymentRefundService {
         // Replay can add RF between READ COMMITTED queries. Check the old
         // (unidentified) form first so the transition cannot hide both.
         return bankEvents.legacyPayoutHold(refund) || bankEvents.blocksPayout(refund);
+    }
+
+    private boolean disputedReceipt(PaymentRefund refund, PaymentProviderEvent allocating) {
+        if (bankEvents.hasDisputedRefund(refund.getRefundCode())) return true;
+        // Cancellation payouts already use the debit-decision ledger, including confirmed returns.
+        if (refund.cancellationAllocation()) return false;
+        String own = allocating == null ? "" : allocating.getId();
+        // Opening or completing a manual payout never supplies an independent bank receipt.
+        return bankEvents.unallocatedDebits(refund.getRefundCode(), own).stream()
+                .anyMatch(prior -> !eventIdentity.independentDebit(prior, allocating));
+    }
+
+    private void requireUndisputedReceipt(PaymentRefund refund) {
+        if (disputedReceipt(refund, refund.getCompletionProviderEvent())) {
+            throw new AppException(ErrorCode.INVALID_REQUEST,
+                    "Chứng từ SePay mâu thuẫn. Cần kiểm tra giao dịch gốc trước khi xác nhận hoàn tiền.");
+        }
     }
     private final RefundRecipientRepository recipientRepository;
     private final PaymentTransactionRepository transactionRepository;
@@ -1347,7 +1365,7 @@ public class PaymentRefundService {
         // Allow every prior short-lived display permit to lapse. This never releases responsibility.
         if (existing) r.setCashReadyAt(Instant.now().plusSeconds(4));
         if (!existing || takeover) {
-            r.setPayoutStartedAt(Instant.now());
+            r.setPayoutStartedAt(PayoutAuthority.payoutStart(Instant.now()));
             r.setPayoutStartedBy(actor.getUsername());
         }
         refundRepository.saveAndFlush(r);
@@ -1524,6 +1542,7 @@ public class PaymentRefundService {
         boolean legacyHold = bankEvents.legacyPayoutHold(refund);
         boolean bankReportedDebit = refund.isAwaitingBankConfirmation()
                 && bankEvents.blocksPayout(refund);
+        boolean disputed = disputedReceipt(refund, refund.getCompletionProviderEvent());
         boolean receiptOnly = CancellationPayee.recordingExistingTransfer(refund)
                 && !bankReportedDebit && !legacyHold && !checkoutAmountChanged(refund);
         boolean reconcile = refund.needsRecipientConfirmation() || refund.isPayoutReconciliationRequired() || bankReportedDebit || legacyHold
@@ -1564,6 +1583,7 @@ public class PaymentRefundService {
                         && actor != null && (actor.getType() == UserType.ADMIN || ownsPayout(refund, actor)))
                 .payoutStartedAt(refund.getPayoutStartedAt())
                 .bankDebitReported(bankReportedDebit)
+                .receiptDisputed(disputed ? Boolean.TRUE : null)
                 .waitingForRecipientCorrection(waitingForCorrection)
                 .correctionEmail(waitingForCorrection && refundReservation != null
                         ? noticeResends.currentCorrection(refundReservation.getId(), refund) : null)
@@ -1631,7 +1651,7 @@ public class PaymentRefundService {
     @Transactional
     public PaymentRefundResponse attachManualTransferProof(
             String refundId, Long proofAssetId, Long previousProofAssetId, String changeReason, User currentUser) {
-        lockRefundAggregate(refundId);
+        lockBankRefund(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
@@ -1672,6 +1692,7 @@ public class PaymentRefundService {
     }
 
     private void requireReceiptStage(PaymentRefund refund, User operator) {
+        if (refund.getStatus() != RefundStatus.SUCCEEDED) requireUndisputedReceipt(refund);
         if (refund.isAwaitingBankConfirmation() && CancellationPayee.applies(refund)
                 && (hasOutgoingEvidence(refund) || checkoutAmountChanged(refund)
                     || (refund.isPayoutReconciliationRequired() && !CancellationPayee.recordingExistingTransfer(refund))))
@@ -1973,8 +1994,8 @@ public class PaymentRefundService {
     private boolean needsRecipientDebitReview(PaymentRefund refund, String bankMemo) {
         if (refund.getRecipientCorrectionRequestedAt() != null) return true;
         if (refund.getRecipientQrVersion() == null) return false;
-        if (bankEvents.existsByPaymentCodeAndTransferTypeIgnoreCaseAndStatusIn(
-                refund.getRefundCode(), "out", List.of(PaymentProviderEventStatus.REVIEW_REQUIRED))) return true;
+        if (bankEvents.hasDebitEvidence(
+                refund.getRefundCode(), List.of(PaymentProviderEventStatus.REVIEW_REQUIRED))) return true;
         String expected = "(?i)(?<![A-Z0-9])" + Pattern.quote(refund.getRefundCode())
                 + "[^A-Z0-9]*TK" + refund.getRecipientQrVersion() + "(?![A-Z0-9])";
         return bankMemo == null || !Pattern.compile(expected).matcher(bankMemo).find();
@@ -2007,7 +2028,7 @@ public class PaymentRefundService {
         }
         long expectedAmount = refund.getRequestedAmount() != null
                 ? refund.getRequestedAmount() : refund.getAmount();
-        if (transferredAmount != expectedAmount
+        if (transferredAmount != expectedAmount || disputedReceipt(refund, event)
                 || !java.util.Objects.equals(refund.getRefundCode(), event.getPaymentCode())) {
             return null;
         }
@@ -2087,13 +2108,14 @@ public class PaymentRefundService {
         if (request == null || !hasText(request.getReason())) {
             throw new AppException(ErrorCode.INVALID_REQUEST, "Cần ghi lý do mở xác nhận dự phòng");
         }
-        lockRefundAggregate(refundId);
+        lockBankRefund(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         "Không tìm thấy yêu cầu hoàn tiền: " + refundId));
         ensureManualBankTransfer(refund);
         requireRecipient(refund);
         // A receipt may surface after expiry. Opening the evidence form grants no transfer permit.
+        requireUndisputedReceipt(refund);
         boolean historical = CancellationPayee.recordingExistingTransfer(refund);
         if (!historical) PayoutAuthority.require(refund);
         if (historical && !Objects.equals(request.getRefundVersion(),refund.getVersion()))
@@ -2136,7 +2158,7 @@ public class PaymentRefundService {
         boolean admin = operator.getType() == UserType.ADMIN;
         if (!admin && request.getTransferState() != RefundQrReturnRequest.TransferState.SENT_OR_UNKNOWN)
             throw new AccessDeniedException("Chỉ admin được mở lại mã QR");
-        lockRefundAggregate(refundId);
+        lockBankRefund(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
         ensureManualBankTransfer(refund);
@@ -2156,6 +2178,7 @@ public class PaymentRefundService {
         }
         // The fallback-open time may be the only remaining evidence of when
         // this payout started. Check it before any return-to-QR path clears it.
+        if (leavingFallback || verifyStandalone) requireUndisputedReceipt(refund);
         if (bankEvents.legacyPayoutHold(refund)) throw new AppException(ErrorCode.INVALID_REQUEST,
                 "Cần đối soát giao dịch tiền ra cũ trước khi quay lại mã chuyển khoản.");
         if (request.getTransferState() != RefundQrReturnRequest.TransferState.SENT_OR_UNKNOWN)
@@ -2220,7 +2243,7 @@ public class PaymentRefundService {
 
     private PaymentRefundResponse finishBankRefund(
             String refundId, BankRefundConfirmationRequest request, User operator, String fallbackReason) {
-        lockRefundAggregate(refundId);
+        lockBankRefund(refundId);
         PaymentRefund refund = refundRepository.findByIdForUpdate(refundId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND));
         ensureManualBankTransfer(refund);
@@ -2231,6 +2254,7 @@ public class PaymentRefundService {
             return PaymentRefundResponse.from(refund);
         }
         // Keep the lock until completion. Only the existing transfer can be recorded.
+        requireUndisputedReceipt(refund);
         boolean historical = CancellationPayee.recordingExistingTransfer(refund);
         if (!historical) PayoutAuthority.require(refund);
         if (fallback && CancellationPayee.applies(refund) && (hasOutgoingEvidence(refund) || checkoutAmountChanged(refund)))
@@ -2680,6 +2704,13 @@ public class PaymentRefundService {
         return refund;
     }
 
+    private void lockBankRefund(String refundId) {
+        // Match the webhook order. Fetch the scalar code before locking so no stale refund
+        // entity is left in the persistence context when a waiting operator resumes.
+        refundRepository.findCode(refundId).ifPresent(bankEvents::lockMovements);
+        lockRefundAggregate(refundId);
+    }
+
     private void lockRefundAggregate(String refundId) {
         // Resolve scalar IDs first. Loading the refund entity before acquiring
         // the aggregate lock leaves a stale managed @Version instance in the
@@ -2697,6 +2728,10 @@ public class PaymentRefundService {
                 transactionRepository.findByIdForUpdate(paymentId)
                         .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                                 "Không tìm thấy payment của refund"));
+            } else {
+                // A standalone refund has no parent row to serialize desk and
+                // webhook actions. Lock its ID before loading the joined graph.
+                refundRepository.lockStandaloneRefundId(refundId);
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
- 
+
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import jakarta.validation.constraints.*;
 import lombok.*;
  
@@ -15,6 +16,7 @@ public class RoomTypeItemRequest {
     @NotNull(message = "Số lượng không được để trống")
     @Min(value = 1, message = "Số lượng phòng phải ít nhất 1")
     @Max(value = 100, message = "Số lượng phòng vượt giới hạn cho phép")
+    @JsonDeserialize(using = ExactIntegerDeserializer.Quantity.class)
     private Integer quantity;
 
     /**

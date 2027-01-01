@@ -1,6 +1,7 @@
 package com.hotel.backend.dto.response;
 
 import com.hotel.backend.entity.PaymentProviderEvent;
+import com.hotel.backend.constant.SePayEvidence;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
@@ -12,6 +13,7 @@ import com.hotel.backend.constant.PaymentProviderEventStatus;
  */
 public record SePayReviewEventResponse(
         String eventId,
+        Long eventVersion,
         String providerEventId,
         String providerReference,
         String bankReferenceCode,
@@ -31,7 +33,13 @@ public record SePayReviewEventResponse(
         String reviewNote,
         LocalDateTime createdAt,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        Boolean cancellationDebit) {
+        Boolean cancellationDebit,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        Boolean awaitingEvidence,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        Boolean linkedCompletionPending,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+        java.util.List<String> disputedRefundCodes) {
 
     public static SePayReviewEventResponse from(PaymentProviderEvent event) {
         return from(event, false);
@@ -40,6 +48,7 @@ public record SePayReviewEventResponse(
     public static SePayReviewEventResponse from(PaymentProviderEvent event, boolean cancellation) {
         return new SePayReviewEventResponse(
                 event.getId(),
+                event.getVersion(),
                 event.getProviderEventId(),
                 event.getProviderReference(),
                 event.getBankReferenceCode(),
@@ -58,6 +67,9 @@ public record SePayReviewEventResponse(
                 event.getReviewedBy(),
                 event.getReviewedAtUtc(),
                 event.getReviewNote(),
-                event.getCreatedAt(), cancellation ? Boolean.TRUE : null);
+                event.getCreatedAt(), cancellation ? Boolean.TRUE : null,
+                !event.getDisputedRefundCodes().isEmpty() || SePayEvidence.withheld(event.getLastError()) ? Boolean.TRUE : null,
+                SePayEvidence.PENDING_COMPLETION.equals(event.getLastError()) ? Boolean.TRUE : null,
+                event.getDisputedRefundCodes().stream().sorted().toList());
     }
 }

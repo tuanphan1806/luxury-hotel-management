@@ -38,7 +38,16 @@ class RoomServiceTest {
     @Mock ReservationRepository reservationRepository;
     @Mock ReservationRoomRepository reservationRoomRepository;
     @Mock ReservationAuditService reservationAuditService;
+    @Mock RoomInventoryService roomInventory;
     @InjectMocks RoomServiceImpl roomService;
+
+    private void lockCapacity(Room room) {
+        var key = org.mockito.Mockito.mock(RoomRepository.AssignmentKey.class);
+        when(key.getTypeId()).thenReturn(100L);
+        when(roomRepository.findAssignmentKeys(java.util.Set.of(1L))).thenReturn(java.util.List.of(key));
+        when(roomTypeRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(room.getRoomType()));
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+    }
 
     @Test
     void onlyAVacantCleanSellableRoomCanReceiveAGuest() {
@@ -71,7 +80,7 @@ class RoomServiceTest {
     @Test
     void checkedInRoomCannotStartMaintenance() {
         Room room = room(1L, "101", RoomStatus.CHECKED_IN, CleaningStatus.CLEAN);
-        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        lockCapacity(room);
 
         RoomMaintenanceRequest request = new RoomMaintenanceRequest();
         request.setReason("Sửa điều hòa");
@@ -84,7 +93,8 @@ class RoomServiceTest {
     @Test
     void maintenanceStoresReasonDateAndHistory() {
         Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
-        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        lockCapacity(room);
+        when(roomTypeRepository.countAvailableRoomsByType(100L, false)).thenReturn(1);
         when(roomRepository.save(any(Room.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         RoomMaintenanceRequest request = new RoomMaintenanceRequest();
@@ -135,7 +145,7 @@ class RoomServiceTest {
     @Test
     void deleteRejectsRoomWithReservationHistory() {
         Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
-        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        lockCapacity(room);
         when(reservationRoomRepository.existsByRoomId(1L)).thenReturn(true);
 
         assertThrows(AppException.class, () -> roomService.delete(1L));
@@ -150,7 +160,7 @@ class RoomServiceTest {
                 .room(room)
                 .action("Bảo trì")
                 .build());
-        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        lockCapacity(room);
 
         assertThrows(AppException.class, () -> roomService.delete(1L));
 
@@ -160,7 +170,8 @@ class RoomServiceTest {
     @Test
     void deletePermanentlyRemovesOnlyUnusedRoom() {
         Room room = room(1L, "101", RoomStatus.AVAILABLE, CleaningStatus.CLEAN);
-        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
+        lockCapacity(room);
+        when(roomTypeRepository.countAvailableRoomsByType(100L, false)).thenReturn(1);
 
         roomService.delete(1L);
 

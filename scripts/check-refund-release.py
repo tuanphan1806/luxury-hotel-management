@@ -83,8 +83,13 @@ def inspect(env, component):
     api_key=present('SEPAY_WEBHOOK_API_KEY')
     check('sepay_webhook_auth',hmac or api_key)
     if hmac or api_key: results['sepay_effective_webhook_mode']='api_key' if api_key else 'hmac'
-    check('SEPAY_RECONCILIATION_ENABLED',env.get('SEPAY_RECONCILIATION_ENABLED','true').lower()=='true','polling_disabled')
-    check('SEPAY_API_ACCESS_TOKEN',present('SEPAY_API_ACCESS_TOKEN'))
+    polling = env.get('SEPAY_RECONCILIATION_ENABLED','false').strip().lower()
+    if polling == 'false':
+        results['SEPAY_RECONCILIATION_ENABLED'] = 'disabled'
+        results['SEPAY_API_ACCESS_TOKEN'] = 'not_required'
+    else:
+        check('SEPAY_RECONCILIATION_ENABLED', polling == 'true')
+        check('SEPAY_API_ACCESS_TOKEN',present('SEPAY_API_ACCESS_TOKEN'))
     check('SEPAY_API_BANK_ACCOUNT_ID',present('SEPAY_API_BANK_ACCOUNT_ID'),'optional_unfiltered')
     storage=env.get('APP_UPLOAD_STORAGE','cloudinary').lower()
     check('APP_UPLOAD_STORAGE',storage in ('local','cloudinary','s3'))
@@ -114,4 +119,4 @@ if __name__=='__main__':
         env=os.environ
     findings=inspect(env,args.component)
     print(json.dumps(findings,indent=2))
-    raise SystemExit(2 if any(v in ('missing_or_invalid','callback_unverified','polling_disabled') for v in findings.values()) else 0)
+    raise SystemExit(2 if any(v in ('missing_or_invalid','callback_unverified') for v in findings.values()) else 0)

@@ -55,6 +55,8 @@ public final class MoneyReportResponse {
             InvoiceSummary invoices,
             List<Period> periods,
             long unmatchedTransferCount,
+            long unmatchedTransferReviewCount,
+            long pendingUnmatchedRefundCount,
             BigDecimal unmatchedTransferAmount,
             Instant generatedAtUtc) {
     }

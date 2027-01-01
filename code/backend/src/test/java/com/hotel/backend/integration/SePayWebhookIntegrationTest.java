@@ -3,6 +3,7 @@ package com.hotel.backend.integration;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.RefundChannel;
+import com.hotel.backend.constant.RefundCompletionMethod;
 import com.hotel.backend.constant.RefundSourceType;
 import com.hotel.backend.constant.RefundStatus;
 import com.hotel.backend.constant.ReservationStatus;
@@ -10,6 +11,7 @@ import com.hotel.backend.constant.TokenType;
 import com.hotel.backend.constant.UserStatus;
 import com.hotel.backend.constant.UserType;
 import com.hotel.backend.entity.PaymentRefund;
+import com.hotel.backend.entity.PaymentProviderEvent;
 import com.hotel.backend.entity.CustomerProfile;
 import com.hotel.backend.entity.Reservation;
 import com.hotel.backend.entity.User;
@@ -20,6 +22,7 @@ import com.hotel.backend.repository.MediaAssetRepository;
 import com.hotel.backend.constant.MediaAssetStatus;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
+import com.hotel.backend.service.AuthRateLimitService;
 import com.hotel.backend.service.JwtService;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.dto.response.SePayApiTransaction;
@@ -30,8 +33,12 @@ import com.hotel.backend.repository.ReservationRepository;
 import com.hotel.backend.repository.CustomerProfileRepository;
 import com.hotel.backend.service.ReservationCancellationService;
 import com.hotel.backend.service.SePayService;
+import com.hotel.backend.service.SePayEventIdentity;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -103,10 +110,19 @@ class SePayWebhookIntegrationTest {
     @Autowired CustomerProfileRepository profiles;
     @Autowired ReservationCancellationService cancellations;
     @Autowired SePayService sePayService;
+    @Autowired SePayEventIdentity identity;
     @Autowired UserRepository users;
     @Autowired UserTokenRepository sessions;
     @Autowired JwtService jwt;
     @Autowired FinancialJournalEntryRepository journal;
+    @Autowired AuthRateLimitService rateLimits;
+
+    @AfterEach
+    void clearMockClientUsageBetweenIndependentScenarios() {
+        // All MockMvc cases share the same loopback address. Keep the real limit
+        // within each scenario, including concurrent and repeated deliveries.
+        rateLimits.reset("sepay-webhook-ip:127.0.0.1");
+    }
 
     @Test
     void unsignedRequestIsRejectedBeforeAnyFinancialWrite() throws Exception {
@@ -272,15 +288,1178 @@ class SePayWebhookIntegrationTest {
                 .andExpect(status().isConflict());
     }
 
-    @Test
-    void replayOfStoredLegacyDebitFinishesOnlyItsPendingRefund() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"no-id", "no-identifiers", "zero-id", "fraction-id", "fraction", "overflow",
+            "future", "missing-time", "impossible-date", "zero-amount", "negative-amount"})
+    void suspectSignedDebitIsReviewOnlyEvenOnReplay(String problem) throws Exception {
         var refund = pendingRefundWithRecipient(testStaffBearer());
         var debit = debitFor(refund);
-        var posted = events.saveAndFlush(com.hotel.backend.entity.PaymentProviderEvent.builder()
-                .provider(PaymentProvider.SEPAY).providerEventId(debit.get("id").toString())
-                .dedupKey("legacy-test-" + debit.get("id")).status(PaymentProviderEventStatus.PROCESSED)
-                .payloadHash("1".repeat(64)).transferType("out").amount(35_000L).paymentCode(refund.getRefundCode())
-                .providerOccurredAtUtc(Instant.now()).receivedAtUtc(Instant.now()).processingAttempts(1).build());
+        switch (problem) {
+            case "no-id" -> debit.remove("id");
+            case "no-identifiers" -> { debit.remove("id"); debit.remove("referenceCode"); }
+            case "zero-id" -> debit.put("id", 0);
+            case "fraction-id" -> debit.put("id", new BigDecimal(debit.get("id") + ".5"));
+            case "fraction" -> debit.put("transferAmount", new BigDecimal("35000.0000000000001"));
+            case "overflow" -> debit.put("transferAmount", new BigDecimal("9223372036854775808"));
+            case "future" -> debit.put("transactionDate", Instant.now().plusSeconds(86400).toString());
+            case "missing-time" -> debit.remove("transactionDate");
+            case "impossible-date" -> debit.put("transactionDate", "2024-02-30 10:30:00");
+            case "zero-amount" -> debit.put("transferAmount", 0);
+            case "negative-amount" -> debit.put("transferAmount", -35_000);
+            default -> fail(problem);
+        }
+        long before = journal.count(), receipts = events.count();
+        byte[] body = mapper.writeValueAsBytes(debit);
+        signed(body, timestamp()).andExpect(status().isOk());
+        signed(body, timestamp()).andExpect(status().isOk());
+        var stored = refunds.findById(refund.getId()).orElseThrow();
+        assertEquals(RefundStatus.REQUESTED, stored.getStatus());
+        assertNull(stored.getActualRefundAmount());
+        assertNull(stored.getCompletionProviderEvent());
+        assertEquals(before, journal.count());
+        assertEquals(receipts + 1, events.count());
+        var held = events.findAll().stream().filter(e -> identity.sha256(body).equals(e.getPayloadHash()))
+                .findFirst().orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, held.getStatus());
+        assertEquals(refund.getRefundCode(), held.getPaymentCode());
+        assertTrue(events.blocksPayout(stored));
+        if (problem.equals("fraction") || problem.equals("overflow")) assertNull(held.getAmount());
+        if (problem.equals("fraction-id")) assertNull(held.getProviderTxnId());
+    }
+
+    @Test
+    void simultaneousMalformedDeliveriesKeepOneReceiptAndOneAudit() throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        debit.put("transferAmount", new BigDecimal("35000.50"));
+        byte[] bytes = mapper.writeValueAsBytes(debit);
+        long receipts = events.count(), entries = journal.count();
+        assertEquals(200, raceWithDebit(bytes,
+                () -> signed(bytes, timestamp()).andReturn().getResponse().getStatus()));
+        var held = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, debit.get("id").toString()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, held.getStatus());
+        assertNull(held.getAmount());
+        assertEquals(receipts + 1, events.count());
+        assertEquals(1, auditLogs.findAll().stream().filter(a -> held.getId().equals(a.getTargetId())).count());
+        assertEquals(entries, journal.count());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void suspectCreditCannotFundARefundOrBeMatchedByAnOperator() throws Exception {
+        var credit = transfer(ACCOUNT);
+        credit.put("transactionDate", Instant.now().plusSeconds(3600).toString());
+        long entries = journal.count(), count = refunds.count();
+        byte[] body = mapper.writeValueAsBytes(credit);
+        signed(body, timestamp()).andExpect(status().isOk());
+        signed(body, timestamp()).andExpect(status().isOk());
+        var event = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, credit.get("id").toString()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, event.getStatus());
+        assertEquals(1, auditLogs.findAll().stream().filter(a -> event.getId().equals(a.getTargetId())).count());
+        String url = "/api/payments/sepay/events/" + event.getId();
+        var request = mapper.writeValueAsBytes(Map.of("paymentTransactionId", "unverified",
+                "reasonCode", "WEBHOOK_RECOVERY", "note", "Kiểm tra chứng từ"));
+        for (UserType role : List.of(UserType.STAFF, UserType.ADMIN)) {
+            String actor = testBearer(role);
+            mvc.perform(get(url).header("Authorization", actor)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("REVIEW_REQUIRED"));
+            mvc.perform(patch(url + "/match").header("Authorization", actor)
+                            .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                            .content(mapper.writeValueAsBytes(Map.of("paymentTransactionId", "unverified"))))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(post(url + "/refund").header("Authorization", actor)
+                            .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                            .content(mapper.writeValueAsBytes(Map.of("refundChannel", "MANUAL_BANK_TRANSFER",
+                                    "reason", "Kiểm tra chứng từ"))))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(patch(url + "/manual-reconcile").header("Authorization", actor)
+                            .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(request))
+                    .andExpect(role == UserType.ADMIN ? status().isBadRequest() : status().isForbidden());
+        }
+        assertEquals(count, refunds.count());
+        assertEquals(entries, journal.count());
+        assertEquals(event.getVersion(), events.findById(event.getId()).orElseThrow().getVersion());
+    }
+
+    @Test
+    void duplicateKeysOrTrailingDataCannotChooseFinancialFields() throws Exception {
+        var debit = debitFor(pendingRefundWithRecipient(testStaffBearer()));
+        String json = mapper.writeValueAsString(debit);
+        Counts before = counts();
+        long entries = journal.count();
+        for (String input : List.of("{\"transferAmount\":100," + json.substring(1), json + "{}", "null")) {
+            signed(input.getBytes(StandardCharsets.UTF_8), timestamp()).andExpect(status().isBadRequest());
+        }
+        assertEquals(before, counts());
+        assertEquals(entries, journal.count());
+    }
+
+    @Test
+    void oversizedWebhookFieldsFailBeforePersistence() throws Exception {
+        var debit = debitFor(pendingRefundWithRecipient(testStaffBearer()));
+        Counts before = counts();
+        long entries = journal.count();
+        for (String field : List.of("transferType", "transactionDate", "referenceCode")) {
+            var invalid = new LinkedHashMap<>(debit);
+            invalid.put(field, "X".repeat(256));
+            signed(mapper.writeValueAsBytes(invalid), timestamp()).andExpect(status().isBadRequest());
+        }
+        assertEquals(before, counts());
+        assertEquals(entries, journal.count());
+    }
+
+    @Test
+    void exactVndAndOptionalBankReferenceStillSettleOnce() throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        debit.remove("referenceCode");
+        debit.put("transferAmount", new BigDecimal("35000.00"));
+        long before = journal.count();
+        byte[] body = mapper.writeValueAsBytes(debit);
+        signed(body, timestamp()).andExpect(status().isOk());
+        signed(body, timestamp()).andExpect(status().isOk());
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(before + 1, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"STAFF", "ADMIN"})
+    void incompleteDebitCannotBeDismissedToReissueQr(String role) throws Exception {
+        String bearer = testBearer(UserType.valueOf(role));
+        var refund = pendingRefundWithRecipient(bearer);
+        startQr(refund, bearer);
+        var full = debitFor(refund);
+        var incomplete = new LinkedHashMap<>(full);
+        incomplete.remove("id");
+        var receipt = sendPartial(incomplete);
+        assertEquals(400, ignoreAtVersion(receipt, bearer));
+        byte[] raw = mapper.writeValueAsBytes(full);
+        long entries = journal.count();
+        signed(raw, timestamp()).andExpect(status().isOk());
+        signed(raw, timestamp()).andExpect(status().isOk());
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(entries + 1, journal.count());
+        assertNoRefundQr(refund, bearer);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"id", "time", "memo"})
+    void previouslyDismissedInvalidReceiptCannotSwallowVerifiedDebit(String missing) throws Exception {
+        String bearer = testStaffBearer();
+        var refund = pendingRefundWithRecipient(bearer);
+        startQr(refund, bearer);
+        var full = debitFor(refund);
+        var partial = new LinkedHashMap<>(full);
+        partial.remove(missing.equals("time") ? "transactionDate" : "id");
+        if (missing.equals("memo")) partial.put("content", "CHUYEN TIEN");
+        var first = sendPartial(partial);
+        if (!missing.equals("memo")) {
+            // Prior releases cleared lastError on dismissal, but retained the original digest.
+            first.setStatus(PaymentProviderEventStatus.IGNORED);
+            first.setLastError(null);
+            first.setReviewedAtUtc(Instant.now());
+            first.setReviewedBy("prior-reviewer");
+            events.saveAndFlush(first);
+            assertNoRefundQr(refund, bearer);
+        }
+        long entries = journal.count();
+        byte[] raw = mapper.writeValueAsBytes(full);
+        signed(raw, timestamp()).andExpect(status().isOk());
+        signed(raw, timestamp()).andExpect(status().isOk());
+        var latest = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, full.get("id").toString()).orElseThrow();
+        assertEquals(first.getId(), latest.getId());
+        assertEquals(refund.getRefundCode(), latest.getPaymentCode());
+        assertEquals(missing.equals("memo") ? PaymentProviderEventStatus.PROCESSED :
+                PaymentProviderEventStatus.REVIEW_REQUIRED, latest.getStatus());
+        assertEquals(entries + 1, journal.count());
+        assertNoRefundQr(refund, bearer);
+        if (latest.getStatus() == PaymentProviderEventStatus.REVIEW_REQUIRED) {
+            // A fresh queue decision does not reverse this posted bank debit.
+            assertEquals(200, ignoreAtVersion(latest, bearer));
+            assertNoRefundQr(refund, bearer);
+            assertEquals(entries + 1, journal.count());
+            var unrelated = pendingRefundWithRecipient(bearer);
+            assertFalse(events.blocksPayout(unrelated), "The same amount is not an RF match");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "blank", "dismissed"})
+    void missingDirectionHoldsOnlyTheNamedRefundAndAcceptsItsSignedCorrection(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var debit = debitFor(refund);
+        var partial = new LinkedHashMap<>(debit);
+        if ("blank".equals(mode)) partial.put("transferType", "");
+        else partial.remove("transferType");
+        long before = journal.count();
+        var receipt = sendPartial(partial);
+        assertEquals(before, journal.count());
+        assertNoRefundQr(refund, actor);
+        assertFalse(events.blocksPayout(pendingRefundWithRecipient(actor)));
+        assertEquals(400, ignoreAtVersion(receipt, actor));
+        assertEquals(400, ignoreAtVersion(receipt, testBearer(UserType.ADMIN)));
+        boolean dismissed = "dismissed".equals(mode);
+        if (dismissed) {
+            // Earlier clients did not persist the RF or retain the invalid reason.
+            receipt.setStatus(PaymentProviderEventStatus.IGNORED);
+            receipt.setPaymentCode(null);
+            receipt.setLastError(null);
+            receipt.setReviewedAtUtc(Instant.now());
+            receipt.setReviewedBy("previous");
+            events.saveAndFlush(receipt);
+        }
+        byte[] raw = mapper.writeValueAsBytes(debit);
+        signed(raw, timestamp()).andExpect(status().isOk());
+        signed(raw, timestamp()).andExpect(status().isOk());
+        var repaired = events.findById(receipt.getId()).orElseThrow();
+        assertEquals("out", repaired.getTransferType());
+        assertEquals(refund.getRefundCode(), repaired.getPaymentCode());
+        assertEquals(dismissed ? PaymentProviderEventStatus.REVIEW_REQUIRED
+                : PaymentProviderEventStatus.PROCESSED, repaired.getStatus());
+        assertEquals(dismissed ? RefundStatus.REQUESTED : RefundStatus.SUCCEEDED,
+                refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(before + 1, journal.count());
+        assertNoRefundQr(refund, actor);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"in", "out", "reverse", "no-rf", "concurrent"})
+    void oneFullReceiptResolvesTwoCompatiblePartialsOnce(String mode) throws Exception {
+        boolean incoming = "in".equals(mode);
+        String actor = testStaffBearer();
+        var refund = incoming ? null : pendingRefundWithRecipient(actor);
+        if (!incoming) startQr(refund, actor);
+        var full = incoming ? transfer(ACCOUNT) : debitFor(refund);
+        var noId = new LinkedHashMap<>(full);
+        noId.remove("id");
+        var noTime = new LinkedHashMap<>(full);
+        noTime.remove("transactionDate");
+        if ("no-rf".equals(mode)) {
+            noId.put("content", "BANK");
+            noTime.put("content", "BANK");
+        }
+        long count = events.count(), postings = journal.count();
+        boolean reverse = "reverse".equals(mode);
+        var first = sendPartial(reverse ? noTime : noId);
+        var second = sendPartial(reverse ? noId : noTime);
+        var alias = reverse ? second : first;
+        var canonical = reverse ? first : second;
+        assertEquals(postings, journal.count());
+        assertEquals(count + 2, events.count());
+        byte[] raw = mapper.writeValueAsBytes(full);
+        if ("concurrent".equals(mode)) {
+            assertEquals(200, raceWithDebit(raw, () -> signed(raw, timestamp()).andReturn().getResponse().getStatus()));
+        } else {
+            signed(raw, timestamp()).andExpect(status().isOk());
+        }
+        signed(raw, timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(noId), timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(noTime), timestamp()).andExpect(status().isOk());
+        var resolved = events.findById(canonical.getId()).orElseThrow();
+        var archived = events.findById(alias.getId()).orElseThrow();
+        assertEquals(alias.getPayloadHash(), archived.getPayloadHash());
+        assertEquals(PaymentProviderEventStatus.IGNORED, archived.getStatus());
+        assertEquals(alias.getProviderReference(), resolved.getProviderReference());
+        assertEquals(identity.sha256(raw), resolved.getPayloadHash());
+        assertNull(resolved.getLastError());
+        assertEquals(count + 2, events.count());
+        assertEquals(postings + 1, journal.count());
+        if (incoming) {
+            assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, resolved.getStatus());
+            assertEquals(409, ignoreAtVersion(canonical, actor));
+            assertEquals(200, ignoreAtVersion(resolved, actor));
+        } else {
+            assertEquals(PaymentProviderEventStatus.PROCESSED, resolved.getStatus());
+            assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+            assertNoRefundQr(refund, actor);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"same", "different"})
+    void repeatedRefundMemoRequiresExactlyOneDistinctRevision(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var debit = debitFor(refund);
+        String code = refund.getRefundCode();
+        boolean same = "same".equals(mode);
+        debit.put("content", code + " TK1 / " + code.toLowerCase(java.util.Locale.ROOT) + (same ? " tk1" : " TK2"));
+        long before = journal.count();
+        var receipt = sendPartial(debit);
+        signed(mapper.writeValueAsBytes(debit), timestamp()).andExpect(status().isOk());
+        assertEquals(same ? PaymentProviderEventStatus.PROCESSED : PaymentProviderEventStatus.REVIEW_REQUIRED,
+                receipt.getStatus());
+        if (same) assertEquals(code + " TK1", receipt.getRefundAttempt());
+        else assertEquals("SEPAY_RECEIPT_CONFLICT", receipt.getLastError());
+        assertEquals(same ? RefundStatus.SUCCEEDED : RefundStatus.REQUESTED,
+                refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(before + (same ? 1 : 0), journal.count());
+        assertNoRefundQr(refund, actor);
+    }
+
+    @Test
+    void onlyRecognizedBankSuffixMayFollowAnExplicitGeneratedPaymentCode() throws Exception {
+        String code = sePayService.newPaymentCode(123L);
+        for (String suffix : List.of("FT0123", "FT0123A", "FT0123 " + sePayService.newPaymentCode(124L),
+                sePayService.newPaymentCode(125L), "X0123")) {
+            var body = transfer(ACCOUNT);
+            body.put("code", code);
+            body.put("content", code + suffix);
+            assertEquals("FT0123".equals(suffix) ? code : null, sendPartial(body).getPaymentCode());
+        }
+    }
+
+    @Test
+    void conflictingRefundCodesKeepBothTransfersOnHoldAndNeverPostTheSignedReplay() throws Exception {
+        var actor = testStaffBearer();
+        var first = pendingRefundWithRecipient(actor);
+        var second = pendingRefundWithRecipient(actor);
+        startQr(first, actor);
+        startQr(second, actor);
+        var full = debitFor(second);
+        var partial = new LinkedHashMap<>(full);
+        partial.put("content", "HOAN " + first.getRefundCode());
+        partial.remove("transactionDate");
+        long before = journal.count();
+        var held = sendPartial(partial);
+        signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+        full.put("content", partial.get("content"));
+        signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+        assertNoRefundQr(first, actor);
+        assertNoRefundQr(second, actor);
+        assertEquals("SEPAY_RECEIPT_CONFLICT", events.findById(held.getId()).orElseThrow().getLastError());
+        for (var refund : List.of(first, second)) {
+            assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        }
+        assertEquals(before, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"payment", "return"})
+    void directionlessCreditRestoresOnlyTheVerifiedIncomingMovement(String mode) throws Exception {
+        var credit = transfer(ACCOUNT);
+        boolean returned = "return".equals(mode);
+        if (returned) {
+            credit.put("code", null);
+            credit.put("content", "RF0123456789ABCDEF TK1");
+        }
+        var partial = new LinkedHashMap<>(credit);
+        partial.remove("transferType");
+        long before = journal.count();
+        var held = sendPartial(partial);
+        assertEquals(before, journal.count());
+        signed(mapper.writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        var ready = events.findById(held.getId()).orElseThrow();
+        assertEquals("in", ready.getTransferType());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, ready.getStatus());
+        assertEquals(credit.get("code"), ready.getPaymentCode());
+        if (returned) assertEquals(credit.get("content"), ready.getRefundAttempt());
+        assertNull(ready.getLastError());
+        assertEquals(before + 1, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"mixed", "partial-pair", "partial-reverse", "idless", "processed", "incoming", "revision"})
+    void disputedDebitsProtectAllNamedRefundsWithoutMovingMoneyTwice(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        var untouched = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var first = debitFor(a);
+        var next = new LinkedHashMap<>(first);
+        next.put("content", b.getRefundCode() + " TK1");
+        switch (mode) {
+            case "mixed" -> first.put("content", next.get("content") + " / " + a.getRefundCode() + " TK1");
+            case "idless" -> {
+                first.remove("id");
+                next.remove("id");
+            }
+            case "revision" -> first.put("content", a.getRefundCode() + " TK1 / " + a.getRefundCode() + " TK2");
+            case "partial-pair", "partial-reverse" -> {
+                first.remove("transactionDate");
+                next.remove("transactionDate");
+                if (mode.equals("partial-reverse")) {
+                    var prior = first.get("content");
+                    first.put("content", next.get("content"));
+                    next.put("content", prior);
+                }
+            }
+            case "incoming" -> {
+                first.put("transferType", "in");
+                first.put("content", "BANK TRANSFER");
+            }
+        }
+        long before = journal.count();
+        long queue = sePayService.reviewPage("", 0, 50).total();
+        var original = sendPartial(first);
+        if (mode.equals("mixed")) {
+            assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, original.getStatus(), original.getMessage());
+            assertNull(original.getLastError(), original.getMessage());
+            assertEquals(before + 1, journal.count(), original.getMessage());
+        }
+        for (var body : List.of(next, next, first)) signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+        if (mode.startsWith("partial")) {
+            var complete = new LinkedHashMap<>(debitFor(a));
+            complete.put("id", first.get("id"));
+            complete.put("referenceCode", first.get("referenceCode"));
+            signed(mapper.writeValueAsBytes(complete), timestamp()).andExpect(status().isOk());
+        }
+        assertEquals(queue + 1, sePayService.reviewPage("", 0, 50).total());
+        assertEquals(queue + 1, events.countNeedingReview(""));
+        var held = events.findById(original.getId()).orElseThrow();
+        assertEquals(original.getPayloadHash(), held.getPayloadHash());
+        assertEquals(400, ignoreAtVersion(held, actor));
+        assertEquals(400, ignoreAtVersion(held, testBearer(UserType.ADMIN)));
+        if (!mode.equals("incoming")) assertNoRefundQr(a, actor);
+        assertNoRefundQr(b, actor);
+        assertFalse(events.blocksPayout(untouched));
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(b.getId()).orElseThrow().getStatus());
+        assertEquals(mode.equals("processed") ? RefundStatus.SUCCEEDED : RefundStatus.REQUESTED,
+                refunds.findById(a.getId()).orElseThrow().getStatus());
+        assertEquals(before + (mode.startsWith("partial") || mode.equals("revision") || mode.equals("idless") ? 0 : 1),
+                journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"no-time", "no-id", "concurrent", "two-partials", "reordered", "legacy",
+            "amount", "reference", "revision", "only-one", "swapped", "contradicted"})
+    void mixedDebitNeedsOneMatchingSignedOriginalAndNeverChoosesARefund(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var full = debitFor(a);
+        String memo = a.getRefundCode() + " TK1 / " + b.getRefundCode() + " TK2";
+        full.put("content", memo);
+        var partial = new LinkedHashMap<>(full);
+        partial.remove(mode.equals("no-id") ? "id" : "transactionDate");
+        long before = journal.count(), queue = sePayService.reviewPage("", 0, 50).total();
+        var held = sendPartial(partial);
+        if (mode.equals("legacy")) {
+            held.setMixedRefundHash(null);
+            events.saveAndFlush(held);
+            signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+            assertEquals(before, journal.count());
+            signed(mapper.writeValueAsBytes(partial), timestamp()).andExpect(status().isOk());
+        }
+        if (mode.equals("contradicted")) {
+            var wrong = new LinkedHashMap<>(full);
+            wrong.put("content", memo.replace("TK2", "TK3"));
+            signed(mapper.writeValueAsBytes(wrong), timestamp()).andExpect(status().isOk());
+        }
+        if (mode.equals("two-partials")) {
+            var noId = new LinkedHashMap<>(full);
+            noId.remove("id");
+            sendPartial(noId);
+        }
+        assertEquals(before, journal.count());
+        switch (mode) {
+            case "reordered" -> full.put("content", b.getRefundCode() + " TK2 / " + a.getRefundCode() + " TK1");
+            case "swapped" -> full.put("content", b.getRefundCode() + " TK1 / " + a.getRefundCode() + " TK2");
+            case "amount" -> full.put("transferAmount", 35001);
+            case "reference" -> full.put("referenceCode", "OTHER-" + IDS.incrementAndGet());
+            case "revision" -> full.put("content", memo.replace("TK2", "TK3"));
+            case "only-one" -> full.put("content", a.getRefundCode() + " TK1");
+        }
+        byte[] bytes = mapper.writeValueAsBytes(full);
+        if (mode.equals("concurrent")) {
+            assertEquals(200, raceWithDebit(bytes,
+                    () -> signed(bytes, timestamp()).andReturn().getResponse().getStatus()));
+        } else {
+            signed(bytes, timestamp()).andExpect(status().isOk());
+        }
+        boolean matched = List.of("no-id", "no-time", "concurrent", "two-partials", "reordered", "legacy").contains(mode);
+        assertEquals(before + (matched ? 1 : 0), journal.count());
+        signed(bytes, timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(partial), timestamp()).andExpect(status().isOk());
+        if (mode.equals("two-partials")) {
+            var replay = new LinkedHashMap<>(full);
+            replay.remove("id");
+            signed(mapper.writeValueAsBytes(replay), timestamp()).andExpect(status().isOk());
+        }
+        assertEquals(before + (matched ? 1 : 0), journal.count());
+        var reviewed = events.findById(held.getId()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, reviewed.getStatus());
+        assertEquals(matched, reviewed.getVerifiedReceiptHash() != null);
+        assertEquals(queue + 1, sePayService.reviewPage("", 0, 50).total());
+        for (var refund : List.of(a, b)) {
+            assertNoRefundQr(refund, actor);
+            assertTrue(events.hasDisputedRefund(refund.getRefundCode()));
+            assertFalse(journal.existsByRefundId(refund.getId()));
+            assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"amount", "reference", "direction", "later-amount", "later-reference"})
+    void missingRefundCodeCannotEraseAnEarlierBankConflict(String change) throws Exception {
+        var actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var full = debitFor(refund);
+        full.put("content", refund.getRefundCode() + " TK1");
+        var noCode = new LinkedHashMap<>(full);
+        noCode.remove("transactionDate");
+        noCode.put("content", "TRANSFER");
+        var altered = new LinkedHashMap<>(noCode);
+        switch (change) {
+            case "amount" -> altered.put("transferAmount", 45000);
+            case "reference" -> altered.put("referenceCode", "OTHER-" + IDS.incrementAndGet());
+            case "direction" -> {
+                altered.put("transferType", "in");
+                altered.put("content", full.get("content"));
+            }
+            case "later-amount" -> { noCode.remove("transferAmount"); altered.put("transferAmount", 45000); }
+            case "later-reference" -> { noCode.remove("referenceCode"); altered.put("referenceCode", "OTHER-" + IDS.incrementAndGet()); }
+        }
+        long before = journal.count();
+        for (var body : List.of(noCode, altered, full, full)) {
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+            assertEquals(before, journal.count());
+        }
+        assertTrue(events.hasDisputedRefund(refund.getRefundCode()));
+        assertNoRefundQr(refund, actor);
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unknown-amount-first", "code-first", "case-only", "case-missing-id", "case-replay", "case-supplement"})
+    void complementaryNoticesNeedACompleteReceiptAndKeepOnePosting(String mode) throws Exception {
+        var actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var full = debitFor(refund);
+        full.put("referenceCode", "BANK-" + IDS.incrementAndGet());
+        full.put("content", refund.getRefundCode() + " TK1");
+        var first = new LinkedHashMap<>(full);
+        var second = new LinkedHashMap<>(full);
+        String missing = mode.equals("case-missing-id") ? "id" : "transactionDate";
+        first.remove(missing);
+        second.remove(missing);
+        if (mode.startsWith("case-")) {
+            second.put("referenceCode", full.get("referenceCode").toString().toLowerCase(java.util.Locale.ROOT));
+            if (mode.equals("case-supplement")) first.remove("referenceCode");
+        } else {
+            first.remove("transferAmount");
+            first.put("content", "TRANSFER");
+        }
+        long before = journal.count(), queue = sePayService.reviewPage("", 0, 50).total();
+        if (!mode.equals("case-replay")) {
+            var order = mode.equals("code-first") ? List.of(second, first) : List.of(first, second);
+            for (var body : order) {
+                signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+                assertEquals(before, journal.count());
+            }
+            assertNoRefundQr(refund, actor);
+        }
+        if (mode.equals("case-replay")) second.put("transactionDate", full.get("transactionDate"));
+        for (var body : List.of(full, mode.equals("case-replay") ? second : full)) {
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+            assertEquals(before + 1, journal.count());
+            assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+            assertEquals(queue, sePayService.reviewPage("", 0, 50).total());
+            assertFalse(events.hasDisputedRefund(refund.getRefundCode()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"direction-first", "unknown-first", "with-id", "mixed", "mixed-no-direction",
+            "mixed-reordered", "mixed-reordered-no-direction", "mixed-repeated-code", "mixed-bare"})
+    void compareAllRecipientVersionsBeforeBookingAnyDebit(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var full = debitFor(a);
+        String first = a.getRefundCode() + " TK1", changed = a.getRefundCode() + " TK3";
+        String other = b.getRefundCode() + " TK2";
+        full.put("content", first);
+        var partial = new LinkedHashMap<>(full);
+        partial.remove("id");
+        long before = journal.count();
+        boolean compatible = mode.startsWith("mixed-reordered") || mode.equals("mixed-bare");
+        if (mode.equals("mixed-bare")) partial.put("content", "HOAN " + a.getRefundCode());
+        if (mode.startsWith("mixed")) {
+            if (mode.endsWith("no-direction")) partial.remove("transferType");
+            full.put("content", other + " / " + (compatible ? first : changed)
+                    + (mode.equals("mixed-repeated-code") ? " / " + first : ""));
+            signed(mapper.writeValueAsBytes(partial), timestamp()).andExpect(status().isOk());
+        } else {
+            var unknown = new LinkedHashMap<>(partial);
+            unknown.remove("transferType");
+            unknown.put("content", changed);
+            if (mode.equals("with-id")) {
+                partial.put("id", full.get("id"));
+                partial.remove("transactionDate");
+            }
+            var order = mode.equals("unknown-first") ? List.of(unknown, partial) : List.of(partial, unknown);
+            for (var body : order) signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+        }
+        assertEquals(before, journal.count());
+        for (int i = 0; i < 2; i++) {
+            signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+            assertEquals(before + (compatible ? 1 : 0), journal.count());
+            assertTrue(events.hasDisputedRefund(a.getRefundCode()));
+            assertEquals(mode.startsWith("mixed"), events.hasDisputedRefund(b.getRefundCode()));
+            assertNoRefundQr(a, actor);
+            assertFalse(journal.existsByRefundId(a.getId()));
+            assertFalse(journal.existsByRefundId(b.getId()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unlabelled-first", "mixed-first", "direct", "conflict", "changed-pair"})
+    void missingMemoNeverChoosesARefundOrHidesContradictoryMixedEvidence(String mode) throws Exception {
+        var actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var full = debitFor(a);
+        full.put("content", a.getRefundCode() + " TK1 / " + b.getRefundCode() + " TK2");
+        var partial = new LinkedHashMap<>(full);
+        partial.remove("transactionDate");
+        var blank = new LinkedHashMap<>(partial);
+        blank.put("content", "TRANSFER");
+        if (mode.equals("conflict")) blank.put("transferAmount", 45000);
+        else blank.remove("transferAmount");
+        if (mode.equals("changed-pair")) partial.put("content", a.getRefundCode() + " TK3 / " + b.getRefundCode() + " TK2");
+        long before = journal.count();
+        var order = mode.equals("direct") ? List.of(blank)
+                : mode.equals("mixed-first") ? List.of(partial, blank) : List.of(blank, partial);
+        for (var body : order) {
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+            assertEquals(before, journal.count());
+        }
+        boolean consistent = !mode.equals("conflict") && !mode.equals("changed-pair");
+        for (int i = 0; i < 2; i++) {
+            signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+            assertEquals(before + (consistent ? 1 : 0), journal.count());
+            for (var refund : List.of(a, b)) {
+                assertTrue(events.hasDisputedRefund(refund.getRefundCode()));
+                assertNoRefundQr(refund, actor);
+                assertFalse(journal.existsByRefundId(refund.getId()));
+            }
+        }
+    }
+
+    @Test
+    void directionlessMixedNoticeRetainsAnInterveningCreditBeforeDebitReplay() throws Exception {
+        var actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var full = debitFor(a);
+        full.put("content", a.getRefundCode() + " TK1 / " + b.getRefundCode() + " TK2");
+        var unknown = new LinkedHashMap<>(full);
+        unknown.remove("transferType");
+        var credit = new LinkedHashMap<>(full);
+        credit.put("transferType", "in");
+        credit.remove("transactionDate");
+        long before = journal.count();
+        for (var body : List.of(unknown, credit, full, full)) {
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+            assertEquals(before, journal.count());
+            assertTrue(events.hasDisputedRefund(a.getRefundCode()));
+            assertTrue(events.hasDisputedRefund(b.getRefundCode()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"NT", "TN", "NR", "RN", "NTR", "RTN"})
+    void firstSignedDebitRetiresAllMatchingUnpostedNotices(String order) throws Exception {
+        String actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var full = debitFor(refund);
+        long before = journal.count(), queue = sePayService.reviewPage("", 0, 50).total();
+        for (char kind : order.toCharArray()) {
+            var copy = new LinkedHashMap<>(full);
+            if (kind != 'T') copy.remove("id");
+            if (kind == 'N') copy.remove("transferType");
+            if (kind == 'T') copy.remove("transactionDate");
+            signed(mapper.writeValueAsBytes(copy), timestamp()).andExpect(status().isOk());
+        }
+        assertEquals(before, journal.count());
+        signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(before + 1, journal.count());
+        assertEquals(queue, sePayService.reviewPage("", 0, 50).total());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"first", "last", "different-reference", "different-amount"})
+    void onlyExactDirectionlessIdlessDebitMayJoinSignedOriginal(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var complete = debitFor(refund);
+        var copy = new LinkedHashMap<>(complete);
+        copy.remove("id");
+        copy.remove("transferType");
+        if (mode.equals("different-reference")) copy.put("referenceCode", "DIFFERENT-" + IDS.incrementAndGet());
+        if (mode.equals("different-amount")) copy.put("transferAmount", 35100);
+        long before = journal.count(), queue = sePayService.reviewPage("", 0, 50).total();
+        var order = mode.equals("last") ? List.of(complete, copy, copy) : List.of(copy, complete, complete, copy);
+        for (var body : order) signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+        if (!mode.startsWith("different")) {
+            assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+            assertEquals(before + 1, journal.count());
+            assertEquals(queue, sePayService.reviewPage("", 0, 50).total());
+        } else {
+            assertTrue(sePayService.reviewPage("", 0, 50).total() > queue);
+            assertNoRefundQr(refund, actor);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"FT12345678901234567890", "FT123456789012345678901", "FT12345678901234567890X"})
+    void longBankTraceRequiresExactExplicitCodeAndCompleteBoundaries(String suffix) throws Exception {
+        var code = sePayService.newPaymentCode(10001L);
+        var body = transfer(ACCOUNT);
+        body.put("code", code);
+        body.put("content", "TT " + code + suffix);
+        assertEquals(suffix.length() == 22 ? code : null, sendPartial(body).getPaymentCode());
+    }
+
+    @Test
+    void concurrentPartialDeliveriesExtendSameHoldWithoutLosingCodes() throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        var c = pendingRefundWithRecipient(actor);
+        var first = debitFor(a);
+        first.remove("transactionDate");
+        long before = journal.count();
+        var receipt = sendPartial(first);
+        var second = new LinkedHashMap<>(first);
+        var third = new LinkedHashMap<>(first);
+        second.put("content", b.getRefundCode() + " TK1");
+        third.put("content", c.getRefundCode() + " TK1");
+        assertEquals(200, raceWithDebit(mapper.writeValueAsBytes(second),
+                () -> signed(mapper.writeValueAsBytes(third), timestamp()).andReturn().getResponse().getStatus()));
+        for (var refund : List.of(a, b, c)) {
+            assertTrue(events.blocksPayout(refund));
+            assertEquals(1, sePayService.reviewPage(refund.getRefundCode(), 0, 10).total());
+            assertNoRefundQr(refund, actor);
+        }
+        assertEquals(before, journal.count());
+        assertEquals(receipt.getPayloadHash(), events.findById(receipt.getId()).orElseThrow().getPayloadHash());
+    }
+
+    @Test
+    void verifiedReplayCanRetireAnOlderDirectionlessNoticeWithoutAnotherPayment() throws Exception {
+        String actor = testStaffBearer();
+        var refund = pendingRefundWithRecipient(actor);
+        startQr(refund, actor);
+        var complete = debitFor(refund);
+        var copy = new LinkedHashMap<>(complete);
+        copy.remove("id");
+        copy.remove("transferType");
+        var notice = sendPartial(copy);
+        var reference = notice.getProviderReference();
+        // Recreate the two independent rows retained by the old handler.
+        notice.setProviderReference(null);
+        events.saveAndFlush(notice);
+        var paid = sendPartial(complete);
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        notice = events.findById(notice.getId()).orElseThrow();
+        notice.setProviderReference(reference);
+        events.saveAndFlush(notice);
+        long before = journal.count();
+        for (int i = 0; i < 2; i++) signed(mapper.writeValueAsBytes(complete), timestamp()).andExpect(status().isOk());
+        assertEquals(PaymentProviderEventStatus.IGNORED, events.findById(notice.getId()).orElseThrow().getStatus());
+        assertEquals(PaymentProviderEventStatus.PROCESSED, events.findById(paid.getId()).orElseThrow().getStatus());
+        assertEquals(before, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"two-refunds", "two-revisions", "split-revisions", "split-reversed", "unallocated",
+            "split-other-refund", "split-no-code", "split-no-direction", "split-late-unknown", "split-both-partial",
+            "split-missing-amount", "split-missing-time"})
+    void disputeBlocksOpeningFallbackAndUsingAnAlreadyUploadedProof(String mode) throws Exception {
+        String staff = testStaffBearer();
+        String admin = testBearer(UserType.ADMIN);
+        var a = pendingRefundWithRecipient(staff);
+        var b = pendingRefundWithRecipient(staff);
+        startQr(a, admin);
+        startQr(b, admin);
+        String base = "/api/payments/refund/";
+        byte[] reason = mapper.writeValueAsBytes(Map.of("reason", "Đã kiểm tra giao dịch thử chưa có webhook"));
+        mvc.perform(patch(base + a.getId() + "/manual-fallback/open").header("Authorization", admin)
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(reason))
+                .andExpect(status().isOk());
+        var info = mapper.readTree(mvc.perform(get(base + a.getId() + "/manual-details").header("Authorization", staff))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        var proof = mapper.readTree(mvc.perform(multipart("/files/upload").file(receipt()).param("folder", "REFUND_PROOFS")
+                        .param("refundId", a.getId()).header("Authorization", staff))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        var debit = debitFor(a);
+        if (mode.equals("unallocated")) {
+            // A bank debit under this RF may have been posted before dispute markers existed.
+            for (var refund : List.of(a, b)) {
+                var different = debitFor(refund);
+                different.put("transferAmount", 34999);
+                long entries = journal.count();
+                signed(mapper.writeValueAsBytes(different), timestamp()).andExpect(status().isOk());
+                assertEquals(entries + 1, journal.count());
+                assertFalse(events.hasDisputedRefund(refund.getRefundCode()));
+                assertNoRefundQr(refund, staff);
+            }
+        } else if (mode.startsWith("split-")) {
+            for (var refund : List.of(a, b)) {
+                var full = debitFor(refund);
+                full.put("content", refund.getRefundCode() + " TK2");
+                var partial = new LinkedHashMap<>(full);
+                partial.remove("id");
+                partial.put("content", refund.getRefundCode() + " TK1");
+                if (mode.equals("split-no-direction")) partial.remove("transferType");
+                if (mode.equals("split-other-refund")) full.put("content",
+                        (refund == a ? b : a).getRefundCode() + " TK1");
+                if (mode.equals("split-no-code")) full.put("content", "PAYMENT");
+                if (mode.equals("split-late-unknown") || mode.equals("split-both-partial")) {
+                    partial.remove("transferType");
+                    if (mode.equals("split-late-unknown")) full.put("content", "TRANSFER");
+                    else full.remove("id");
+                }
+                if (mode.startsWith("split-missing-")) {
+                    full.put("content", "TRANSFER");
+                    partial.remove(mode.endsWith("amount") ? "transferAmount" : "transactionDate");
+                }
+                var sequence = mode.equals("split-reversed") || mode.equals("split-late-unknown")
+                        ? List.of(full, partial) : List.of(partial, full);
+                for (var body : List.of(sequence.get(0), sequence.get(1), full))
+                    signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+                if (!mode.startsWith("split-missing-")) assertTrue(events.hasDisputedRefund(refund.getRefundCode()));
+                assertNoRefundQr(refund, staff);
+            }
+        } else if (mode.equals("two-revisions")) {
+            for (var refund : List.of(a, b)) {
+                var contradictory = debitFor(refund);
+                contradictory.put("content", refund.getRefundCode() + " TK1 / " + refund.getRefundCode() + " TK2");
+                sendPartial(contradictory);
+                assertNoRefundQr(refund, staff);
+            }
+        } else {
+            debit.put("content", a.getRefundCode() + " TK1 / " + b.getRefundCode() + " TK1");
+            sendPartial(debit);
+        }
+        long before = journal.count();
+        mvc.perform(get(base + a.getId() + "/manual-details").header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receiptDisputed").value(true));
+        mvc.perform(patch(base + b.getId() + "/manual-fallback/open").header("Authorization", admin)
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json").content(reason))
+                .andExpect(status().isBadRequest());
+        var completion = Map.of("fallbackReason", "Đối chiếu chứng từ tại quầy",
+                "recipientId", info.required("recipientId").asText(), "recipientVersion", info.required("recipientVersion").asLong(),
+                "proofAssetId", proof.required("assetId").asLong(), "refundVersion", proof.required("refundVersion").asLong(),
+                "transferredAt", LocalDateTime.now(ZoneId.of("Asia/Ho_Chi_Minh")).minusMinutes(1).toString());
+        mvc.perform(patch(base + a.getId() + "/manual-complete").header("Authorization", staff)
+                        .header("Idempotency-Key", UUID.randomUUID()).contentType("application/json")
+                        .content(mapper.writeValueAsBytes(completion)))
+                .andExpect(status().isBadRequest());
+        // A complete, undisputed debit received first must never be reversed by a later conflict.
+        assertEquals(mode.equals("split-reversed") ? RefundStatus.SUCCEEDED : RefundStatus.REQUESTED,
+                refunds.findById(a.getId()).orElseThrow().getStatus());
+        assertEquals(before, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void anObservedWrongAmountOnlyAllowsAnIndependentVerifiedDebit(boolean separateReference) throws Exception {
+        String staff = testStaffBearer();
+        var refund = pendingRefundWithRecipient(staff);
+        startQr(refund, staff);
+        var wrong = debitFor(refund);
+        wrong.put("transferAmount", 34999);
+        var correct = debitFor(refund);
+        if (!separateReference) correct.put("referenceCode", wrong.get("referenceCode"));
+        long before = journal.count();
+        signed(mapper.writeValueAsBytes(wrong), timestamp()).andExpect(status().isOk());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertNoRefundQr(refund, staff);
+        for (var receipt : List.of(correct, wrong, correct)) {
+            signed(mapper.writeValueAsBytes(receipt), timestamp()).andExpect(status().isOk());
+        }
+        var original = events.findByProviderAndProviderEventId(
+                PaymentProvider.SEPAY, wrong.get("id").toString()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, original.getStatus());
+        var saved = refunds.findById(refund.getId()).orElseThrow();
+        assertEquals(separateReference ? RefundStatus.SUCCEEDED : RefundStatus.REQUESTED, saved.getStatus());
+        if (separateReference) {
+            assertEquals(RefundCompletionMethod.SEPAY_WEBHOOK, saved.getCompletionMethod());
+            var matched = events.findByProviderAndProviderEventId(
+                    PaymentProvider.SEPAY, correct.get("id").toString()).orElseThrow();
+            assertEquals(matched.getId(), saved.getCompletionProviderEvent().getId());
+        }
+        assertEquals(before + 2, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"same", "amount", "reference", "other-refund"})
+    void lateRefundCodeHoldsQrButOnlyMatchingCompleteReceiptCanSettle(String mode) throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var complete = debitFor(a);
+        var partial = new LinkedHashMap<>(complete);
+        partial.remove("transactionDate");
+        var unnamed = new LinkedHashMap<>(partial);
+        unnamed.put("content", "BANK");
+        if (mode.equals("amount")) unnamed.put("transferAmount", 34000);
+        if (mode.equals("reference")) unnamed.put("referenceCode", "OTHER-REFERENCE");
+        var first = sendPartial(unnamed);
+        long before = journal.count();
+        for (var body : List.of(partial, partial, unnamed))
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+        var pending = events.findById(first.getId()).orElseThrow();
+        assertEquals(first.getPayloadHash(), pending.getPayloadHash());
+        assertNull(pending.getVerifiedReceiptHash());
+        assertEquals(before, journal.count());
+        assertNoRefundQr(a, actor);
+        assertFalse(events.blocksPayout(b));
+        assertEquals(400, ignoreAtVersion(pending, actor));
+        if (mode.equals("other-refund")) complete.put("content", "HOAN " + b.getRefundCode());
+        for (int i = 0; i < 2; i++) signed(mapper.writeValueAsBytes(complete), timestamp()).andExpect(status().isOk());
+        boolean settled = mode.equals("same");
+        assertEquals(settled ? RefundStatus.SUCCEEDED : RefundStatus.REQUESTED, refunds.findById(a.getId()).orElseThrow().getStatus());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(b.getId()).orElseThrow().getStatus());
+        assertEquals(mode.equals("other-refund"), events.blocksPayout(b));
+        assertEquals(before + (settled ? 1 : 0), journal.count());
+        assertEquals(settled ? 0 : 1, sePayService.reviewPage(a.getRefundCode(), 0, 10).total());
+    }
+
+    private void assertNoRefundQr(PaymentRefund refund, String bearer) throws Exception {
+        mvc.perform(get("/api/payments/refund/" + refund.getId() + "/manual-details").header("Authorization", bearer))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.refundQrCodeUrl").doesNotExist());
+    }
+
+    private PaymentProviderEvent sendPartial(Map<String,Object> value) throws Exception {
+        byte[] raw = mapper.writeValueAsBytes(value);
+        signed(raw, timestamp()).andExpect(status().isOk());
+        var digest = identity.sha256(raw);
+        return events.findAll().stream().filter(e -> digest.equals(e.getPayloadHash())).findFirst().orElseThrow();
+    }
+
+    private int ignoreAtVersion(PaymentProviderEvent receipt, String bearer) throws Exception {
+        return mvc.perform(patch("/api/payments/sepay/events/" + receipt.getId() + "/ignore")
+                .header("Authorization", bearer).header("Idempotency-Key", UUID.randomUUID())
+                .contentType("application/json").content(mapper.writeValueAsBytes(
+                        Map.of("reason", "Đã đối chiếu giao dịch", "eventVersion", receipt.getVersion()))))
+                .andReturn().getResponse().getStatus();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"before", "after"})
+    void correctedCreditRequiresAFreshReview(String when) throws Exception {
+        var full = transfer(ACCOUNT);
+        var partial = new LinkedHashMap<>(full);
+        partial.remove("id");
+        var old = sendPartial(partial);
+        String user = testStaffBearer();
+        if (when.equals("before")) assertEquals(200, ignoreAtVersion(old, user));
+        long entries = journal.count();
+        signed(mapper.writeValueAsBytes(full), timestamp()).andExpect(status().isOk());
+        if (when.equals("after")) assertEquals(409, ignoreAtVersion(old, user));
+        var actual = events.findById(old.getId()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, actual.getStatus());
+        assertEquals(full.get("id").toString(), actual.getProviderEventId());
+        assertEquals(entries + 1, journal.count());
+        mvc.perform(get("/api/payments/sepay/events/" + actual.getId()).header("Authorization", user))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.eventVersion").value(actual.getVersion().intValue()));
+        assertEquals(200, ignoreAtVersion(actual, user));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"same-ref", "no-ref", "opposite", "legacy", "busy-ref"})
+    void distinctWebhookIdsMustNotBeLostToAnAlias(String mode) throws Exception {
+        var first = transfer(ACCOUNT);
+        if (!mode.equals("same-ref")) first.put("referenceCode", "");
+        first.put("accumulated", 0);
+        var other = new LinkedHashMap<>(first);
+        other.put("id", IDS.incrementAndGet());
+        if (mode.equals("opposite")) other.put("transferType", "out");
+        long entries = journal.count(), count = events.count();
+        if (mode.equals("busy-ref")) {
+            var partial = new LinkedHashMap<>(other);
+            partial.remove("transactionDate");
+            sendPartial(partial);
+        }
+        var prior = sendPartial(first);
+        if (mode.equals("legacy")) {
+            prior.setVerifiedReceiptHash(null);
+            prior.setCompactPayloadHash(null);
+            events.saveAndFlush(prior);
+        }
+        byte[] raw = mapper.writeValueAsBytes(other);
+        signed(raw, timestamp()).andExpect(status().isOk());
+        signed(raw, timestamp()).andExpect(status().isOk());
+        assertEquals(count + 2, events.count());
+        assertEquals(entries + 2, journal.count());
+        var next = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, other.get("id").toString()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, next.getStatus());
+        assertEquals(other.get("transferType"), next.getTransferType());
+    }
+
+    @Test
+    void concurrentCorrectionsOfOneReferenceRetainBothWebhookIds() throws Exception {
+        var first = transfer(ACCOUNT);
+        var other = new LinkedHashMap<>(first);
+        other.put("id", IDS.incrementAndGet());
+        var partial = new LinkedHashMap<>(first);
+        partial.remove("id");
+        long entries = journal.count(), count = events.count();
+        sendPartial(partial);
+        byte[] one = mapper.writeValueAsBytes(first), two = mapper.writeValueAsBytes(other);
+        assertEquals(200, raceWithDebit(one, () -> signed(two, timestamp()).andReturn().getResponse().getStatus()));
+        assertEquals(count + 2, events.count());
+        for (var body : List.of(first, other)) {
+            var saved = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, body.get("id").toString()).orElseThrow();
+            assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, saved.getStatus());
+        }
+        signed(one, timestamp()).andExpect(status().isOk());
+        signed(two, timestamp()).andExpect(status().isOk());
+        assertEquals(entries + 2, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"different", "two", "repeated"})
+    void onlyOneDistinctPaymentCodeMayBePersistedForAutomaticRecovery(String mode) throws Exception {
+        var body = transfer(ACCOUNT);
+        String first = body.get("code").toString();
+        String other = "LPOTHER" + IDS.incrementAndGet();
+        if (mode.equals("two")) body.put("code", null);
+        body.put("content", mode.equals("different") ? other : first + " " + (mode.equals("two") ? other : first));
+        var row = sendPartial(body);
+        assertEquals(mode.equals("repeated") ? first : null, row.getPaymentCode());
+        assertNull(row.getPaymentTransaction());
+    }
+
+    private PaymentProviderEvent legacyReceipt(Map<String, Object> debit) throws Exception {
+        String id = debit.get("id").toString(), when = debit.get("transactionDate").toString();
+        String ref = debit.get("referenceCode").toString();
+        return PaymentProviderEvent.builder().provider(PaymentProvider.SEPAY)
+                .providerEventId(id).providerTxnId(id).dedupKey("legacy-" + id)
+                .providerReference(identity.stableProviderReference(ref, ACCOUNT, "out", 35_000L,
+                        10_000L, when, debit.get("content").toString()))
+                .bankReferenceCode(ref).transferType("out").amount(35_000L)
+                .merchantAccountId(sePayService.configuredMerchantAccountId())
+                .providerOccurredAt(when).providerOccurredAtUtc(identity.parseProviderOccurredAt(when))
+                .receivedAtUtc(Instant.now()).processingAttempts(1)
+                .payloadHash(identity.sha256(mapper.writeValueAsBytes(debit)))
+                .status(PaymentProviderEventStatus.PROCESSING).build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"utc", "no-raw-stale", "raw", "bank", "provider-ref", "attempt", "txn",
+            "received", "expired-retry", "processing", "backoff", "valid", "valid-sparse", "valid-old-no-ref"})
+    void originalDebitMustAgreeWithEveryStoredFieldBeforeRecovery(String mode) throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        if (mode.equals("valid-old-no-ref")) debit.put("referenceCode", "");
+        var old = legacyReceipt(debit);
+        switch (mode) {
+            case "valid-old-no-ref" -> old.setProviderReference(old.getProviderReference().replace("SEPAY-FP-OUT-", "SEPAY-FP-"));
+            case "no-raw-stale", "valid-sparse" -> { old.setProviderOccurredAt(null); old.setBankReferenceCode(null); }
+            case "raw" -> old.setProviderOccurredAt(old.getProviderOccurredAtUtc().minusSeconds(3600).toString());
+            case "bank" -> old.setBankReferenceCode("OTHER");
+            case "provider-ref" -> old.setProviderReference("OTHER");
+            case "attempt" -> old.setRefundAttempt(refund.getRefundCode() + " TK77");
+            case "txn" -> old.setProviderTxnId("OTHER");
+            case "received" -> old.setStatus(PaymentProviderEventStatus.RECEIVED);
+            case "expired-retry", "backoff" -> {
+                old.setStatus(PaymentProviderEventStatus.FAILED_RETRYABLE);
+                old.setNextRetryAtUtc(Instant.ofEpochSecond(Instant.now().getEpochSecond()
+                        + (mode.equals("backoff") ? 300 : -1)));
+            }
+        }
+        if (List.of("utc", "no-raw-stale", "received", "expired-retry", "processing", "backoff").contains(mode))
+            old.setProviderOccurredAtUtc(old.getProviderOccurredAtUtc().minusSeconds(7 * 86400L));
+        var saved = events.saveAndFlush(old);
+        long entries = journal.count(), count = events.count();
+        boolean active = mode.equals("processing") || mode.equals("backoff");
+        if (!active && saved.getStatus() == PaymentProviderEventStatus.PROCESSING)
+            sePayService.recoverInterrupted(saved);
+        byte[] bytes = mapper.writeValueAsBytes(debit);
+        signed(bytes, timestamp()).andExpect(status().isOk());
+        signed(bytes, timestamp()).andExpect(status().isOk());
+        var latest = events.findById(saved.getId()).orElseThrow();
+        var result = refunds.findById(refund.getId()).orElseThrow();
+        assertEquals(count, events.count());
+        if (mode.startsWith("valid")) {
+            assertEquals(RefundStatus.SUCCEEDED, result.getStatus());
+            assertEquals(entries + 1, journal.count());
+            assertEquals(PaymentProviderEventStatus.PROCESSED, latest.getStatus());
+            return;
+        }
+        assertEquals(RefundStatus.REQUESTED, result.getStatus());
+        assertNull(result.getCompletionProviderEvent());
+        assertNull(latest.getPaymentCode());
+        assertEquals(saved.getRefundAttempt(), latest.getRefundAttempt());
+        assertEquals(saved.getProviderOccurredAtUtc(), latest.getProviderOccurredAtUtc());
+        assertEquals(saved.getBankReferenceCode(), latest.getBankReferenceCode());
+        assertEquals(entries, journal.count());
+        if (active) {
+            assertEquals(saved.getStatus(), latest.getStatus());
+            assertEquals(saved.getNextRetryAtUtc(), latest.getNextRetryAtUtc());
+        } else {
+            assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, latest.getStatus());
+            assertTrue(events.hasIncompleteLegacyDebit(35_000L, saved.getReceivedAtUtc().minusSeconds(1)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"worker", "replay", "signed-reference", "future-at-receipt", "original-arrives-late",
+            "worker-no-id", "different-memo", "worker-wrong-reference"})
+    void interruptedDebitCannotBypassEvidenceChecks(String mode) throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        var old = legacyReceipt(debit);
+        if (!mode.equals("original-arrives-late")) old.setPaymentCode(refund.getRefundCode());
+        if (mode.equals("signed-reference") || mode.equals("worker-wrong-reference")) old.setBankReferenceCode("OTHER");
+        else if (mode.equals("worker-no-id")) {
+            old.setProviderTxnId(null);
+            old.setProviderEventId("missing-" + old.getPayloadHash().substring(0, 24));
+        } else if (mode.equals("different-memo")) {
+            debit.put("content", debit.get("content") + " TK99");
+        } else if (mode.equals("future-at-receipt") || mode.equals("original-arrives-late"))
+            old.setReceivedAtUtc(old.getProviderOccurredAtUtc().minusSeconds(3600));
+        else old.setProviderOccurredAtUtc(old.getProviderOccurredAtUtc().minusSeconds(3600));
+        if (!mode.startsWith("worker")) old.setStatus(PaymentProviderEventStatus.RECEIVED);
+        var saved = events.saveAndFlush(old);
+        long entries = journal.count();
+        if (mode.startsWith("worker")) sePayService.recoverInterrupted(saved);
+        if (!mode.equals("worker-no-id"))
+            signed(mapper.writeValueAsBytes(debit), timestamp()).andExpect(status().isOk());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, events.findById(saved.getId()).orElseThrow().getStatus());
+        assertEquals(entries, journal.count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"valid", "different-bytes", "contradictory-reference", "stale-time"})
+    void replayOfStoredLegacyDebitFinishesOnlyItsPendingRefund(String mode) throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        var old = legacyReceipt(debit);
+        old.setStatus(PaymentProviderEventStatus.PROCESSED);
+        old.setPaymentCode(refund.getRefundCode());
+        if (mode.equals("different-bytes")) old.setPayloadHash("1".repeat(64));
+        if (mode.equals("contradictory-reference")) old.setBankReferenceCode("OTHER");
+        if (mode.equals("stale-time")) old.setProviderOccurredAtUtc(old.getProviderOccurredAtUtc().minusSeconds(3600));
+        var posted = events.saveAndFlush(old);
         var pending = refunds.findById(refund.getId()).orElseThrow();
         pending.setStatus(RefundStatus.PROCESSING);
         pending.setCompletionProviderEvent(posted);
@@ -289,6 +1468,204 @@ class SePayWebhookIntegrationTest {
         byte[] body = mapper.writeValueAsBytes(debit);
         signed(body, timestamp()).andExpect(status().isOk());
         signed(body, timestamp()).andExpect(status().isOk());
+        var saved = refunds.findById(refund.getId()).orElseThrow();
+        if (mode.equals("valid")) {
+            assertEquals(RefundStatus.SUCCEEDED, saved.getStatus());
+            assertEquals(entries + 1, journal.count());
+        } else {
+            assertEquals(RefundStatus.PROCESSING, saved.getStatus());
+            assertNull(saved.getActualRefundAmount());
+            assertEquals(entries, journal.count());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"other-code", "account", "bank-without-date", "fraction", "fraction-replay", "attempt"})
+    void recoveryNeverPostsAnUnverifiedLegacyDebit(String problem) throws Exception {
+        var staff = testStaffBearer();
+        var a = pendingRefundWithRecipient(staff);
+        var b = pendingRefundWithRecipient(staff);
+        var d = debitFor(a);
+        String attempt = a.getRefundCode() + " TK1";
+        d.put("content", "HOAN " + attempt);
+        if (problem.startsWith("fraction")) d.put("transferAmount", new BigDecimal("35000.5"));
+        var old = legacyReceipt(d);
+        old.setPaymentCode(problem.equals("other-code") ? b.getRefundCode() : a.getRefundCode());
+        old.setRefundAttempt(problem.equals("attempt") ? a.getRefundCode() + " TK2" : attempt);
+        old.setMessage("SEPAY_DEBIT_V1 " + attempt);
+        if (problem.equals("account")) old.setAccountNumberMasked("****9999");
+        if (problem.equals("bank-without-date")) {
+            old.setProviderOccurredAt(null);
+            old.setBankReferenceCode("OTHER");
+        }
+        var stored = events.saveAndFlush(old);
+        long entries = journal.count();
+        if (!problem.equals("fraction")) signed(mapper.writeValueAsBytes(d), timestamp()).andExpect(status().isOk());
+        sePayService.recoverInterrupted(stored);
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(a.getId()).orElseThrow().getStatus());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(b.getId()).orElseThrow().getStatus());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, events.findById(stored.getId()).orElseThrow().getStatus());
+        assertEquals(entries, journal.count());
+        if (problem.equals("other-code")) {
+            assertTrue(events.blocksPayout(a), "The refund named by the attempt must not be paid again");
+            assertTrue(events.blocksPayout(b), "The conflicting code must stay on hold");
+            assertFalse(events.blocksPayout(pendingRefundWithRecipient(staff)),
+                    "The amount alone does not identify the debit");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing-id", "future", "truncated"})
+    void interruptedCreditCannotTurnAnInvalidRedeliveryIntoCash(String problem) throws Exception {
+        var transfer = transfer(ACCOUNT);
+        if (problem.equals("missing-id")) transfer.remove("id");
+        if (problem.equals("future")) transfer.put("transactionDate", Instant.now().plusSeconds(120).toString());
+        if (problem.equals("truncated")) transfer.put("transferAmount", new BigDecimal("10000.50"));
+        byte[] body = mapper.writeValueAsBytes(transfer);
+        String hash = identity.sha256(body);
+        String txn = transfer.get("id") == null ? null : transfer.get("id").toString();
+        String id = txn == null ? "missing-" + hash.substring(0, 24) : txn;
+        String when = transfer.get("transactionDate").toString();
+        var old = events.saveAndFlush(PaymentProviderEvent.builder().provider(PaymentProvider.SEPAY)
+                .providerEventId(id).providerTxnId(txn).dedupKey("old-" + id)
+                .merchantAccountId(sePayService.configuredMerchantAccountId()).paymentCode(transfer.get("code").toString())
+                .transferType("in").amount(10_000L).providerOccurredAt(when)
+                .providerOccurredAtUtc(identity.parseProviderOccurredAt(when)).receivedAtUtc(Instant.now())
+                .processingAttempts(1).payloadHash(hash).status(PaymentProviderEventStatus.PROCESSING).build());
+        long entries = journal.count();
+        signed(body, timestamp()).andExpect(status().isOk());
+        sePayService.recoverInterrupted(old);
+        var after = events.findById(old.getId()).orElseThrow();
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, after.getStatus());
+        assertNotNull(after.getLastError());
+        assertEquals(entries, journal.count());
+    }
+
+    @Test
+    void signedTimeCorrectionRestoresManualReviewOnlyForTheSameTransfer() throws Exception {
+        var credit = transfer(ACCOUNT);
+        byte[] valid = mapper.writeValueAsBytes(credit);
+        credit.remove("transactionDate");
+        long before = journal.count();
+        signed(mapper.writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        var event = events.findByProviderAndProviderEventId(PaymentProvider.SEPAY, credit.get("id").toString()).orElseThrow();
+        var different = mapper.readTree(valid);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) different).put("referenceCode", "UNRELATED");
+        signed(mapper.writeValueAsBytes(different), timestamp()).andExpect(status().isOk());
+        assertEquals(before, journal.count());
+        assertNotNull(events.findById(event.getId()).orElseThrow().getLastError());
+        signed(valid, timestamp()).andExpect(status().isOk());
+        signed(valid, timestamp()).andExpect(status().isOk());
+        var updated = events.findById(event.getId()).orElseThrow();
+        assertNull(updated.getLastError());
+        assertNotNull(updated.getProviderOccurredAtUtc());
+        assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, updated.getStatus());
+        assertEquals(before + 1, journal.count());
+    }
+
+    @Test
+    void missingIdentifierCannotMultiplyUnverifiedReceiptsOrBlockTheOriginal() throws Exception {
+        var credit = transfer(ACCOUNT);
+        byte[] valid = mapper.writeValueAsBytes(credit);
+        credit.remove("id");
+        long before = events.count(), entries = journal.count();
+        signed(mapper.writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        signed(mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        assertEquals(before + 1, events.count());
+        assertEquals(entries, journal.count());
+        signed(valid, timestamp()).andExpect(status().isOk());
+        signed(mapper.writeValueAsBytes(credit), timestamp()).andExpect(status().isOk());
+        assertEquals(before + 1, events.count());
+        assertEquals(entries + 1, journal.count());
+    }
+
+    @Test
+    void changingAnAttestedCodeAndAttemptTogetherCannotRedirectALeasedDebit() throws Exception {
+        var staff = testStaffBearer();
+        var target = pendingRefundWithRecipient(staff);
+        var other = pendingRefundWithRecipient(staff);
+        var debit = debitFor(target);
+        debit.put("content", "HOAN " + target.getRefundCode() + " TK1");
+        var old = legacyReceipt(debit);
+        old.setPaymentCode(target.getRefundCode());
+        var row = events.saveAndFlush(old);
+        long entries = journal.count();
+        signed(mapper.writeValueAsBytes(debit), timestamp()).andExpect(status().isOk());
+        var attested = events.findById(row.getId()).orElseThrow();
+        assertNotNull(attested.getVerifiedReceiptHash());
+        attested.setPaymentCode(other.getRefundCode());
+        attested.setRefundAttempt(other.getRefundCode() + " TK1");
+        attested.setMessage("SEPAY_DEBIT_V1 " + attested.getRefundAttempt());
+        sePayService.recoverInterrupted(events.saveAndFlush(attested));
+        assertEquals("SEPAY_RECEIPT_CONFLICT", events.findById(row.getId()).orElseThrow().getLastError());
+        assertEquals(RefundStatus.REQUESTED, refunds.findById(other.getId()).orElseThrow().getStatus());
+        assertEquals(entries, journal.count());
+    }
+
+    @Test
+    void verifiedOriginalReleasesAnInterruptedClaimOnlyOnceAfterItsLease() throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        var old = legacyReceipt(debit);
+        old.setPaymentCode(refund.getRefundCode());
+        old.setRefundAttempt("NO_REVISION");
+        var row = events.saveAndFlush(old);
+        long entries = journal.count();
+        sePayService.recoverInterrupted(row);
+        var waiting = events.findById(row.getId()).orElseThrow();
+        assertEquals("SEPAY_NEEDS_ORIGINAL", waiting.getLastError());
+        assertEquals(entries, journal.count());
+        byte[] raw = mapper.writeValueAsBytes(debit);
+        assertEquals(200, raceWithDebit(raw,
+                () -> signed(raw, timestamp()).andReturn().getResponse().getStatus()));
+        assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(PaymentProviderEventStatus.PROCESSED, events.findById(row.getId()).orElseThrow().getStatus());
+        assertEquals(entries + 1, journal.count());
+    }
+
+    @Test
+    void concurrentCorrectionsNeverDoublePostOrMergeAnotherTransferOfTheSameAmount() throws Exception {
+        var first = transfer(ACCOUNT);
+        var next = transfer(ACCOUNT);
+        next.put("transactionDate", first.get("transactionDate"));
+        byte[] raw = mapper.writeValueAsBytes(first);
+        first.remove("transactionDate");
+        long entries = journal.count(), rows = events.count();
+        signed(mapper.writeValueAsBytes(first), timestamp()).andExpect(status().isOk());
+        assertEquals(200, raceWithDebit(raw,
+                () -> signed(raw, timestamp()).andReturn().getResponse().getStatus()));
+        assertEquals(entries + 1, journal.count());
+        signed(mapper.writeValueAsBytes(next), timestamp()).andExpect(status().isOk());
+        assertEquals(rows + 2, events.count());
+        assertEquals(entries + 2, journal.count());
+    }
+
+    @Test
+    void harmlessJsonSpacingCanFinishOnlyTheLinkedLegacyRefund() throws Exception {
+        var refund = pendingRefundWithRecipient(testStaffBearer());
+        var debit = debitFor(refund);
+        var old = legacyReceipt(debit);
+        old.setStatus(PaymentProviderEventStatus.PROCESSED);
+        old.setPaymentCode(refund.getRefundCode());
+        var posted = events.saveAndFlush(old);
+        var pending = refunds.findById(refund.getId()).orElseThrow();
+        pending.setStatus(RefundStatus.PROCESSING);
+        pending.setCompletionProviderEvent(posted);
+        refunds.saveAndFlush(pending);
+        long entries = journal.count();
+        byte[] pretty = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(debit);
+        debit.put("referenceCode", "OTHER-BANK-REFERENCE");
+        signed(mapper.writeValueAsBytes(debit), timestamp()).andExpect(status().isOk());
+        assertEquals("SEPAY_PENDING_COMPLETION", events.findById(posted.getId()).orElseThrow().getLastError());
+        assertEquals(RefundStatus.PROCESSING, refunds.findById(refund.getId()).orElseThrow().getStatus());
+        assertEquals(entries, journal.count());
+        mvc.perform(patch("/api/payments/sepay/events/" + posted.getId() + "/ignore")
+                        .header("Authorization", testBearer(UserType.ADMIN)).header("Idempotency-Key", UUID.randomUUID())
+                        .contentType("application/json").content(mapper.writeValueAsBytes(
+                                Map.of("reason", "Phiếu vẫn đang chờ chứng từ gốc"))))
+                .andExpect(status().isBadRequest());
+        signed(pretty, timestamp()).andExpect(status().isOk());
+        signed(pretty, timestamp()).andExpect(status().isOk());
         assertEquals(RefundStatus.SUCCEEDED, refunds.findById(refund.getId()).orElseThrow().getStatus());
         assertEquals(entries + 1, journal.count());
     }
@@ -615,6 +1992,40 @@ class SePayWebhookIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tEA", "EtA", "tCA", "CtA", "maM", "amM", "uaM", "auM", "mpM", "pmM",
+            "miM", "imM", "mIM", "upM", "uiM", "DMM", "dMM", "DmM", "mDM", "mrM", "rDM"})
+    void preserveEveryKnownFactBeforePosting(String sequence) throws Exception {
+        String actor = testStaffBearer();
+        var a = pendingRefundWithRecipient(actor);
+        var b = pendingRefundWithRecipient(actor);
+        startQr(a, actor);
+        startQr(b, actor);
+        var base = debitFor(a);
+        boolean mixed = sequence.endsWith("M");
+        boolean contradiction = sequence.matches(".*[ECapiI].*");
+        base.put("content", a.getRefundCode() + " TK1" + (mixed ? " / " + b.getRefundCode() + " TK2" : ""));
+        long before = journal.count();
+        for (char step : (sequence + sequence.charAt(sequence.length() - 1)).toCharArray()) {
+            var body = new LinkedHashMap<>(base);
+            if ("tmECapid".indexOf(step) >= 0) body.remove("transactionDate");
+            if ("Ea".indexOf(step) >= 0) body.put("transferAmount", 45_000);
+            if ("Cp".indexOf(step) >= 0) body.put("referenceCode", "ALT-" + base.get("id"));
+            if ("iI".indexOf(step) >= 0) body.put("transferType", "in");
+            if ("Dd".indexOf(step) >= 0) body.remove("transferType");
+            if (step == 'r') body.remove("id");
+            if (step == 'u') body.remove("transferAmount");
+            signed(mapper.writeValueAsBytes(body), timestamp()).andExpect(status().isOk());
+        }
+        assertEquals(before + (contradiction ? 0 : 1), journal.count(), sequence);
+        assertTrue(events.hasDisputedRefund(a.getRefundCode()));
+        assertEquals(mixed, events.hasDisputedRefund(b.getRefundCode()));
+        assertNoRefundQr(a, actor);
+        if (mixed) assertNoRefundQr(b, actor);
+        for (var refund : List.of(a, b))
+            assertEquals(RefundStatus.REQUESTED, refunds.findById(refund.getId()).orElseThrow().getStatus());
     }
 
     private PaymentRefund pendingRefundWithRecipient(String staff) throws Exception {

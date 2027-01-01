@@ -51,6 +51,8 @@ public class ManualRefundDetailsResponse {
     private boolean waitingForRecipientCorrection;
     private CorrectionEmail correctionEmail;
     private boolean bankDebitReported;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Boolean receiptDisputed;
     private boolean canRequestRecipientCorrection;
     private boolean recipientCorrectionUnderReview;
     private boolean payoutReconciliationRequired;

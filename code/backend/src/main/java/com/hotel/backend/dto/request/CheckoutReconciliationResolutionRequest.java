@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.CheckoutCorrectionType;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.PositiveOrZero;
@@ -14,6 +15,7 @@ public class CheckoutReconciliationResolutionRequest {
 
     /** Required only for FEE_CORRECTION. */
     @PositiveOrZero(message = "Phụ phí mới không được âm")
+    @JsonDeserialize(using = ExactIntegerDeserializer.class)
     private Long correctedAdditionalFee;
 
     /** Required only for LINK_EXISTING_PAYMENT. */

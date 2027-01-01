@@ -2,6 +2,7 @@ package com.hotel.backend.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotel.backend.config.SePayConfig;
+import com.hotel.backend.exception.AppException;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.constant.PaymentPurpose;
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -59,6 +61,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -185,6 +188,21 @@ class SePayServiceTest {
     }
 
     @Test
+    void matchingCannotReplaceKnownBankTime() {
+        var original = Instant.now().minusSeconds(900);
+        var row = PaymentProviderEvent.builder().id("prior").provider(PaymentProvider.SEPAY)
+                .providerOccurredAtUtc(original).amount(50_000L).transferType("in")
+                .status(PaymentProviderEventStatus.REVIEW_REQUIRED).build();
+        when(providerEventRepository.findByIdForUpdate("prior")).thenReturn(Optional.of(row));
+        var request = new SePayEventMatchRequest();
+        request.setPaymentTransactionId("payment");
+        request.setProviderOccurredAtUtc(Instant.now());
+        assertThrows(AppException.class, () -> sePayService.matchReviewEvent("prior", request, reviewer()));
+        assertEquals(original, row.getProviderOccurredAtUtc());
+        verifyNoInteractions(transactionRepository, financialJournalService);
+    }
+
+    @Test
     void reviewIgnorePersistsReasonReviewerAndTerminalStatus() {
         PaymentProviderEvent event = PaymentProviderEvent.builder()
                 .id("review-ignore")
@@ -195,6 +213,7 @@ class SePayServiceTest {
         when(providerEventRepository.findByIdForUpdate("review-ignore"))
                 .thenReturn(Optional.of(event));
         SePayEventIgnoreRequest request = new SePayEventIgnoreRequest();
+        request.setEventVersion(event.getVersion());
         request.setReason("Đã xác minh đây là giao dịch test");
 
         var response = sePayService.ignoreReviewEvent(
@@ -524,7 +543,8 @@ class SePayServiceTest {
         Instant deadline = Instant.now().plusSeconds(600);
         var row = PaymentProviderEvent.builder().id("old-claim").provider(PaymentProvider.SEPAY)
                 .providerEventId("99774").providerTxnId("99774").transferType("out").amount(125_000L)
-                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .merchantAccountId(sePayService.configuredMerchantAccountId())
+                .providerOccurredAtUtc(Instant.parse("2026-07-18T03:30:00Z"))
                 .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
                 .nextRetryAtUtc(deadline).processingAttempts(2).status(state).build();
         when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
@@ -547,7 +567,8 @@ class SePayServiceTest {
         byte[] body = outgoingWebhookPayload(99773L, code + " TK41", 125_000L);
         var row = PaymentProviderEvent.builder().id("event-old-out").provider(PaymentProvider.SEPAY)
                 .providerEventId("99773").providerTxnId("99773").transferType("out").amount(125_000L)
-                .merchantAccountId(sePayService.configuredMerchantAccountId()).providerOccurredAtUtc(Instant.now())
+                .merchantAccountId(sePayService.configuredMerchantAccountId())
+                .providerOccurredAtUtc(Instant.parse("2026-07-18T03:30:00Z"))
                 .payloadHash(new SePayEventIdentity(config).sha256(body)).message("Đã nhận sự kiện từ sepay_webhook")
                 .processingAttempts(2).status(PaymentProviderEventStatus.PROCESSING).build();
         when(providerEventRepository.findByIdForUpdate(row.getId())).thenReturn(Optional.of(row));
@@ -844,20 +865,33 @@ class SePayServiceTest {
         verify(providerEventRepository, never()).save(any());
     }
 
-    @Test
-    void redeliveryCannotReplaceTheDurableAmountOfAnInterruptedEvent() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void redeliveryCannotReplaceTheDurableAmountOfAnInterruptedEvent(boolean previouslyVerified) {
         var payment = payment(PaymentStatus.PENDING, ReservationStatus.PAYMENT_PENDING, 50_000L);
-        stubPaymentLookup(payment);
+        if (previouslyVerified) stubPaymentLookup(payment);
+        var identity = new SePayEventIdentity(config);
+        var body = webhookPayload(9399L, 50_000L, "2026-07-15 10:30:00");
         var stored = PaymentProviderEvent.builder().id("event-9399").provider(PaymentProvider.SEPAY)
                 .providerEventId("9399").providerTxnId("9399").providerReference("bank-9399")
                 .status(PaymentProviderEventStatus.RECEIVED).amount(50_000L).transferType("in")
                 .paymentCode(PAYMENT_CODE).merchantAccountId(sePayService.configuredMerchantAccountId())
                 .providerOccurredAtUtc(Instant.parse("2026-07-15T03:30:00Z")).providerOccurredAt("2026-07-15 10:30:00")
-                .receivedAtUtc(Instant.now()).payloadHash("a".repeat(64)).build();
+                .receivedAtUtc(Instant.now()).payloadHash(identity.sha256(body)).build();
+        if (previouslyVerified) {
+            stored.setCompactPayloadHash(identity.compactHash(body));
+            stored.setVerifiedReceiptHash(identity.receiptHash(stored));
+        }
         when(providerEventRepository.findByProviderAndProviderEventId(PaymentProvider.SEPAY, "9399"))
                 .thenReturn(Optional.of(stored));
         sePayService.handleWebhook(webhookPayload(9399L, 90_000L));
         assertEquals(50_000L, stored.getAmount());
+        if (!previouslyVerified) {
+            assertEquals(PaymentProviderEventStatus.REVIEW_REQUIRED, stored.getStatus());
+            assertNull(payment.getReceivedAmount());
+            verifyNoInteractions(financialJournalService);
+            return;
+        }
         assertEquals(50_000L, payment.getReceivedAmount());
         assertEquals(0L, payment.getRefundRequiredAmount());
     }

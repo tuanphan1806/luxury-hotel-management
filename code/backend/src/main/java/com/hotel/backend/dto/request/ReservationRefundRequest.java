@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.RefundChannel;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -13,6 +14,7 @@ public class ReservationRefundRequest {
 
     // Keep the original idempotency payload for older clients that send only the channel.
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonDeserialize(using = ExactIntegerDeserializer.class)
     private Long expectedRefundAmount;
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private String paymentRevision;

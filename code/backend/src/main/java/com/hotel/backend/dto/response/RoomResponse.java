@@ -31,6 +31,8 @@ public class RoomResponse {
     private String roomTypeName;
     private String roomTypeNameEn;
     private Integer maxGuestsPerRoom;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String capacityWarning;
     private String maintenanceReason;
     private LocalDate maintenanceExpectedCompletedDate;
     @Builder.Default

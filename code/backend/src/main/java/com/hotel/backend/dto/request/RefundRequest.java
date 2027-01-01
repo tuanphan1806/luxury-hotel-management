@@ -1,5 +1,6 @@
 package com.hotel.backend.dto.request;
-import com.hotel.backend.constant.RefundChannel;
+
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;import com.hotel.backend.constant.RefundChannel;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -13,6 +14,7 @@ public class RefundRequest {
 
     @NotNull(message = "amount không được để trống")
     @Min(value = 1000, message = "Số tiền hoàn tối thiểu là 1,000 VND")
+    @JsonDeserialize(using = ExactIntegerDeserializer.class)
     private Long amount; // Số tiền hoàn toàn bộ của giao dịch
 
     private RefundChannel refundChannel;

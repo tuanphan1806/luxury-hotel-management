@@ -3,6 +3,7 @@ package com.hotel.backend.service;
 import com.hotel.backend.constant.AuditNotificationStatus;
 import com.hotel.backend.constant.AuditRiskLevel;
 import com.hotel.backend.constant.CheckoutReconciliationRequestStatus;
+import com.hotel.backend.config.SePayConfig;
 import com.hotel.backend.constant.PaymentProvider;
 import com.hotel.backend.constant.PaymentProviderEventStatus;
 import com.hotel.backend.constant.RefundStatus;
@@ -43,6 +44,7 @@ public class BusinessMonitoringService {
     private final AuditNotificationOutboxRepository outboxRepository;
     private final ReconciliationStateRepository reconciliationStateRepository;
     private final ReservationAuditService auditService;
+    private final SePayConfig sePayConfig;
 
     private final ConcurrentLinkedDeque<Instant> webhookAuthenticationFailures =
             new ConcurrentLinkedDeque<>();
@@ -125,14 +127,9 @@ public class BusinessMonitoringService {
                         .countByReceivedAtUtcBetween(startOfUtcDay, now))
                 .providerEventsRetrying(providerEventRepository
                         .countByStatus(PaymentProviderEventStatus.FAILED_RETRYABLE))
-                .paymentEventsReviewRequired(providerEventRepository
-                        .countByStatus(PaymentProviderEventStatus.REVIEW_REQUIRED))
-                .unmatchedIncomingTransfers(providerEventRepository
-                        .countByStatusAndTransferTypeIgnoreCase(
-                                PaymentProviderEventStatus.REVIEW_REQUIRED, "in"))
-                .unmatchedOutgoingRefundTransfers(providerEventRepository
-                        .countByStatusAndTransferTypeIgnoreCase(
-                                PaymentProviderEventStatus.REVIEW_REQUIRED, "out"))
+                .paymentEventsReviewRequired(providerEventRepository.countNeedingReview(""))
+                .unmatchedIncomingTransfers(providerEventRepository.countNeedingReview("in"))
+                .unmatchedOutgoingRefundTransfers(providerEventRepository.countNeedingReview("out"))
                 .overdueActiveRoomHolds(roomHoldRepository
                         .findExpiredActiveHolds(LocalDateTime.now(HOTEL_ZONE).minusMinutes(
                                 Math.max(0L, roomHoldOverdueGraceMinutes))).size())
@@ -196,6 +193,7 @@ public class BusinessMonitoringService {
     }
 
     private String reconciliationStatus(ReconciliationState state, Instant now) {
+        if (!sePayConfig.isReconciliationEnabled()) return "DISABLED";
         if (state == null || state.getLastRunAtUtc() == null) return "NEVER_RUN";
         if (state.getLastError() != null && !state.getLastError().isBlank()) return "FAILED";
         if (state.getLastRunAtUtc().isBefore(now.minus(

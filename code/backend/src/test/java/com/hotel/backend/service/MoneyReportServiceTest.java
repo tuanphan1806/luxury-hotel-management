@@ -56,6 +56,8 @@ class MoneyReportServiceTest {
                                 4,
                                 2,
                                 1,
+                                1,
+                                0,
                                 bd(2_000), MoneyReportResponse.InvoiceSummary.EMPTY)));
 
         var report = service.report(
@@ -74,6 +76,8 @@ class MoneyReportServiceTest {
         assertThat(report.totals().paymentCount()).isEqualTo(4);
         assertThat(report.totals().refundCount()).isEqualTo(2);
         assertThat(report.unmatchedTransferCount()).isEqualTo(1);
+        assertThat(report.unmatchedTransferReviewCount()).isEqualTo(1);
+        assertThat(report.pendingUnmatchedRefundCount()).isZero();
         assertThat(report.unmatchedTransferAmount())
                 .isEqualByComparingTo("2000");
         assertThat(report.totals().transferIncome())
@@ -89,11 +93,11 @@ class MoneyReportServiceTest {
         when(queryRepository.moneyFlow(any(StatisticsPeriod.class), eq(StatisticsGranularity.DAY)))
                 .thenReturn(List.of(
                         new BusinessStatisticsQueryRepository.MoneyFlowRow(paid, bd(110_000), bd(0), bd(0), bd(0),
-                                1, 0, 0, bd(0), MoneyReportResponse.InvoiceSummary.EMPTY),
+                                1, 0, 0, 0, 0, bd(0), MoneyReportResponse.InvoiceSummary.EMPTY),
                         new BusinessStatisticsQueryRepository.MoneyFlowRow(issued, bd(0), bd(0), bd(0), bd(0),
-                                0, 0, 0, bd(0), invoice),
+                                0, 0, 0, 0, 0, bd(0), invoice),
                         new BusinessStatisticsQueryRepository.MoneyFlowRow(issued.plusDays(1), bd(0), bd(0), bd(0), bd(0),
-                                0, 0, 0, bd(0), freeStay)));
+                                0, 0, 0, 0, 0, bd(0), freeStay)));
 
         var report = service.report(paid, issued.plusDays(1), "day");
         assertThat(report.periods().get(0).invoices().recognizedRevenue()).isZero();
