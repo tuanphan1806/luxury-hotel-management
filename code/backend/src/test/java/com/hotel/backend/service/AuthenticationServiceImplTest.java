@@ -9,6 +9,7 @@ import com.hotel.backend.entity.User;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.exception.MissingRefreshTokenException;
+import com.hotel.backend.exception.SupersededRefreshTokenException;
 import com.hotel.backend.repository.InvalidatedTokenRepository;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
@@ -168,13 +169,45 @@ class AuthenticationServiceImplTest {
                 .thenReturn("customer");
         when(jwtService.extractJti("old-refresh", TokenType.REFRESH_TOKEN))
                 .thenReturn("old-refresh-jti");
-        when(invalidatedTokenRepository.existsByToken("old-refresh-jti")).thenReturn(true);
+        when(invalidatedTokenRepository.findByToken("old-refresh-jti"))
+                .thenReturn(Optional.of(InvalidatedToken.builder().reason("LOGOUT").build()));
 
-        assertThrows(
+        assertThrowsExactly(
                 InvalidDataException.class,
                 () -> service.getRefreshToken("Bearer old-refresh"));
 
         verifyNoInteractions(userRepository, userTokenRepository);
+    }
+
+    @Test
+    void replacementLoginMakesTheOldSessionStaleWithoutIssuingTokens() {
+        when(jwtService.extractUsername("old-refresh", TokenType.REFRESH_TOKEN)).thenReturn("staff");
+        when(jwtService.extractJti("old-refresh", TokenType.REFRESH_TOKEN)).thenReturn("old-refresh-jti");
+        when(invalidatedTokenRepository.findByToken("old-refresh-jti"))
+                .thenReturn(Optional.of(InvalidatedToken.builder().reason("SESSION_REPLACED").build()));
+        assertThrowsExactly(SupersededRefreshTokenException.class,
+                () -> service.getRefreshToken("Bearer old-refresh"));
+        verifyNoInteractions(userRepository, userTokenRepository);
+    }
+
+    @Test
+    void losingTheAtomicRotationDoesNotTouchTheWinningStaffSession() {
+        User staff = activeUser(5L, UserType.STAFF);
+        when(jwtService.extractUsername("refresh", TokenType.REFRESH_TOKEN)).thenReturn(staff.getUsername());
+        when(jwtService.extractJti("refresh", TokenType.REFRESH_TOKEN)).thenReturn("old");
+        when(jwtService.extractSecurityVersion("refresh", TokenType.REFRESH_TOKEN)).thenReturn(staff.getSecurityVersion());
+        when(jwtService.extractExpiration("refresh", TokenType.REFRESH_TOKEN)).thenReturn(new Date());
+        when(userRepository.findByUsernameIgnoreCase(staff.getUsername())).thenReturn(Optional.of(staff));
+        when(invalidatedTokenRepository.insertInvalidatedToken(eq("old-access"), any(Date.class), eq("REFRESH_ROTATED")))
+                .thenReturn(0);
+        when(invalidatedTokenRepository.insertInvalidatedToken(eq("old"), any(Date.class), eq("REFRESH_ROTATED")))
+                .thenReturn(0);
+        when(userTokenRepository.findById(staff.getId())).thenReturn(Optional.of(UserToken.builder()
+                .userId(staff.getId()).accessToken("old-access").refreshToken("old").build()));
+
+        assertThrowsExactly(SupersededRefreshTokenException.class, () -> service.getRefreshToken("Bearer refresh"));
+        verify(userTokenRepository, never()).save(any());
+        verify(invalidatedTokenRepository, never()).save(any());
     }
 
     @Test
@@ -188,7 +221,7 @@ class AuthenticationServiceImplTest {
                 .thenReturn(customer.getSecurityVersion());
         when(jwtService.extractExpiration("old-refresh", TokenType.REFRESH_TOKEN))
                 .thenReturn(new Date(System.currentTimeMillis() + 120_000));
-        when(invalidatedTokenRepository.existsByToken("old-refresh-jti")).thenReturn(false);
+        when(invalidatedTokenRepository.findByToken("old-refresh-jti")).thenReturn(Optional.empty());
         when(userRepository.findByUsernameIgnoreCase(customer.getUsername()))
                 .thenReturn(Optional.of(customer));
         when(invalidatedTokenRepository.insertInvalidatedToken(
@@ -216,7 +249,7 @@ class AuthenticationServiceImplTest {
                 .thenReturn(staff.getSecurityVersion());
         when(jwtService.extractExpiration("old-refresh", TokenType.REFRESH_TOKEN))
                 .thenReturn(new Date(System.currentTimeMillis() + 120_000));
-        when(invalidatedTokenRepository.existsByToken("old-refresh-jti")).thenReturn(false);
+        when(invalidatedTokenRepository.findByToken("old-refresh-jti")).thenReturn(Optional.empty());
         when(userRepository.findByUsernameIgnoreCase(staff.getUsername()))
                 .thenReturn(Optional.of(staff));
         UserToken current = UserToken.builder()
@@ -225,7 +258,9 @@ class AuthenticationServiceImplTest {
                 .refreshToken("old-refresh-jti")
                 .build();
         when(userTokenRepository.findById(staff.getId())).thenReturn(Optional.of(current));
-        when(invalidatedTokenRepository.existsByToken("old-access-jti")).thenReturn(false);
+        when(invalidatedTokenRepository.insertInvalidatedToken(
+                eq("old-access-jti"), any(Date.class), eq("REFRESH_ROTATED")))
+                .thenReturn(1);
         when(invalidatedTokenRepository.insertInvalidatedToken(
                 eq("old-refresh-jti"), any(Date.class), eq("REFRESH_ROTATED")))
                 .thenReturn(1);
@@ -241,12 +276,10 @@ class AuthenticationServiceImplTest {
 
         service.getRefreshToken("Bearer old-refresh");
 
-        ArgumentCaptor<InvalidatedToken> rotatedAccess =
-                ArgumentCaptor.forClass(InvalidatedToken.class);
-        verify(invalidatedTokenRepository).save(rotatedAccess.capture());
-        assertEquals("old-access-jti", rotatedAccess.getValue().getToken());
-        assertEquals("REFRESH_ROTATED", rotatedAccess.getValue().getReason());
-        verify(invalidatedTokenRepository).insertInvalidatedToken(
+        var order = org.mockito.Mockito.inOrder(invalidatedTokenRepository);
+        order.verify(invalidatedTokenRepository).insertInvalidatedToken(
+                eq("old-access-jti"), any(Date.class), eq("REFRESH_ROTATED"));
+        order.verify(invalidatedTokenRepository).insertInvalidatedToken(
                 eq("old-refresh-jti"), any(Date.class), eq("REFRESH_ROTATED"));
         ArgumentCaptor<UserToken> rotated = ArgumentCaptor.forClass(UserToken.class);
         verify(userTokenRepository).save(rotated.capture());

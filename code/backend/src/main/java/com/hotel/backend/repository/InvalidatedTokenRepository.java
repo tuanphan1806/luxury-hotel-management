@@ -19,6 +19,7 @@ public interface InvalidatedTokenRepository extends JpaRepository<InvalidatedTok
     @Query(value = """
         INSERT INTO invalidated_tokens (token, expiry_time, reason)
         VALUES (:token, :expiryTime, :reason)
+        ON CONFLICT DO NOTHING
         """, nativeQuery = true)
     int insertInvalidatedToken(
             @Param("token") String token,

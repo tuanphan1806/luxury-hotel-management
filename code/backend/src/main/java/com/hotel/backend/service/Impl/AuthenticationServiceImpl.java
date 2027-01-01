@@ -8,7 +8,6 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,6 +19,7 @@ import com.hotel.backend.entity.InvalidatedToken;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.exception.InvalidDataException;
 import com.hotel.backend.exception.MissingRefreshTokenException;
+import com.hotel.backend.exception.SupersededRefreshTokenException;
 import com.hotel.backend.repository.InvalidatedTokenRepository;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
@@ -159,8 +159,14 @@ public class AuthenticationServiceImpl implements AuthenticationService{
 
         //  Check blacklist
         String rJti = jwtService.extractJti(token, TokenType.REFRESH_TOKEN);
-        if (invalidatedTokenRepository.existsByToken(rJti)) {
-            throw new InvalidDataException("Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại");
+        var previous = invalidatedTokenRepository.findByToken(rJti);
+        if (previous.isPresent()) {
+            String reason = previous.get().getReason();
+            String message = "Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại";
+            if ("REFRESH_ROTATED".equals(reason) || "SESSION_REPLACED".equals(reason)) {
+                throw new SupersededRefreshTokenException(message);
+            }
+            throw new InvalidDataException(message);
         }
 
         // 2. Load user
@@ -183,27 +189,26 @@ public class AuthenticationServiceImpl implements AuthenticationService{
                     .orElseThrow(() -> new InvalidDataException("Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại"));
 
             if (!rJti.equals(currentToken.getRefreshToken())) {
-                throw new InvalidDataException("Refresh token không thuộc phiên đăng nhập hiện tại");
+                throw new SupersededRefreshTokenException("Refresh token không thuộc phiên đăng nhập hiện tại");
             }
 
-            if (currentToken.getAccessToken() != null
-                    && !invalidatedTokenRepository.existsByToken(currentToken.getAccessToken())) {
-                invalidatedTokenRepository.save(InvalidatedToken.builder()
-                        .token(currentToken.getAccessToken())
-                        .expiryTime(resolveExpiry(currentToken.getAccessTokenExpiresAt()))
-                        .reason("REFRESH_ROTATED")
-                        .build());
+            // Match logout's access-then-refresh lock order. Revoking an already
+            // revoked access ID is harmless and must not abort the transaction.
+            if (currentToken.getAccessToken() != null) {
+                invalidatedTokenRepository.insertInvalidatedToken(currentToken.getAccessToken(),
+                        resolveExpiry(currentToken.getAccessTokenExpiresAt()), "REFRESH_ROTATED");
             }
+        }
+
+        // The unique refresh ID decides the winner for every role. On conflict
+        // roll back before issuing anything, leaving the winner's cookie alone.
+        if (invalidatedTokenRepository.insertInvalidatedToken(
+                rJti, jwtService.extractExpiration(token, TokenType.REFRESH_TOKEN), "REFRESH_ROTATED") != 1) {
+            throw new SupersededRefreshTokenException("Refresh token đã bị sử dụng, vui lòng đăng nhập lại");
         }
 
         List<String> authorities=new ArrayList<>();
         user.getAuthorities().forEach(authority->authorities.add(authority.getAuthority()));
-
-        invalidateTokenStrict(
-                rJti,
-                jwtService.extractExpiration(token, TokenType.REFRESH_TOKEN),
-                "REFRESH_ROTATED",
-                "Refresh token đã bị sử dụng, vui lòng đăng nhập lại");
 
         // 3. Generate token mới
         String newAccessToken = jwtService.generateAccessToken(username, authorities, user.getSecurityVersion());
@@ -288,9 +293,7 @@ private Date resolveExpiry(Date expiryTime) {
 }
 
 private void invalidateTokenStrict(String jti, Date expiryTime, String reason, String duplicateMessage) {
-    try {
-        invalidatedTokenRepository.insertInvalidatedToken(jti, expiryTime, reason);
-    } catch (DataIntegrityViolationException e) {
+    if (invalidatedTokenRepository.insertInvalidatedToken(jti, expiryTime, reason) != 1) {
         throw new InvalidDataException(duplicateMessage);
     }
 }
