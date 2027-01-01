@@ -22,6 +22,7 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.context.SecurityContextHolder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -30,6 +31,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -67,6 +69,39 @@ class BankRefundEvidencePostgresMigrationIT {
     }
 
     private enum Order { BEFORE_HOLD, BETWEEN_READS, ROLLBACK }
+
+    @Test
+    @Transactional
+    void preparedRecoveryPollSurvivesAddingAnUnmappedColumn() {
+        // One connection keeps the server-side plan alive. The test transaction
+        // rolls back both the simulated migration and the receipt.
+        Instant now = Instant.parse("2000-01-01T00:00:00Z");
+        Instant cutoff = now.minusSeconds(30);
+        for (int i = 0; i < 6; i++) {
+            assertTrue(events.lockNextInterrupted(cutoff, now).isEmpty());
+        }
+        assertEquals(Boolean.TRUE, db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM pg_prepared_statements
+                  WHERE statement ILIKE '%FROM payment_provider_events%'
+                    AND statement ILIKE '%FOR UPDATE SKIP LOCKED%'
+                    AND statement NOT ILIKE '%pg_prepared_statements%')
+                """, Boolean.class));
+
+        db.execute("ALTER TABLE payment_provider_events ADD COLUMN future_receipt_field text");
+        db.execute("""
+                INSERT INTO payment_provider_events(id, provider, provider_event_id, dedup_key, status,
+                        payload_hash, received_at_utc, processing_attempts, verified_receipt_hash,
+                        supplement_amount, supplement_direction, future_receipt_field)
+                VALUES ('planned', 'SEPAY', 'planned', 'planned', 'PROCESSING', repeat('1', 64),
+                        '1999-12-31 23:59:00+00', 2, repeat('2', 64), 35000, 'out', 'future')
+                """);
+        var event = events.lockNextInterrupted(cutoff, now).orElseThrow();
+        assertEquals("planned", event.getId());
+        assertEquals(2, event.getProcessingAttempts());
+        assertEquals("2".repeat(64), event.getVerifiedReceiptHash());
+        assertEquals(35000L, event.getSupplement().getAmount());
+        assertEquals("out", event.getSupplement().getDirection());
+    }
 
     @Test
     void standaloneBankRefundReadsCommittedVersionOnlyAfterWaitingForTheWriter() throws Exception {

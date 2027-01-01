@@ -19,6 +19,7 @@ import com.hotel.backend.dto.response.TokenResponse;
 import com.hotel.backend.entity.InvalidatedToken;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.exception.InvalidDataException;
+import com.hotel.backend.exception.MissingRefreshTokenException;
 import com.hotel.backend.repository.InvalidatedTokenRepository;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
@@ -143,9 +144,12 @@ public class AuthenticationServiceImpl implements AuthenticationService{
 
     @Transactional(rollbackFor = Exception.class)
     public TokenResponse getRefreshToken(String refreshToken) {
-        log.info("Get RefreshToken");
+        if (refreshToken == null) {
+            throw new MissingRefreshTokenException();
+        }
 
-        if (refreshToken == null || !refreshToken.startsWith("Bearer ")) {
+        log.info("Get RefreshToken");
+        if (!refreshToken.startsWith("Bearer ")) {
             throw new InvalidDataException("Invalid refresh token format");
         }
 

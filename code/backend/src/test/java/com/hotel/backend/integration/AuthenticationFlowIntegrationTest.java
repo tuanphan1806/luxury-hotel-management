@@ -1,8 +1,13 @@
 package com.hotel.backend.integration;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotel.backend.constant.UserStatus;
+import com.hotel.backend.exception.GlobalExceptionHandler;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.service.EmailService;
 import com.hotel.backend.service.JwtService;
@@ -11,6 +16,10 @@ import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -156,9 +165,8 @@ class AuthenticationFlowIntegrationTest {
         assertThat(rotatedRefreshCookie).isNotNull();
         assertThat(rotatedRefreshCookie.getValue()).isNotEqualTo(firstRefreshCookie.getValue());
 
-        mockMvc.perform(post("/auth/refresh-token").cookie(firstRefreshCookie))
-                .andExpect(status().isUnauthorized())
-                .andExpect(cookie().maxAge("refreshToken", 0));
+        assertRejectedRefresh(firstRefreshCookie, Level.WARN,
+                "Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại");
 
         mockMvc.perform(post("/auth/logout")
                         .header("Authorization", "Bearer " + rotatedAccessToken)
@@ -166,9 +174,8 @@ class AuthenticationFlowIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(cookie().maxAge("refreshToken", 0));
 
-        mockMvc.perform(post("/auth/refresh-token").cookie(rotatedRefreshCookie))
-                .andExpect(status().isUnauthorized())
-                .andExpect(cookie().maxAge("refreshToken", 0));
+        assertRejectedRefresh(rotatedRefreshCookie, Level.WARN,
+                "Refresh token đã bị vô hiệu hóa, vui lòng đăng nhập lại");
     }
 
     @Test
@@ -194,19 +201,53 @@ class AuthenticationFlowIntegrationTest {
         var expired = new SignedJWT(original.getHeader(), past);
         expired.sign(new MACSigner(Base64.getDecoder().decode(refreshKey)));
         refresh.setValue(expired.serialize());
-        mockMvc.perform(post("/auth/refresh-token").cookie(refresh))
-                .andExpect(status().isUnauthorized())
-                .andExpect(jsonPath("$.message").value("Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại"))
-                .andExpect(cookie().maxAge("refreshToken", 0))
-                .andExpect(jsonPath("$.accessToken").doesNotExist())
-                .andExpect(jsonPath("$.refreshToken").doesNotExist());
+        assertRejectedRefresh(refresh, Level.WARN, "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại");
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = "   ")
+    void refreshWithoutCredentialsClearsCookieAndOnlyLogsAtDebug(String value) throws Exception {
+        Cookie refresh = value == null ? null : new Cookie("refreshToken", value);
+        assertRejectedRefresh(refresh, Level.DEBUG, "Invalid refresh token format");
     }
 
     @Test
-    void refreshWithoutCookieFailsClosedAndClearsAnyBrowserCookie() throws Exception {
-        mockMvc.perform(post("/auth/refresh-token"))
-                .andExpect(status().isUnauthorized())
-                .andExpect(cookie().maxAge("refreshToken", 0));
+    void malformedRefreshCookieStillWarnsWithoutExposingTheValue() throws Exception {
+        assertRejectedRefresh(new Cookie("refreshToken", "invalid-cookie-sentinel"),
+                Level.WARN, "Token không còn hợp lệ");
+    }
+
+    private void assertRejectedRefresh(Cookie refresh, Level expectedLevel, String message) throws Exception {
+        var logger = (Logger) LoggerFactory.getLogger(GlobalExceptionHandler.class);
+        var originalLevel = logger.getLevel();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            logger.setLevel(Level.DEBUG);
+            var request = post("/auth/refresh-token");
+            if (refresh != null) request.cookie(refresh);
+            mockMvc.perform(request)
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(cookie().maxAge("refreshToken", 0))
+                    .andExpect(cookie().httpOnly("refreshToken", true))
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.status").value(401))
+                    .andExpect(jsonPath("$.error").value("Unauthorized"))
+                    .andExpect(jsonPath("$.message").value(message))
+                    .andExpect(jsonPath("$.path").value("/auth/refresh-token"))
+                    .andExpect(jsonPath("$.accessToken").doesNotExist())
+                    .andExpect(jsonPath("$.refreshToken").doesNotExist());
+            assertThat(logs.list).extracting(ILoggingEvent::getLevel).containsExactly(expectedLevel);
+            if (refresh != null && !refresh.getValue().isBlank()) {
+                assertThat(logs.list.get(0).getFormattedMessage().contains(refresh.getValue())).isFalse();
+            }
+        } finally {
+            logger.detachAppender(logs);
+            logger.setLevel(originalLevel);
+            logs.stop();
+        }
     }
 
     private RegisteredAccount registerPendingAccount() throws Exception {

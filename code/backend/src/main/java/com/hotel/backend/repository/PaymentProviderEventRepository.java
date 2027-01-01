@@ -71,8 +71,17 @@ public interface PaymentProviderEventRepository extends JpaRepository<PaymentPro
             @Param("directionless") String directionless);
 
     // PostgreSQL must skip a live handler's row lock, even after its lease deadline.
+    // Keep the prepared result stable when a newer instance adds receipt columns.
     @Query(value = """
-            SELECT * FROM payment_provider_events
+            SELECT id, version, provider, provider_event_id, provider_reference, bank_reference_code,
+                   provider_txn_id, merchant_account_id, dedup_key, payment_transaction_id, status,
+                   payload_hash, verified_receipt_hash, compact_payload_hash, mixed_refund_hash,
+                   supplement_amount, supplement_reference, supplement_time, supplement_direction,
+                   supplement_attempt, transfer_type, account_number_masked, amount, payment_code,
+                   refund_attempt, provider_occurred_at, provider_occurred_at_utc, received_at_utc,
+                   processing_attempts, next_retry_at_utc, last_attempt_at_utc, processed_at_utc,
+                   last_error, reviewed_by, reviewed_at_utc, review_note, message, created_at, updated_at
+            FROM payment_provider_events
             WHERE provider = 'SEPAY' AND (
               (status IN ('RECEIVED', 'PROCESSING') AND
                  coalesce(last_attempt_at_utc, received_at_utc, :cutoff) <= :cutoff)
