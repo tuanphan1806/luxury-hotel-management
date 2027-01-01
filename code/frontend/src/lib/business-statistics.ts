@@ -34,6 +34,8 @@ export type MoneyReport = {
   invoices?: InvoiceSummary;
   periods: MoneyPeriod[];
   unmatchedTransferCount: number;
+  unmatchedTransferReviewCount?: number;
+  pendingUnmatchedRefundCount?: number;
   unmatchedTransferAmount: number;
   generatedAtUtc: string;
 };

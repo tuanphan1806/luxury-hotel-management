@@ -27,11 +27,13 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
   const [choice,setChoice] = useState<Choice>();
   const [finding,setFinding] = useState<Finding|"">("");
   const [reference,setReference] = useState("");
-  const [selected,setSelected] = useState(singleDebit(review.debits));
+  const [selected,setSelected] = useState(singleDebit(review.debits.filter(e=>!e.supportingNotice)));
   const [busy,setBusy] = useState(false);
   const saving = useRef(false);
   const toggle = useRef<HTMLButtonElement>(null);
-  const {history,debits,credits,unclassified,pendingAmount,unallocated,wrongDestination} = review;
+  const {history,credits,unclassified,pendingAmount,unallocated,wrongDestination} = review;
+  const debits = review.debits.filter(e=>!e.supportingNotice);
+  const showReference = (reference?: string) => reference?.trim() || t("Chưa có mã tham chiếu","No reference yet");
   const event = debits.find(e=>e.id===selected);
   const wrong = event?.wrongDestination;
   const paid = ticket.status==="SUCCEEDED";
@@ -86,10 +88,13 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
     {unclassified && <>
       <h3 className="font-bold">{t("Cần đối soát giao dịch ngân hàng","Bank transfer needs review")}</h3>
       {wrongDestination && <p className="font-bold text-rose-800">{labels.WRONG_DESTINATION}</p>}
-      {debits.map(e=><p key={e.id}>{t("Ngân hàng đã báo tiền ra","Bank reported a debit of")} <b>{formatVND(e.amount)}</b> · {e.reference}
+      {review.debits.map(e=><p key={e.id}>{e.awaitingEvidence
+        ? t("Thông báo chưa xác minh, chưa tính vào chênh lệch","Unverified notice, excluded from difference")
+        : t("Ngân hàng đã báo tiền ra","Bank reported a debit of")} <b>{e.amount==null?"—":formatVND(e.amount)}</b> · {showReference(e.reference)}
+        {e.supportingNotice && <> · {t("Đối chiếu cả thông báo này với kết quả ngân hàng của cùng lần chuyển.","Check this notice against the same transfer’s bank result.")}</>}
         {e.amount!==ticket.amount && <> · {t("Số phải hoàn","Expected refund")} {formatVND(ticket.amount)}</>}
       </p>)}
-      {credits.map(c=><p key={c.id}>{t("Báo có cần đối chiếu","Credit to check")} · {formatVND(c.amount)} · {c.reference}</p>)}
+      {credits.map(c=><p key={c.id}>{t("Báo có cần đối chiếu","Credit to check")} · {formatVND(c.amount)} · {showReference(c.reference)}</p>)}
       <p role="status">{paid ? t("Đã ghi hoàn. Kiểm tra khoản phát sinh riêng.","Refund already posted. Check the separate movement.") :
         t("Chưa xác nhận khách đã nhận tiền.","Payment to the customer is unconfirmed.")}{" "}
         {t("Không chuyển thêm khi chưa đối soát.","Do not pay again before review.")}</p>
@@ -101,8 +106,8 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
         {review.mandate && <p>{t("Căn cứ nhận tiền","Authority")} · {review.mandate}</p>}
         {review.reported && <p>{t("Báo chưa rõ kết quả","Uncertain outcome reported")} · {time(review.reported)}</p>}
         {ticket.payoutStartedAt && <p>{t("Bắt đầu chuyển","Started")} · {time(ticket.payoutStartedAt)}</p>}
-        {[...debits,...credits].map(e=><p key={e.id} className="border-t py-1">
-          {e.reference} · {e.legacy?t("Giao dịch cũ, kiểm tra đúng lần chuyển","Legacy record, verify the original attempt"):e.attempt==="NO_REVISION"?t("Chưa xác định phiên bản","Version unclear"):e.attempt}
+        {[...review.debits,...credits].map(e=><p key={e.id} className="border-t py-1">
+          {showReference(e.reference)} · {e.legacy?t("Giao dịch cũ, kiểm tra đúng lần chuyển","Legacy record, verify the original attempt"):!e.attempt||e.attempt==="NO_REVISION"?t("Chưa xác định phiên bản","Version unclear"):e.attempt}
           <br/>{t("Phát sinh","Occurred")} · {time(e.occurred)}<br/>{t("Nhận tin","Received")} · {time(e.received)} (GMT+7)
         </p>)}
       </details>
@@ -135,7 +140,7 @@ export function DebitReview({review, ticket, admin, receipt, refresh}: {
         {debits.length>1 && <label className="block">{t("Giao dịch đã xác định","Identified transfer")}
           <select className={control} value={selected} onChange={e=>{reset(); setSelected(e.target.value);}}>
             <option value="">{t("Chọn giao dịch","Select a transfer")}</option>
-            {debits.map(e=><option value={e.id} key={e.id}>{e.reference} · {time(e.occurred)} · {formatVND(e.amount)}</option>)}
+            {debits.map(e=><option value={e.id} key={e.id}>{showReference(e.reference)} · {time(e.occurred)} · {formatVND(e.amount)}</option>)}
           </select></label>}
         {event && !event.eligible && <p>{t("Chưa khớp lần chuyển, số tiền hoặc chứng từ gốc. Giữ chờ.","Attempt, amount or original record not matched. Keep on hold.")}</p>}
         {choices.map(([key,label,allowed])=><label key={key} className="flex min-h-11 items-start gap-2 rounded-lg bg-white p-2 has-[:disabled]:text-slate-500">

@@ -1,3 +1,4 @@
+import { feeQuote } from "../qa/fee-quote";
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { requireIsolation } from "../qa/require-isolation";
@@ -55,7 +56,7 @@ test("three-room folio, shared bill, housekeeping and cashier reconciliation", a
   expect(three).toHaveLength(3);
   const create = (chosen: Room[], name: string, paid: number, manual = false) => createFolioStay(post, chosen, name, paid, manual);
   const base = (stay: Stay) => "/api/reservations/" + stay.id;
-  const setFee = (stay: Stay, fee: number) => patch("/api/reservations/check-out/" + stay.id + "/additional-fee", {
+  const setFee = async (stay: Stay, fee: number) => patch("/api/reservations/check-out/" + stay.id + "/additional-fee", { ...await feeQuote(get, "/api/reservations/check-out/" + stay.id),
     additionalFee: fee, reasonCode: "QA_EXTRA_FEE", reason: "Kiểm thử phân bổ phụ phí của đoàn",
   });
   const payRemaining = async (stay: Stay) => {

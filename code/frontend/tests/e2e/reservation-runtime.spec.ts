@@ -1,3 +1,4 @@
+import { feeQuote } from "../qa/fee-quote";
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { requireIsolation } from '../qa/require-isolation';
@@ -158,23 +159,32 @@ test.describe("isolated runtime reservation and cash settlement", () => {
     expect(keyReuseWithDifferentPayload.status()).toBeGreaterThanOrEqual(400);
     expect(keyReuseWithDifferentPayload.status()).toBeLessThan(500);
 
-    const firstFee = await request.patch(qaUrl(`/api/reservations/check-out/${reservationId}/additional-fee`), {
-      headers: { ...staffHeaders, "Idempotency-Key": randomUUID() },
-      data: {
-        additionalFee: 7777,
-        reasonCode: "QA_RUNTIME_FEE",
-        reason: "Kiểm thử chỉnh phụ phí lần đầu",
-      },
+    const feePath = "/api/reservations/check-out/" + reservationId;
+    const read = async <T>(path: string) => {
+      const result = await request.get(qaUrl(path), { headers: staffHeaders });
+      expect(result.status()).toBe(200);
+      return (await result.json() as ApiEnvelope<T>).data;
+    };
+    const originalQuote = await feeQuote(read, feePath);
+    const feeKey = randomUUID();
+    const firstCommand = {
+      ...originalQuote, additionalFee: 7777,
+      reasonCode: "QA_RUNTIME_FEE", reason: "Kiểm thử chỉnh phụ phí lần đầu",
+    };
+    const submit = (data: unknown, key: string = randomUUID()) => request.patch(qaUrl(feePath + "/additional-fee"), {
+      headers: { ...staffHeaders, "Idempotency-Key": key }, data,
     });
-    expect(firstFee.status()).toBe(200);
-
-    const replacementFee = await request.patch(qaUrl(`/api/reservations/check-out/${reservationId}/additional-fee`), {
-      headers: { ...staffHeaders, "Idempotency-Key": randomUUID() },
-      data: {
-        additionalFee: 3333,
-        reasonCode: "QA_RUNTIME_FEE_CORRECTION",
-        reason: "Kiểm thử sửa phụ phí, không cộng dồn",
-      },
+    expect((await submit(firstCommand, feeKey)).status()).toBe(200);
+    expect((await submit(firstCommand, feeKey)).status()).toBe(200);
+    expect((await submit({ ...firstCommand, additionalFee: 10 }, feeKey)).status()).toBe(409);
+    expect((await submit({ ...firstCommand, additionalFee: 10 })).status()).toBe(409);
+    expect((await submit({ ...firstCommand, paymentRevision: undefined })).status()).toBe(409);
+    const currentQuote = await feeQuote(read, feePath);
+    expect(currentQuote.expectedAdditionalFee).toBe(7777);
+    expect((await submit({ ...firstCommand, ...currentQuote, additionalFee: 30.9 })).status()).toBe(400);
+    const replacementFee = await submit({
+      ...currentQuote, additionalFee: 3333, reasonCode: "QA_RUNTIME_FEE_CORRECTION",
+      reason: "Kiểm thử sửa phụ phí, không cộng dồn",
     });
     expect(replacementFee.status()).toBe(200);
     expect(Number(((await replacementFee.json() as ApiEnvelope<Reservation>).data).checkoutAdditionalFee)).toBe(3333);
@@ -348,6 +358,10 @@ test.describe("isolated runtime reservation and cash settlement", () => {
       await request.post(qaUrl("/api/reservations/walk-in/v2/quote"), { headers: staffHeaders, data: nextArrival }));
     Object.assign(nextArrival, { paymentAmount: reviewed.total, expectedTotal: reviewed.total,
       expectedShiftId: reviewed.shiftId, expectedOperatorId: reviewed.operatorId });
+    const missingPayer = await handOver();
+    expect(missingPayer.status()).toBe(400);
+    expect((await missingPayer.json()).message).toMatch(/người thực nộp tiền mặt/);
+    Object.assign(nextArrival.rooms[0].guests[0], { cashPayer: true });
     const nextStay = await handOver();
     expect(nextStay.status(), await nextStay.text()).toBe(201);
     const nextId = (await nextStay.json() as ApiEnvelope<WalkInResponse>).data.reservation.id;

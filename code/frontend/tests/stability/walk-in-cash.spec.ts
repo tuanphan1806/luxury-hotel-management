@@ -19,6 +19,7 @@ for (const [width, failure] of [[1280,'after'],[768,'stale'],[390,'before']] as 
     await modal.getByText('Nhập giá khác',{exact:true}).click();
     await modal.getByLabel(/Giá lưu trú \/ phòng/).fill('300000');
     await modal.getByLabel(/Căn cứ \/ người phê duyệt/).fill('QA');
+    await modal.getByLabel('Người nộp tiền mặt cho toàn đơn').selectOption('0');
     const button=modal.getByRole('button',{name:/Hoàn tất check-in/});
     await expect(button).toBeInViewport();
     const prompts:string[]=[];

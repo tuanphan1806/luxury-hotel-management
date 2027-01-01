@@ -29,6 +29,12 @@ describe("checkout adjustments", () => {
       .toMatchObject({ due: 5_000, surplus: 5_000 });
   });
 
+  it("checks the entire bill after replacing the previous fee", () => {
+    const priced = { totalAmount: 150_000, paidAmount: 0, checkoutAdditionalFee: 50_000 };
+    expect(previewCheckoutAdjustment("fee", priced, "9999899999")).toMatchObject({ total: 9_999_999_999 });
+    expect(previewCheckoutAdjustment("fee", priced, "9999900000")).toEqual({ error: "overflow" });
+  });
+
   it.each(["", "-20000", "1.5", "2,5", "20k", "120001", "10000000000"])("rejects %s", value => {
     expect(previewCheckoutAdjustment("discount", bill, value)).toHaveProperty("error");
   });

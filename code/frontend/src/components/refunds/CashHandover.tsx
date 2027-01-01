@@ -206,6 +206,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
     } finally { sending.current = false; setBusy(false); }
   }
   const heading = useRef<HTMLHeadingElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   useEffect(()=>{
     if (go && document.activeElement === document.body) heading.current?.focus({preventScroll:true});
   }, [go]);
@@ -213,7 +214,9 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       : item.cashSource==="DRAWER" ? t("Quỹ ca","Cashier shift") + " #" + item.cashDrawer : "";
   return <div className="space-y-3 break-words p-5 text-sm leading-6 text-[#0F2A43]"
     onClickCapture={event=>{
-      if (item.cancellationReceipt && event.detail > 0 && pointerGuard && performance.now() < pointerGuard.current) {
+      // Dismissing keeps the claim. Guard every payout action during the transition.
+      if (item.cancellationReceipt && event.detail > 0 && pointerGuard && performance.now() < pointerGuard.current
+          && !closeButton.current?.contains(event.target as Node)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -234,10 +237,10 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       <p>{t("Quỹ khả dụng","Available cash")} · {formatVND(item.availableCash)}</p>
       {item.cashAfter!=null && <p>{t("Khả dụng sau hoàn","After refund")} · {formatVND(item.cashAfter)}</p>}
     </div>}
-    {loaded && item.cancellationReceipt && <CancellationRecipient key={item.refundVersion} item={item} check={check} change={setDraft}
+    {loaded && item.cancellationReceipt && <CancellationRecipient key={`cancel-${item.refundId}-${item.refundVersion}`} item={item} check={check} change={setDraft}
       manager={admin} readOnly={item.reportedCash || reconciling || busy || item.status!=="REQUESTED"}
       refresh={async()=>{setReview(false); await inspect(); await update(false);}}/>}
-    {!item.cancellationReceipt && !done && loaded && !item.reportedCash && !reconciling && <VerifyRecipient key={item.refundVersion} item={item} manager={admin}
+    {!item.cancellationReceipt && !done && loaded && !item.reportedCash && !reconciling && <VerifyRecipient key={`verify-${item.refundId}-${item.refundVersion}`} item={item} manager={admin}
       refresh={async()=>{setReview(false); await inspect();await update(false);}}/>}
     {done && error && <p role="alert">{error}</p>}
     {done ? <p role="status">{t("Đã hoàn tất. Không giao lại.","Already recorded. Do not pay again.")}</p> : <>
@@ -269,7 +272,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
           <label><input type="checkbox" checked={stopped} onChange={e=>setStopped(e.target.checked)}/> {t("Đã dừng ở nơi cũ, kiểm quỹ, xác minh chưa giao và không còn lệnh đang chi.","Previous screen stopped. Verified no cash or pending attempt.")}</label>
         </div>}
     </>}
-    {loaded && held && !done && !switching && (item.mine || admin) && <details key={item.refundVersion} open={reconciling}
+    {loaded && held && !done && !switching && (item.mine || admin) && <details key={`review-${item.refundId}-${item.refundVersion}`} open={reconciling}
       className="rounded-lg border px-3" onToggle={event=>{
         reconcile(event.currentTarget.open);
         if (event.currentTarget.open) setReview(true);
@@ -295,7 +298,7 @@ export default function CashHandover({ initial, operator, admin, dismiss, update
       </form>}
     </details>}
     <footer className="flex flex-wrap justify-end gap-2 border-t pt-3">
-      <button className={secondary} disabled={busy} onClick={dismiss}>{t("Đóng","Close")}</button>
+      <button ref={closeButton} className={secondary} disabled={busy} onClick={dismiss}>{t("Đóng","Close")}</button>
       {done && error && <button className={secondary} disabled={busy}
         onClick={()=>void inspect()}>{t("Tải lại hồ sơ","Reload record")}</button>}
       {!done && <>

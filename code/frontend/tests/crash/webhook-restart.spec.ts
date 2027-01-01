@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, test } from '@playwright/test';
@@ -27,7 +27,8 @@ function isolatedStack() {
 }
 
 const stages = ['before ingest commit', 'after RECEIVED', 'after PROCESSING', 'before payment update',
-  'during journal write', 'during refund obligation', 'after commit before client response', 'during retry'] as const;
+  'during journal write', 'during refund obligation', 'after commit before client response', 'during retry',
+  'during refund obligation with changed receipt', 'during refund obligation with conflicting TK'] as const;
 
 for (const stage of stages) test(stage, async ({ request }) => {
   test.setTimeout(210000);
@@ -39,7 +40,7 @@ for (const stage of stages) test(stage, async ({ request }) => {
     await s.post('/api/payments/create', s.tender(await s.balance())));
   const id = Date.now();
   const hook = process.env.E2E_QA_API + '/api/payments/sepay/webhook';
-  const refundWrite = stage === 'during refund obligation';
+  const refundWrite = stage.startsWith('during refund obligation');
   const extra = refundWrite ? 12345 : 0;
   const amount = payment.expectedAmount + extra;
   const body = JSON.stringify({ id, gateway: 'TPBank', transactionDate: sePayTransactionDate(),
@@ -170,10 +171,25 @@ for (const stage of stages) test(stage, async ({ request }) => {
     const manual = '/api/payments/refund/' + refund.refundId + '/manual-details';
     type Details = {refundVersion:number; refundQrCodeUrl?:string; payoutReconciliationRequired:boolean};
     const begin = '/api/reservation-operations/refunds/' + refund.refundId + '/begin';
+    const screen = randomUUID();
+    const before = await current.read<Details>(manual);
+    expect((await current.post(begin, {version: before.refundVersion, screen})).status()).toBe(400);
+    type Pending = {refundId:string; refundVersion:number; transactionId:string; amount:number; refundChannel:string;
+      receiptPayerKey:string; verificationRequired:boolean};
+    const pending = (await current.read<Pending[]>('/api/payments/refunds/pending')).find(r => r.refundId === refund.refundId)!;
+    expect(pending.verificationRequired).toBe(true);
+    await qaData(await current.post('/api/reservation-operations/refunds/' + refund.refundId + '/verify-payout', {
+      version: pending.refundVersion, paymentId: pending.transactionId, amount: pending.amount, channel: pending.refundChannel,
+      payer: 'QA HOTEL', receiver: 'QA HOTEL', payerKey: pending.receiptPayerKey, receiverKey: pending.receiptPayerKey,
+      verified: true, basis: 'QA-RECEIPT-' + rid,
+      account: {bankCode:'TPB', bankName:'TPBank', accountNumber:'1234567890', accountHolderName:'QA HOTEL'},
+    }));
     const version = (await current.read<Details>(manual)).refundVersion;
-    expect((await qaData<Details>(await current.post(begin,{version}))).refundQrCodeUrl).toBeTruthy();
+    const issued = await qaData<Details & {transferContent:string}>(await current.post(begin,{version,screen}));
+    expect(issued.refundQrCodeUrl).toBeTruthy();
+    expect(issued.transferContent).toContain(refund.refundCode);
     const debit = {id:Date.now(), gateway:'TPBank', transactionDate:sePayTransactionDate(),
-      accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT, content:'HOAN ' + refund.refundCode, transferType:'out',
+      accountNumber:process.env.QA_MERCHANT_BANK_ACCOUNT, content:issued.transferContent, transferType:'out',
       transferAmount:extra, accumulated:0, referenceCode:'QA-RESTART-OUT-' + id};
     // Recreate the old OUT receipt format using a real signed test delivery
     // with its outer transaction rolled back. Only the synthetic QA row is changed.
@@ -191,17 +207,29 @@ for (const stage of stages) test(stage, async ({ request }) => {
       expect(rejected.ok()).toBe(false);
       await expect.poll(()=>sql('SELECT status'+debitEvent)).toBe('FAILED_RETRYABLE');
     } finally { sql(`DROP TRIGGER ${fail} ON payment_refunds; DROP FUNCTION ${fail}()`); }
-    sql(`UPDATE payment_provider_events SET payment_code=NULL,message='Đã nhận sự kiện từ sepay_webhook',
+    // Distinguish an actual legacy record from a changed row whose stored digest must still be checked.
+    const legacy = stage === 'during refund obligation';
+    const oldFields = legacy ? 'verified_receipt_hash=NULL,compact_payload_hash=NULL,refund_attempt=NULL,' : '';
+    sql(`UPDATE payment_provider_events SET ${oldFields}payment_code=NULL,message='Đã nhận sự kiện từ sepay_webhook',
            next_retry_at_utc=now()-interval '1 second' WHERE provider_event_id='${debit.id}' AND status='FAILED_RETRYABLE'`);
     await expect.poll(()=>sql('SELECT status'+debitEvent), {timeout:24000,intervals:[1000]}).toBe('REVIEW_REQUIRED');
     expect(sql('SELECT count(*) FROM financial_journal_entries WHERE source_id IN (SELECT id'+debitEvent+')')).toBe('0');
     const held = await current.read<Details>(manual);
     expect(held.payoutReconciliationRequired).toBe(true);
     expect(held.refundQrCodeUrl).toBeFalsy();
-    expect((await current.post(begin,{version:held.refundVersion})).ok()).toBe(false);
-    await deliverSignedWebhook(request, {...debit,content:debit.content+' TK9'});
+    expect((await current.post(begin,{version:held.refundVersion,screen})).ok()).toBe(false);
+    if (stage === 'during refund obligation with conflicting TK') {
+      await deliverSignedWebhook(request, {...debit,content:debit.content+' TK9'});
+    }
     expect(sql('SELECT status'+debitEvent)).toBe('REVIEW_REQUIRED');
     for (let n = 0; n < 2; n++) await deliverSignedWebhook(request, debit);
+    if (!legacy) {
+      expect(sql('SELECT status'+debitEvent)).toBe('REVIEW_REQUIRED');
+      expect(sql('SELECT count(*) FROM financial_journal_entries WHERE source_id IN (SELECT id'+debitEvent+')')).toBe('0');
+      expect(sql("SELECT count(*) FROM payment_refunds WHERE status='SUCCEEDED' AND reservation_id="+rid)).toBe('0');
+      expect((await current.patch(s.checkout, {})).ok()).toBe(false);
+      return;
+    }
     expect(sql('SELECT status'+debitEvent)).toBe('PROCESSED');
     expect(sql('SELECT count(*) FROM financial_journal_entries j JOIN payment_refunds r ON r.id=j.refund_id WHERE r.reservation_id='+rid+" AND j.posting_kind='REFUND_COMPLETED'")).toBe('1');
     expect(sql("SELECT status,amount FROM payment_refunds WHERE reservation_id="+rid)).toBe('SUCCEEDED|' + extra);

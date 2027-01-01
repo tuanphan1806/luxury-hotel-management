@@ -35,7 +35,7 @@ test('P2-01 creating another QR in the same tab must return a usable intent', as
   };
   const first = await issue();
   expect(first).toMatchObject({ status: 'PENDING', expectedAmount: 25000 });
-  await page.waitForURL(/payment-result/);
+  await page.waitForURL(/#desk-qr=/);
   const result = '/api/payments/result/' + first.transactionId;
   // Expiry is shared across releases. Staff cancellation endpoints differ.
   await expect.poll(async () => (await s.read<Payment>(result)).status,

@@ -8,7 +8,11 @@ import { formatVND } from "@/lib/checkout-reconciliation";
 const path = "/api/payments/sepay/events/review";
 
 export interface SePayReviewEvent {
+  eventVersion?: number;
   cancellationDebit?: boolean;
+  awaitingEvidence?: boolean;
+  disputedRefundCodes?: string[];
+  linkedCompletionPending?: boolean;
   eventId: string;
   providerEventId: string;
   providerReference?: string;
@@ -183,19 +187,31 @@ export function SePayReviewQueue({ queue, isAdmin, isActionLoading, openSePayAct
               <div className="flex justify-between gap-4"><dt>{localize("Thời điểm ngân hàng", "Bank time")}</dt><dd className="text-right font-semibold">{time(event, localeTag)}</dd></div>
             </dl>
             <p className="mt-3 text-xs font-medium leading-5 text-[#66727C]">{event.message || localize("Chờ đối soát thủ công.", "Awaiting manual reconciliation.")}</p>
-            {event.cancellationDebit ? <p className="mt-3 font-bold text-rose-900 [.hotel-dark-mode_&]:text-rose-200">
+            {event.awaitingEvidence && !event.disputedRefundCodes?.length && <p className="mt-3 font-bold text-rose-900 [.hotel-dark-mode_&]:text-rose-200">
+              {localize("Chờ chứng từ gốc từ SePay. Không thu hoặc chi lại.", "Awaiting the original SePay receipt. Do not collect or pay again.")}
+            </p>}
+            {event.disputedRefundCodes?.length ? <div className="mt-3 text-sm font-semibold text-rose-900 [.hotel-dark-mode_&]:text-rose-200">
+                <p>{localize("Chứng từ mâu thuẫn. Tạm dừng chi các phiếu sau và báo quản lý kiểm tra giao dịch gốc.",
+                  "Conflicting receipts. Pause these payouts and ask a manager to verify the original transaction.")}</p>
+                <ul className="mt-1 break-all font-mono text-xs">
+                  {event.disputedRefundCodes.map(code => <li key={code}>{code}</li>)}
+                </ul>
+              </div> : event.cancellationDebit ? <p className="mt-3 font-bold text-rose-900 [.hotel-dark-mode_&]:text-rose-200">
                 {isAdmin ? localize("Đối chiếu trên phiếu hoàn cọc của đơn hủy.","Review this on the cancellation refund ticket.") :
                   localize("Liên hệ quản lý để đối soát trên phiếu hoàn cọc.","Ask a manager to review the deposit refund.")}
-              </p> : <div className="mt-4 grid gap-2 sm:grid-cols-2">
-              {event.transferType?.toLowerCase() === "in" && <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "MATCH")} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white disabled:opacity-50">
-                {localize("Ghép giao dịch", "Match payment")}
-              </button>}
-              {isAdmin && event.transferType?.toLowerCase() === "in" && <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "RECOVER")} className="min-h-10 rounded-lg bg-rose-800 px-3 text-xs font-bold text-white disabled:opacity-50">
-                {localize("Khôi phục có kiểm soát", "Controlled recovery")}
-              </button>}
-              {event.transferType?.toLowerCase() === "in" && <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "REFUND")} className="min-h-10 rounded-lg bg-amber-700 px-3 text-xs font-bold text-white disabled:opacity-50">
-                {localize("Tạo hoàn tiền", "Create refund")}
-              </button>}
+              </p> : !event.linkedCompletionPending && (!event.awaitingEvidence || event.transferType?.toLowerCase() === "in") &&
+              <div className="mt-4 grid gap-2 sm:grid-cols-2">
+              {!event.awaitingEvidence && event.transferType?.toLowerCase() === "in" && <>
+                <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "MATCH")} className="min-h-10 rounded-lg bg-[#0F2A43] px-3 text-xs font-bold text-white disabled:opacity-50">
+                  {localize("Ghép giao dịch", "Match payment")}
+                </button>
+                {isAdmin && <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "RECOVER")} className="min-h-10 rounded-lg bg-rose-800 px-3 text-xs font-bold text-white disabled:opacity-50">
+                  {localize("Khôi phục có kiểm soát", "Controlled recovery")}
+                </button>}
+                <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "REFUND")} className="min-h-10 rounded-lg bg-amber-700 px-3 text-xs font-bold text-white disabled:opacity-50">
+                  {localize("Tạo hoàn tiền", "Create refund")}
+                </button>
+              </>}
               <button type="button" disabled={isActionLoading} onClick={() => openSePayAction(event, "IGNORE")} className={`min-h-10 rounded-lg border border-rose-200 bg-white px-3 text-xs font-bold text-rose-800 [.hotel-dark-mode_&]:text-rose-200 disabled:opacity-50 ${event.transferType?.toLowerCase() === "out" ? "sm:col-span-2" : ""}`}>
                 {event.transferType?.toLowerCase() === "out" ? localize("Đã đối soát thủ công", "Mark manually reviewed") : localize("Bỏ qua", "Ignore")}
               </button>
