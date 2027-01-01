@@ -348,7 +348,11 @@ public class GlobalExceptionHandler {
         public ResponseEntity<ErrorResponse> handleInvalidData(
                 InvalidDataException ex, HttpServletRequest request) {
 
-            log.warn("InvalidDataException: {}", ex.getMessage());
+            if (ex instanceof MissingRefreshTokenException) {
+                log.debug("Refresh cookie absent");
+            } else {
+                log.warn("InvalidDataException: {}", ex.getMessage());
+            }
 
             return ResponseEntity
                 .status(HttpStatus.UNAUTHORIZED)

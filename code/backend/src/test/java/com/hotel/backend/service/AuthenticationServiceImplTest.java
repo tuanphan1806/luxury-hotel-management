@@ -8,6 +8,7 @@ import com.hotel.backend.entity.InvalidatedToken;
 import com.hotel.backend.entity.User;
 import com.hotel.backend.entity.UserToken;
 import com.hotel.backend.exception.InvalidDataException;
+import com.hotel.backend.exception.MissingRefreshTokenException;
 import com.hotel.backend.repository.InvalidatedTokenRepository;
 import com.hotel.backend.repository.UserRepository;
 import com.hotel.backend.repository.UserTokenRepository;
@@ -29,6 +30,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -149,9 +151,15 @@ class AuthenticationServiceImplTest {
     }
 
     @Test
+    void missingRefreshCookieDoesNotReadOrChangeSessionState() {
+        assertThrowsExactly(MissingRefreshTokenException.class, () -> service.getRefreshToken(null));
+        verifyNoInteractions(jwtService, userRepository, userTokenRepository, invalidatedTokenRepository);
+    }
+
+    @Test
     void refreshRejectsMalformedBearerContractBeforeReadingToken() {
-        assertThrows(InvalidDataException.class, () -> service.getRefreshToken("refresh-only"));
-        verifyNoInteractions(jwtService, userRepository, userTokenRepository);
+        assertThrowsExactly(InvalidDataException.class, () -> service.getRefreshToken("refresh-only"));
+        verifyNoInteractions(jwtService, userRepository, userTokenRepository, invalidatedTokenRepository);
     }
 
     @Test
