@@ -66,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Reject newly introduced high-risk dependencies
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           deny-licenses: >-
@@ -106,7 +106,7 @@ jobs:
         run: ./mvnw -B -ntp -Ppostgres-migration-test,release-audit verify
       - name: Upload backend coverage and SBOM
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-release-evidence
           path: |
@@ -155,7 +155,7 @@ jobs:
       - run: pnpm run test:coverage
       - name: Upload frontend coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-coverage
           path: code/frontend/coverage
@@ -170,7 +170,7 @@ jobs:
         run: pnpm run test:e2e:catalog
       - name: Upload browser diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-playwright-diagnostics
           path: |

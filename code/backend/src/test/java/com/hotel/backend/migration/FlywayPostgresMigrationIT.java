@@ -3,6 +3,7 @@ package com.hotel.backend.migration;
 import com.hotel.backend.entity.IdempotencyRequest;
 import com.hotel.backend.entity.PricingQuote;
 import com.hotel.backend.entity.ReservationInvoice;
+import com.hotel.backend.entity.StayPolicyVersion;
 import com.hotel.backend.entity.WorkShiftTemplate;
 import jakarta.persistence.Column;
 import jakarta.persistence.EntityManager;
@@ -2249,6 +2250,15 @@ class FlywayPostgresMigrationIT {
             entityManagerFactory.afterPropertiesSet();
             EntityManager entityManager = entityManagerFactory.getObject().createEntityManager();
             try {
+                entityManager.getTransaction().begin();
+                StayPolicyVersion policy = entityManager.createQuery("""
+                        select p from StayPolicyVersion p
+                        where p.policyCode = 'DEFAULT_MOTEL_POLICY'
+                          and p.active = true and p.effectiveToUtc is null
+                        """, StayPolicyVersion.class).getSingleResult();
+                assertThat(policy.getOvernightRefundLockTime()).isEqualTo(LocalTime.of(23, 0));
+                assertThat(policy.getOvernightHardCheckoutTime()).isEqualTo(LocalTime.of(10, 0));
+
                 WorkShiftTemplate morningShift = entityManager.createQuery(
                                 "select template from WorkShiftTemplate template where template.code = :code",
                                 WorkShiftTemplate.class)
@@ -2256,7 +2266,24 @@ class FlywayPostgresMigrationIT {
                         .getSingleResult();
                 assertThat(morningShift.getStartTime()).isEqualTo(LocalTime.of(7, 0));
                 assertThat(morningShift.getEndTime()).isEqualTo(LocalTime.of(12, 0));
+
+                // Check the raw TIME values too. Opposite conversions on write and read can cancel out.
+                LocalTime start = LocalTime.of(23, 59, 59, 123_456_000);
+                morningShift.setStartTime(start);
+                morningShift.setEndTime(LocalTime.MIDNIGHT);
+                entityManager.flush();
+                entityManager.clear();
+                assertThat(entityManager.createNativeQuery("""
+                        select start_time = time '23:59:59.123456' and end_time = time '00:00:00'
+                        from work_shift_templates where code = 'SANG'
+                        """).getSingleResult()).isEqualTo(true);
+                WorkShiftTemplate reloaded = entityManager.find(WorkShiftTemplate.class, morningShift.getId());
+                assertThat(reloaded.getStartTime()).isEqualTo(start);
+                assertThat(reloaded.getEndTime()).isEqualTo(LocalTime.MIDNIGHT);
             } finally {
+                if (entityManager.getTransaction().isActive()) {
+                    entityManager.getTransaction().rollback();
+                }
                 entityManager.close();
             }
         } finally {

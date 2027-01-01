@@ -87,9 +87,12 @@ public class AuthenticationController {
     public ResponseEntity<TokenResponse> getRefreshToken(
             @CookieValue(name = "refreshToken", required = false) String refreshToken,
             HttpServletResponse response) {
-        log.info("Refresh token request");
         try {
-            TokenResponse tokens = authenticationService.getRefreshToken(asBearer(refreshToken));
+            String bearerToken = asBearer(refreshToken);
+            if (bearerToken != null) {
+                log.info("Refresh token request");
+            }
+            TokenResponse tokens = authenticationService.getRefreshToken(bearerToken);
             authCookieService.setRefreshToken(response, tokens.getRefreshToken());
             return ResponseEntity.ok(TokenResponse.builder().accessToken(tokens.getAccessToken()).build());
         } catch (RuntimeException exception) {
