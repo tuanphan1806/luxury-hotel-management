@@ -10,6 +10,44 @@ describe("public catalog cache", () => {
     vi.unstubAllGlobals();
   });
 
+  it("starts only the public room read before hydration and reuses it on mount", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => Response.json({ data: [{ id: 7 }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const catalog = await import("./public-catalog");
+    for (const path of ["/login", "/account", "/dashboard", "/dashboard/rooms", "/booking/payment-result", "/rooms/1/edit"]) {
+      catalog.startRoomCatalog(path);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    for (const path of ["/", "/rooms", "/rooms/7"]) {
+      catalog.startRoomCatalog(path);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(await catalog.getPublicRoomTypes()).toEqual([{ id: 7 }]);
+      catalog.invalidatePublicRoomTypes();
+      fetchMock.mockClear();
+    }
+  });
+
+  it("hands early failures to the page once and drops invalidated or expired reads", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 1 }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 2 }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 3 }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const catalog = await import("./public-catalog");
+    catalog.startRoomCatalog("/");
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(catalog.getPublicRoomTypes()).rejects.toThrow("400");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    catalog.startRoomCatalog("/rooms");
+    catalog.invalidatePublicRoomTypes();
+    expect(await catalog.getPublicRoomTypes()).toEqual([{ id: 2 }]);
+    catalog.startRoomCatalog("/rooms");
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await catalog.getPublicRoomTypes()).toEqual([{ id: 3 }]);
+  });
+
   it("deduplicates concurrent calls and reuses the short browser cache", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
