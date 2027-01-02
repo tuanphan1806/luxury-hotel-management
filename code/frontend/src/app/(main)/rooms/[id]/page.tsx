@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState, use } from "react";
+import React, { useEffect, useMemo, useRef, useState, use } from "react";
 import axios from "axios";
 import Image from "next/image";
 import Link from "next/link";
@@ -39,7 +39,7 @@ interface RoomDetails extends PublicRoomRate {
     view: string;
   };
   gallery: string[];
-  amenities: RoomAmenity[];
+  facilities: RoomFacilityPayload[];
 }
 
 interface RoomAmenity extends FacilityDetailItem {
@@ -104,7 +104,8 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
   const [isLoading, setIsLoading] = useState(true);
 
   const [selectedImage, setSelectedImage] = useState<number | null>(null);
-  const [selectedFacility, setSelectedFacility] = useState<FacilityDetailItem | null>(null);
+  const [facilityCatalog, setFacilityCatalog] = useState<FacilityDetailItem[]>([]);
+  const [selectedFacilityIndex, setSelectedFacilityIndex] = useState<number | null>(null);
   const [selectedImageDirection, setSelectedImageDirection] = useState<"previous" | "next">("next");
   const galleryImages = room?.gallery ?? [];
   const selectedGalleryImage = selectedImage === null ? undefined : galleryImages[selectedImage];
@@ -271,15 +272,40 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
     };
   }, [recommendations.length, roomId]);
 
-  useEffect(() => {
+  const amenities = useMemo<RoomAmenity[]>(() => {
+    const facilityById = new Map(facilityCatalog.map((facility) => [Number(facility.id), facility]));
+    return (room?.facilities ?? []).map((facility) => {
+      const detail = facility.id ? facilityById.get(Number(facility.id)) : undefined;
+      const facilityName = facility.facilityName || detail?.facilityName || detail?.name;
+      const facilityNameEn = facility.facilityNameEn || detail?.facilityNameEn;
+      return {
+        ...detail,
+        id: facility.id ?? detail?.id,
+        facilityName,
+        facilityNameEn,
+        name: localize(facilityName, facilityNameEn) || localize("Tiện nghi", "Amenity"),
+        imageUrl: facility.imageUrl || detail?.imageUrl || detail?.image,
+        imageUrls: facility.imageUrls?.length ? facility.imageUrls : detail?.imageUrls,
+        type: facility.type || detail?.type,
+      };
+    });
+  }, [room, facilityCatalog, localize]);
 
-    // Dùng catalog dùng chung để không gọi lại RoomType cho phần chi tiết và gợi ý.
-    Promise.all([
-      getPublicRoomTypes<RoomTypePayload>(),
-      getPublicFacilities<FacilityDetailItem>().catch(() => []),
-    ])
-      .then(([roomTypes, facilityCatalog]) => {
-        const facilityById = new Map(facilityCatalog.map((facility) => [Number(facility.id), facility]));
+  useEffect(() => {
+    // Room data already includes the basic amenities. Descriptions and photos
+    // may arrive later and also update an open details dialog.
+    let active = true;
+    getPublicFacilities<FacilityDetailItem>()
+      .then((items) => { if (active) setFacilityCatalog(items); })
+      .catch(() => { if (active) setFacilityCatalog([]); });
+    return () => { active = false; };
+  }, [roomId]);
+
+  useEffect(() => {
+    let active = true;
+    getPublicRoomTypes<RoomTypePayload>()
+      .then((roomTypes) => {
+        if (!active) return;
         const dbData = roomTypes.find((item) => String(item.id) === String(roomId));
         if (dbData) {
           const roomGallery = getRoomGalleryImages(
@@ -319,21 +345,7 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
             imageUrl: roomGallery[0] || dbData.imageUrl || "",
             specs,
             gallery: roomGallery,
-            amenities: (dbData.facilities || []).map((facility) => {
-              const detail = facility.id ? facilityById.get(Number(facility.id)) : undefined;
-              const facilityName = facility.facilityName || detail?.facilityName || detail?.name;
-              const facilityNameEn = facility.facilityNameEn || detail?.facilityNameEn;
-              return {
-                ...detail,
-                id: facility.id ?? detail?.id,
-                facilityName,
-                facilityNameEn,
-                name: localize(facilityName, facilityNameEn) || localize("Tiện nghi", "Amenity"),
-                imageUrl: facility.imageUrl || detail?.imageUrl || detail?.image,
-                imageUrls: facility.imageUrls?.length ? facility.imageUrls : detail?.imageUrls,
-                type: facility.type || detail?.type,
-              };
-            })
+            facilities: dbData.facilities ?? [],
           });
           setRating({
             averageRating: Number(dbData.averageRating || 0),
@@ -353,13 +365,14 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
         }
       })
       .catch(err => {
+        if (!active) return;
         console.error("Error fetching room details from API:", err);
         setRoom(null);
       })
       .finally(() => {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       });
-
+    return () => { active = false; };
   }, [roomId, localize]);
 
   if (isLoading) {
@@ -518,13 +531,13 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
                   {localize("Xem tất cả tiện nghi", "View all amenities")} →
                 </Link>
               </div>
-              {room.amenities.length ? (
+              {amenities.length ? (
                 <div className="grid gap-4 sm:grid-cols-2">
-                  {room.amenities.map((amenity, idx) => (
+                  {amenities.map((amenity, idx) => (
                     <button
                       type="button"
                       key={`${amenity.name}-${idx}`}
-                      onClick={() => setSelectedFacility(amenity)}
+                      onClick={() => setSelectedFacilityIndex(idx)}
                       aria-haspopup="dialog"
                       className="group flex min-h-[108px] cursor-pointer overflow-hidden rounded-[1.1rem] border border-[#0F2A43]/10 bg-[#FBFAF6] text-left shadow-sm transition duration-200 ease-out hover:-translate-y-0.5 hover:border-[#B8944F]/65 hover:shadow-[0_14px_30px_rgba(15,42,67,0.13)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8944F] focus-visible:ring-offset-2"
                     >
@@ -746,7 +759,7 @@ export default function RoomDetailPage({ params }: { params: Promise<{ id: strin
           </div>
         </ViewportModal>
       )}
-      <FacilityDetailModal facility={selectedFacility} onClose={() => setSelectedFacility(null)} />
+      <FacilityDetailModal facility={selectedFacilityIndex === null ? null : amenities[selectedFacilityIndex] ?? null} onClose={() => setSelectedFacilityIndex(null)} />
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
     </div>
   );

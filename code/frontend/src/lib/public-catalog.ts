@@ -106,15 +106,31 @@ const getPublicList = async <T>(url: string): Promise<T[]> => {
   return request as Promise<T[]>;
 };
 
+// Keep the first result until the page subscribes. In particular, a fast HTTP
+// error before hydration must not trigger a second request on mount.
+let initialRooms: { request: Promise<unknown[]>; expiresAt: number } | undefined;
+
+export function startRoomCatalog(pathname: string) {
+  if (initialRooms || !/^\/(?:rooms(?:\/[^/]+)?\/?)?$/.test(pathname)) return;
+  const request = getPublicList(ROOM_TYPES_URL);
+  initialRooms = { request, expiresAt: Date.now() + CATALOG_TTL_MS };
+  // The existing page consumer handles the actual rejection and renders recovery.
+  void request.catch(() => undefined);
+}
+
 /**
  * Chia sẻ cùng một request RoomType giữa các component/page public.
  * Việc giữ promise đang chạy cũng chặn request kép do React Strict Mode ở dev.
  */
 export const getPublicRoomTypes = async <T>(): Promise<T[]> => {
+  const initial = initialRooms;
+  initialRooms = undefined;
+  if (initial && Date.now() < initial.expiresAt) return initial.request as Promise<T[]>;
   return getPublicList<T>(ROOM_TYPES_URL);
 };
 
 export function invalidatePublicRoomTypes() {
+  initialRooms = undefined;
   catalogCache.delete(ROOM_TYPES_URL);
   catalogRequestsInFlight.delete(ROOM_TYPES_URL);
   pendingRequests.delete(ROOM_TYPES_URL);
