@@ -1,24 +1,36 @@
 package com.hotel.backend.service;
 
 import com.hotel.backend.constant.UploadFolder;
+import com.hotel.backend.entity.RefundProofContent;
 import com.hotel.backend.exception.ValidationException;
+import com.hotel.backend.repository.RefundProofContentRepository;
 import com.hotel.backend.storage.UploadStorage;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.IIOImage;
 import java.awt.Color;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
 
 class FileStorageServiceTest {
 
@@ -59,6 +71,84 @@ class FileStorageServiceTest {
         assertEquals(24, result.width());
         assertEquals(16, result.height());
         assertTrue(result.objectKey().startsWith("room_types/"));
+    }
+
+    @Test
+    void validationKeepsTheFullOriginalForWideJpegsAndInterlacedPngs() throws IOException {
+        byte[] jpeg = createImage("jpg", 1025, 257);
+        var photo = service.store(new MockMultipartFile("file", "room.jpg", "image/jpeg", jpeg),
+                UploadFolder.ROOM_TYPES);
+        assertEquals(1025, photo.width());
+        assertEquals(257, photo.height());
+        assertArrayEquals(jpeg, storage.content);
+
+        byte[] png = progressiveImage("png");
+        var proofs = mock(RefundProofContentRepository.class);
+        var privateUploads = new FileStorageService(storage, proofs, 5 * 1024 * 1024, 6000, 6000, 24_000_000);
+        var proof = privateUploads.store(new MockMultipartFile("file", "proof.png", "image/png", png),
+                UploadFolder.REFUND_PROOFS);
+        var saved = org.mockito.ArgumentCaptor.forClass(RefundProofContent.class);
+        verify(proofs).save(saved.capture());
+        assertEquals(1025, proof.width());
+        assertEquals(257, proof.height());
+        assertEquals(proof.objectKey(), saved.getValue().getObjectKey());
+        assertArrayEquals(png, saved.getValue().getContent());
+        assertArrayEquals(jpeg, storage.content); // No private proof sent to public storage.
+    }
+
+    @Test
+    void rejectsTruncationPastTheHeaderOnAWideInterlacedImage() throws IOException {
+        byte[] png = progressiveImage("png");
+        byte[] broken = Arrays.copyOf(png, png.length * 9 / 10);
+        assertThrows(ValidationException.class, () -> service.store(
+                new MockMultipartFile("file", "truncated.png", "image/png", broken), UploadFolder.AVATAR));
+        assertNull(storage.content);
+    }
+
+    @Test
+    void concurrentProgressiveJpegsDoNotHoldTheDecoderWhileStoring() throws Exception {
+        byte[] jpeg = progressiveImage("jpeg");
+        var bothStoring = new CyclicBarrier(2);
+        var sink = mock(UploadStorage.class);
+        when(sink.store(anyString(), any(byte[].class), anyString())).thenAnswer(call -> {
+            assertArrayEquals(jpeg, call.getArgument(1, byte[].class));
+            assertEquals("image/jpeg", call.getArgument(2, String.class));
+            bothStoring.await(10, TimeUnit.SECONDS);
+            String key = call.getArgument(0);
+            return new UploadStorage.StoredObject(key, "https://media.example/" + key);
+        });
+        var uploads = new FileStorageService(sink, mock(RefundProofContentRepository.class),
+                5 * 1024 * 1024, 6000, 6000, 24_000_000);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var room = workers.submit(() -> uploads.store(
+                    new MockMultipartFile("file", "room.jpg", "image/jpeg", jpeg), UploadFolder.ROOM_TYPES));
+            var avatar = workers.submit(() -> uploads.store(
+                    new MockMultipartFile("file", "person.jpg", "image/jpeg", jpeg), UploadFolder.AVATAR));
+            assertTrue(room.get(15, TimeUnit.SECONDS).objectKey().startsWith("room_types/"));
+            assertTrue(avatar.get(15, TimeUnit.SECONDS).objectKey().startsWith("avatar/"));
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private static byte[] progressiveImage(String format) throws IOException {
+        var image = new BufferedImage(1025, 257, "png".equals(format)
+                ? BufferedImage.TYPE_INT_ARGB : BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < image.getHeight(); y++) {
+            image.setRGB(y, y, Color.BLUE.getRGB());
+        }
+        var writer = ImageIO.getImageWritersByFormatName(format).next();
+        var bytes = new ByteArrayOutputStream();
+        try (var output = ImageIO.createImageOutputStream(bytes)) {
+            var params = writer.getDefaultWriteParam();
+            params.setProgressiveMode(ImageWriteParam.MODE_DEFAULT);
+            writer.setOutput(output);
+            writer.write(null, new IIOImage(image, null, null), params);
+        } finally {
+            writer.dispose();
+        }
+        return bytes.toByteArray();
     }
 
     @Test
