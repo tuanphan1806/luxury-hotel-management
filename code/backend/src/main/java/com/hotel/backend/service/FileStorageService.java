@@ -11,7 +11,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Locale;
@@ -26,6 +25,9 @@ public class FileStorageService {
             "c0", "c1", "c2", "c3", "c5", "c6", "c7", "c9", "ca", "cb", "cd", "ce", "cf");
 
     private static final String PRIVATE_PROOF_PREFIX = "private-receipt/";
+    // Even at 6,000 rows the validation raster holds at most 768,000 pixels.
+    private static final int VALIDATION_COLUMNS = 128;
+    private final Object jpegDecoderLock = new Object();
     private final RefundProofContentRepository proofContent;
     private final UploadStorage uploadStorage;
     private final long maxBytes;
@@ -63,7 +65,7 @@ public class FileStorageService {
         ImageMetadata metadata = inspectImage(content);
         validateDeclaredContentType(file.getContentType(), metadata.contentType());
         validateDimensions(metadata);
-        validateDecodableRaster(content, metadata);
+        validateImageData(content, metadata);
 
         if (subFolder == UploadFolder.REFUND_PROOFS) {
             String key = PRIVATE_PROOF_PREFIX + UUID.randomUUID();
@@ -97,8 +99,7 @@ public class FileStorageService {
 
     private ImageMetadata inspectImage(byte[] content) {
         if (isJpeg(content)) {
-            int[] dimensions = readJpegDimensions(content);
-            return new ImageMetadata("jpg", "image/jpeg", dimensions[0], dimensions[1], true);
+            return readJpegMetadata(content);
         }
         if (isPng(content)) {
             if (content.length < 24 || !matchesAscii(content, 12, "IHDR")) {
@@ -106,11 +107,11 @@ public class FileStorageService {
             }
             int width = readIntBigEndian(content, 16);
             int height = readIntBigEndian(content, 20);
-            return new ImageMetadata("png", "image/png", width, height, true);
+            return new ImageMetadata("png", "image/png", width, height, ValidationMode.RASTER);
         }
         if (isWebp(content)) {
             int[] dimensions = readWebpDimensions(content);
-            return new ImageMetadata("webp", "image/webp", dimensions[0], dimensions[1], false);
+            return new ImageMetadata("webp", "image/webp", dimensions[0], dimensions[1], ValidationMode.WEBP);
         }
         throw new ValidationException("Chỉ chấp nhận ảnh JPG, PNG hoặc WebP hợp lệ");
     }
@@ -140,22 +141,58 @@ public class FileStorageService {
         }
     }
 
-    /**
-     * Java ships decoders for JPEG and PNG. Decode these formats after the
-     * cheap header/dimension checks so truncated or forged files are rejected
-     * without allowing a decompression bomb to allocate arbitrary memory.
-     * WebP is structurally validated below because the JDK has no WebP reader.
-     */
-    private void validateDecodableRaster(byte[] content, ImageMetadata metadata) {
-        if (!metadata.jdkDecodable()) {
+    // Validate compressed data before writing the original bytes. WebP uses
+    // its separate structural checks in readWebpDimensions.
+    private void validateImageData(byte[] content, ImageMetadata metadata) {
+        if (metadata.mode() == ValidationMode.WEBP) {
             return;
         }
-        try {
-            BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(content));
-            if (decoded == null
-                    || decoded.getWidth() != metadata.width()
-                    || decoded.getHeight() != metadata.height()) {
+        // Bound concurrent JPEG scratch space without serializing storage or PNG uploads.
+        if ("image/jpeg".equals(metadata.contentType())) {
+            synchronized (jpegDecoderLock) {
+                validateWithReader(content, metadata);
+            }
+        } else {
+            validateWithReader(content, metadata);
+        }
+    }
+
+    private void validateWithReader(byte[] content, ImageMetadata metadata) {
+        try (var input = ImageIO.createImageInputStream(new ByteArrayInputStream(content))) {
+            if (input == null) {
                 throw invalidImage();
+            }
+            var readers = ImageIO.getImageReaders(input);
+            if (!readers.hasNext()) {
+                throw invalidImage();
+            }
+            var reader = readers.next();
+            try {
+                reader.setInput(input, true, true);
+                if (reader.getWidth(0) != metadata.width() || reader.getHeight(0) != metadata.height()) {
+                    throw invalidImage();
+                }
+                // The JDK validates the header and color model. A progressive read()
+                // would allocate full-frame native buffers even with subsampling.
+                if (metadata.mode() == ValidationMode.PROGRESSIVE_JPEG) {
+                    if (!reader.getImageTypes(0).hasNext()) {
+                        throw invalidImage();
+                    }
+                    ProgressiveJpegValidator.validate(content, metadata.width(), metadata.height());
+                    return;
+                }
+                // Read through the last scanline. An odd horizontal step samples
+                // every pass of an interlaced PNG (Adam7 uses powers of two).
+                int step = (1 + (metadata.width() - 1) / VALIDATION_COLUMNS) | 1;
+                var params = reader.getDefaultReadParam();
+                params.setSourceSubsampling(step, 1, 0, 0);
+                var raster = reader.read(0, params);
+                if (raster.getWidth() != 1 + (metadata.width() - 1) / step
+                        || raster.getHeight() != metadata.height()) {
+                    throw invalidImage();
+                }
+            } finally {
+                reader.dispose();
             }
         } catch (IOException | RuntimeException exception) {
             if (exception instanceof ValidationException validationException) {
@@ -165,7 +202,7 @@ public class FileStorageService {
         }
     }
 
-    private int[] readJpegDimensions(byte[] content) {
+    private ImageMetadata readJpegMetadata(byte[] content) {
         int cursor = 2;
         while (cursor < content.length) {
             while (cursor < content.length && (content[cursor] & 0xFF) == 0xFF) {
@@ -197,7 +234,8 @@ public class FileStorageService {
                 }
                 int height = readUnsignedShortBigEndian(content, cursor + 3);
                 int width = readUnsignedShortBigEndian(content, cursor + 5);
-                return new int[]{width, height};
+                return new ImageMetadata("jpg", "image/jpeg", width, height,
+                        marker == 0xC2 ? ValidationMode.PROGRESSIVE_JPEG : ValidationMode.RASTER);
             }
             cursor += segmentLength;
         }
@@ -314,12 +352,14 @@ public class FileStorageService {
         return Math.max(1, bytes / (1024 * 1024));
     }
 
+    private enum ValidationMode { RASTER, PROGRESSIVE_JPEG, WEBP }
+
     private record ImageMetadata(
             String extension,
             String contentType,
             int width,
             int height,
-            boolean jdkDecodable) {
+            ValidationMode mode) {
     }
 
     public record StoredImage(

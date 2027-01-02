@@ -93,7 +93,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-class SePayWebhookIntegrationTest {
+class SePayWebhookIntegrationTest implements RefundDebitQueryContract {
     @Autowired ReservationAuditLogRepository auditLogs;
     @Autowired MediaAssetRepository mediaAssets;
     private static final String ROUTE = "/api/payments/sepay/webhook";

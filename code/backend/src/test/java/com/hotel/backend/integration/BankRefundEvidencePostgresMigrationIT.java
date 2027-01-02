@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.jpa.hibernate.ddl-auto=validate",
         "app.scheduling.enabled=false"})
-class BankRefundEvidencePostgresMigrationIT {
+class BankRefundEvidencePostgresMigrationIT implements RefundDebitQueryContract {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 

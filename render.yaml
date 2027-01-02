@@ -14,8 +14,11 @@ services:
     envVars:
       - key: SPRING_PROFILES_ACTIVE
         value: prod
+      # Checkout and refund flows load more classes after startup. Reserve room
+      # for Metaspace and native memory within 512 MiB. G1 kept requests moving
+      # during concurrent large image uploads in isolated QA.
       - key: JAVA_TOOL_OPTIONS
-        value: -Xms64m -Xmx240m -Xss512k -XX:+UseSerialGC -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=48m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Ho_Chi_Minh -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=1
+        value: -Xms64m -Xmx192m -Xss512k -XX:+UseG1GC -XX:MaxMetaspaceSize=160m -XX:ReservedCodeCacheSize=48m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Ho_Chi_Minh -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=1
       - key: MALLOC_ARENA_MAX
         value: "2"
       - key: SPRING_DATA_JPA_REPOSITORIES_BOOTSTRAP_MODE
